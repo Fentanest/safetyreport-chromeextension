@@ -23,7 +23,7 @@
 | 자문(필요할 때만, "advisor 호출"): 검수·구현을 대신하지 않는다 | Fable | `claude/claude-fable-5-2` | `auto` | (기본) |
 
 ### 띄우는 규칙
-- 모든 작업자는 **Paseo 에이전트로 띄워 사용자가 Paseo 앱에서 직접 볼 수 있게 한다.** 위 표의 값을 `provider`·`settings.modeId`·`settings.thinkingOptionId`에 그대로 옮겨 적는다. 모델은 항상 적는다. 화면 없이 돌리는 방식(`codex exec`·`agy -p`·`opencode run`·`nohup`)이나 Claude `Agent` 서브에이전트로 다른 모델 몫을 대신 돌리는 방식은 Paseo를 쓸 수 없을 때만 쓰고 이유를 기록한다. 안에서 따로 하위 작업자를 돌리는 `gemini-pro-orchestrator-*` 모델은 그 작업자가 Paseo에 보이지 않으므로 쓰지 않는다
+- 모든 작업자는 **Paseo 에이전트로 띄워 사용자가 Paseo 앱에서 직접 볼 수 있게 한다.** 위 표의 값을 `provider`·`settings.modeId`·`settings.thinkingOptionId`에 그대로 옮겨 적는다. 모델은 항상 적는다. 화면 없이 돌리는 방식(`agy -p`·`opencode run`·`nohup`. `codex exec`는 2026-12-05 Codex 해지로 쓸 수 없다)이나 Claude `Agent` 서브에이전트로 다른 모델 몫을 대신 돌리는 방식은 Paseo를 쓸 수 없을 때만 쓰고 이유를 기록한다. 안에서 따로 하위 작업자를 돌리는 `gemini-pro-orchestrator-*` 모델은 그 작업자가 Paseo에 보이지 않으므로 쓰지 않는다
 - **누가 누구를 띄우나:** 총괄은 묶음 Neon, 기기 전용 Neon, Astra, 조사(Hydrogen), Fable, 그리고 아래 「작은 일」의 구현자를 띄운다. 묶음 Neon은 자기 묶음의 구현자(Muse·Sol), 자기가 직접 고친 것을 검수할 Opus, 그 묶음에 필요한 조사(Hydrogen)를 띄운다. 디자인은 Opus가 맡고(D443), 총괄이 발주서에 적었을 때 묶음 Neon이 띄운다
 - **Paseo 프로필은 쓰지 않는다. 이 표가 유일한 기준이다.** 프로필은 이 PC의 모든 프로젝트가 같이 쓰기 때문에 한 프로젝트의 역할이 다른 프로젝트에 섞인다. `list_profiles`가 비어 있어도 정상이고, 생겨도 이 표가 우선한다. 에이전트 이름(Neon·Muse·Sol·Astra·Hydrogen·Opus·Fable)은 위 표의 모델을 가리킨다
 - **작업 공간:** 총괄이 묶음마다 브랜치와 worktree를 하나씩 만들고 `create_workspace(isolation="local", path=<worktree 절대경로>, projectId=<총괄 작업 공간의 projectId>)`로 등록한 뒤 그 `workspaceId`로 Neon을 띄운다. Neon은 묶음 브랜치에서 구현자마다 worktree를 따로 만들어 같은 `projectId`로 등록하고, 구현자의 결과를 묶음 브랜치에 합친다. `projectId`를 빼면 Paseo 사이드바에 safetyreport 밖의 새 프로젝트로 뜬다. Paseo가 브랜치·worktree를 만드는 방식(`isolation="worktree"`)은 쓰지 않는다
