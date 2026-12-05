@@ -39,7 +39,8 @@
 | **부총괄**: 총괄에게 받은 일의 원인 찾기·코드 파악, 구현자 지시, 검수, 총괄 보고. 제품 코드는 어려운 작업일 때만 직접 고친다 | Neon | `antigravity/gemini-4-neon-high` | `full-access` | (없음) |
 | **시험 기기 전용**: 받은 점검 항목대로 시험 기기를 조작해 시험하고 결과를 보고한다 | Neon(기기 전용 세션) | `antigravity/gemini-4-neon-high` | `full-access` | (없음) |
 | **구현 1순위** | Muse | `opencode/opencode-go/muse-spark-1.3-contributor` | `build` | (기본) |
-| 구현 병렬, 계약·데이터·보안·CI·통합 | Sol(DeepSeek) | `opencode/opencode-go/deepseek-v4.1-flash` | `build` | (기본) |
+| 구현 병렬, 계약·데이터·보안·CI·통합 | Sol(DeepSeek) | `opencode/opencode-go/deepseek-v4.1-flash` | `build` | `high` |
+| 구현: 사용자가 Hy4 Flash를 지정할 때 | Hy4 Flash | `opencode/opencode-go/hy4-flash` | `build` | `high` |
 | **계획**: `!계획!`·`!계획만!` 요청 때와 큰 기능의 계획 기술검토·반박, 그리고 **5회 규칙에서 Neon 직접 수정·Opus 검수로도 안 풀릴 때의 해결** | Astra(Neon 계획 세션) | `antigravity/gemini-4-neon-high` | `full-access` | (없음) |
 | **웹 검색·조사·리서치** | Hydrogen | `antigravity/gemini-4-hydrogen-high` | `full-access` | (없음) |
 | 조사: Hydrogen이 한도에 걸렸을 때 | Flash | `antigravity/gemini-3.8-flash-high` | `full-access` | (없음) |
@@ -57,6 +58,7 @@
 - **Neon이 한도에 걸리면(D437):** 다른 모델로 Neon을 대신 띄우지 않는다. 총괄이 그 묶음의 Neon 몫(지시·검수·보고 정리)을 직접 이어받는다. 이미 일하는 구현자는 그대로 두고, 총괄이 그 구현자에게 직접 지시한다. 기기 전용 Neon이 한도에 걸리면 Opus 전용 세션(`opus-device`)이 같은 일을 맡는다(D442)
 - **대리(임시) 총괄(D454):** Claude 총괄이 없을 때(사용량 소진 등)는 Neon이 대리 총괄을 맡는다. 사용자가 띄우거나, 총괄이 사용량이 다하기 전에 `HANDOFF.md`를 고쳐 쓰고 띄운다. 대리 총괄 Neon은 묶음 Neon과 다른 세션으로 띄워, 자기가 검수한 묶음을 자기가 감사하지 않게 한다. 대리 총괄은 이 절의 총괄 몫(묶기·발주·감독·통합 직전 감사·통합·`ledger.md`·`HANDOFF.md` 갱신)을 하고, 사용자 결정은 지금처럼 결정 담당 세션을 거친다. Claude 총괄이 돌아오면 `HANDOFF.md` 맨 위 현황으로 인계하고 물러난다
 - **정리:** 각자 **자기가 띄운 에이전트만** `archive_agent`로 정리한다. Neon은 묶음을 보고하기 전에 자기가 띄운 작업자와 그 worktree를 정리한다. 총괄은 통합한 뒤 Neon과 묶음 worktree를 정리한다. **작업 공간도 정리해 사이드바에서 뺀다(D451):** 에이전트를 archive한 뒤 그 일에 쓴 작업 공간을 `archive_workspace`로 정리한다. 작업 공간 정리는 폴더를 지우지 않으므로(2026-11-28 실측: `removedDirectory:false`, 미추적 파일 보존) worktree 폴더는 합쳐졌고 남길 파일이 없음을 확인한 뒤 `git worktree remove`로 따로 지운다. 작업 공간을 정리하면 그 안의 에이전트도 함께 정리되므로, 아직 쓰는 에이전트가 있는 작업 공간은 정리하지 않는다. 특히 총괄·결정 담당처럼 홈 폴더를 함께 쓰는 작업 공간은 정리하지 않는다. 자기가 만든 작업 공간만 정리한다. Neon은 자기가 띄운 작업자의 작업 공간을, 총괄은 통합한 뒤 묶음 작업 공간을 정리한다. 같은 일의 후속 지시는 같은 에이전트에 `send_agent_prompt`로 보낸다. 다른 에이전트·작업 공간·Paseo daemon은 건드리지 않는다
+- **OpenCode 추론 단계(2026-12-05 사용자 결정·실측):** DeepSeek V4.1 Flash와 Hy4 Flash는 `thinkingOptionId`를 `high`로 띄운다. 그 모델이 지원하는 값만 쓴다(DeepSeek V4.1 Flash: low·high·max, Hy4 Flash: none·high). 없는 값(예: medium·xhigh)을 넣으면 만들 때는 통과하고 첫 실행에서 `Variant unavailable` 오류로 멈춘다. 띄운 직후 `get_agent_status`로 error가 아닌지 확인한다
 - 모델이 없거나, 권한이 막히거나, 한도에 걸린 경우는 서로 다른 사건으로 기록한다. 위 조사 순서와 Neon 한도 규칙 말고는 다른 모델로 조용히 바꾸지 않는다
 - 자세한 절차(발주, Neon 묶음 절차, 질문·권한 요청에 답하기, 끊긴 작업자 이어가기, 완료 감시)는 모바일 레포 `~/projects/safetyreport/safetyreport/docs/agent-dispatch-runbook.md` §0을 따른다
 
