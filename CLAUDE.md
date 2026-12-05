@@ -30,7 +30,7 @@
 
 ## 에이전트 배정 (safetyreport 계열 정본의 사본)
 
-> 정본은 `~/projects/safetyreport/AGENTS.md`의 이 절이다. 각 레포 AGENTS.md의 같은 절은 사본이다. 고칠 때는 정본을 먼저 고친 뒤 사본을 모두 같은 글로 맞춘다(2026-10-31 사용자 결정). 작업자를 띄우는 곳은 **Paseo**다(2026-11-10 D138). 총괄은 Claude다(2026-11-21 D343). Sol·Astra는 6.2를 쓴다(D335)는 **2026-12-05 사용자 결정으로 바뀌었다: Codex가 맡던 Sol 역할은 OpenCode 유료 DeepSeek V4.1 Flash(`opencode-go/deepseek-v4.1-flash`), Astra 역할은 Gemini Neon(`gemini-4-neon-high`), Terra 역할(조사 대체)은 Gemini Hydrogen(`gemini-4-hydrogen-high`)이 맡는다.** Sol·Astra·Terra는 역할 이름으로 남긴다. 그때 이미 돌고 있던 Codex 세션(결정 담당 Hermes 등)은 그대로 둔다. **2026-11-28 사용자 결정(D437)으로 부총괄 Neon을 두었고, Claude 총괄이 없을 때의 대리(임시) 총괄도 Neon이다(D454, D338의 「대리 총괄 없음」을 대체).** 구현·수리는 총괄 → Neon → 구현자 순서로 맡기고, 검수는 지시한 Neon이 하며, 통합 직전에 총괄이 직접 감사한다(D446). 이 결정으로 D39의 대척점 모델 정식 검수(Sol·Sonnet)는 없어졌고 Sonnet은 표에서 뺐다. 조사 모델은 곧 없어지는 argon 대신 Hydrogen을 쓴다(D438). **2026-12-05 사용자 결정: 조사 담당은 Hydrogen 하나로 하고, Flash·Terra 대체 순서는 없앤다.** 어려운 작업은 Neon이 직접 고치고 별도 Opus가 검수하며(D440), 3회 규칙은 5회 규칙으로 바꿨다(D441). 시험 기기는 기기 전용 Neon이 맡는다(D442).
+> 정본은 `~/projects/safetyreport/AGENTS.md`의 이 절이다. 각 레포 AGENTS.md의 같은 절은 사본이다. 고칠 때는 정본을 먼저 고친 뒤 사본을 모두 같은 글로 맞춘다(2026-10-31 사용자 결정). 작업자를 띄우는 곳은 **Paseo**다(2026-11-10 D138). 총괄은 Claude다(2026-11-21 D343). Sol·Astra는 6.2를 쓴다(D335)는 **2026-12-05 사용자 결정으로 바뀌었다: Codex가 맡던 Sol 역할은 OpenCode 유료 DeepSeek V4.1 Flash(`opencode-go/deepseek-v4.1-flash`), Astra 역할은 Gemini Neon(`gemini-4-neon-high`), Terra 역할(조사 대체)은 Gemini Hydrogen(`gemini-4-hydrogen-high`)이 맡는다.** Sol·Astra·Terra는 역할 이름으로 남긴다. 그때 이미 돌고 있던 Codex 세션은 그대로 둔다. **2026-12-05 사용자가 Codex를 해지했고, 결정 담당 Hermes는 Haiku 5.5로 바꿨다.** **2026-11-28 사용자 결정(D437)으로 부총괄 Neon을 두었고, Claude 총괄이 없을 때의 대리(임시) 총괄도 Neon이다(D454, D338의 「대리 총괄 없음」을 대체).** 구현·수리는 총괄 → Neon → 구현자 순서로 맡기고, 검수는 지시한 Neon이 하며, 통합 직전에 총괄이 직접 감사한다(D446). 이 결정으로 D39의 대척점 모델 정식 검수(Sol·Sonnet)는 없어졌고 Sonnet은 표에서 뺐다. 조사 모델은 곧 없어지는 argon 대신 Hydrogen을 쓴다(D438). **2026-12-05 사용자 결정: 조사 담당은 Hydrogen 하나로 하고, Flash·Terra 대체 순서는 없앤다.** 어려운 작업은 Neon이 직접 고치고 별도 Opus가 검수하며(D440), 3회 규칙은 5회 규칙으로 바꿨다(D441). 시험 기기는 기기 전용 Neon이 맡는다(D442).
 
 | 역할 | 에이전트 | `create_agent`의 `provider` | `modeId` | `thinkingOptionId` |
 |---|---|---|---|---|
@@ -83,7 +83,7 @@
 - 모델 문자열이 바뀌면 이 표와 사본, 모바일 레포·map 레포의 `docs/agent-dispatch-runbook.md`를 함께 고친다. Paseo 모델 목록에 없는 모델을 써야 하면 사용자에게 요청한다(`~/.paseo/config.json`은 전역 설정이라 작업자가 고치지 않는다)
 
 ### 팀 정본(`~/projects/safetyreport/.team/`) 갱신 규칙
-- **누가:** `ledger.md`·`HANDOFF.md`는 총괄(Claude). 총괄이 없을 때는 대리 총괄 Neon(D454). `decisions.md`(사용자 결정 기록)와 결정 요약(`reports/decisions-digest-*.md`)은 **결정 담당 세션**(Hermes, Sol 6.2 — Paseo 제목 `hermes-sol-decisions`)이 고친다(2026-11-21 사용자 결정 D345·D349)
+- **누가:** `ledger.md`·`HANDOFF.md`는 총괄(Claude). 총괄이 없을 때는 대리 총괄 Neon(D454). `decisions.md`(사용자 결정 기록)와 결정 요약(`reports/decisions-digest-*.md`)은 **결정 담당 세션**(Hermes, Haiku 5.5 `hermes/anthropic:claude-haiku-5-5` — Paseo 제목 `hermes-sol-decisions`, 2026-12-05 Codex 해지로 Sol 6.2에서 바꿈)이 고친다(2026-11-21 사용자 결정 D345·D349)
 - **언제 (그때마다 즉시):** 총괄은 Neon 발주, Neon 보고 회수, 통합, 출고가 생기면 `ledger.md`를 바로 고친다. 발주 기록에는 Paseo `agentId`를 적고, Neon 아래 작업자의 `agentId`와 실패 회차는 Neon 보고서에서 옮겨 적는다
 - **사용자 결정:** 총괄은 사용자 결정이 필요한 질문을 결정 담당에게 보내고, 결정 담당이 사용자에게 묻는다. 사용자의 답(결정 담당 세션에 직접 말한 결정 포함)은 결정 담당이 `decisions.md`에 원문과 번호로 적고 총괄에게 `[결정 D번호]`로 알린다. 총괄은 지난 결정을 기억으로 쓰지 않고 결정 담당에게 조회한다(컨텍스트 압축 뒤에도 같다). Neon도 지난 결정을 기억으로 쓰지 않고 결정 담당에게 직접 조회한다. 사용자에게 새로 물을 일은 총괄에게 올린다(D444)
 - **인계·세션 종료·재시작 전:** `HANDOFF.md` 맨 위의 현황을 지금 상태로 바꿔 쓴다
