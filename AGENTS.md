@@ -18,7 +18,7 @@
 | 구현 병렬, 계약·데이터·보안·CI·통합 | DeepSeek | `opencode/opencode-go/deepseek-v4.1-flash` | `build` | `high` |
 | **계획**: `!계획!`·`!계획만!` 요청 때와 큰 기능의 계획 기술검토·반박, 그리고 **5회 규칙에서 Neon 직접 수정·Opus 검수로도 안 풀릴 때의 해결**. 같은 계획을 Opus도 따로 검토한다 | Neon(계획 검토 세션) | `antigravity/gemini-4-neon-high` | `full-access` | (없음) |
 | **웹 검색·조사·리서치** | Hydrogen | `antigravity/gemini-4-hydrogen-high` | `full-access` | (없음) |
-| Claude 작업자: 디자인, Neon이 직접 고친 것의 검수, 기기 전용 Neon이 한도일 때의 기기 시험, 계획 검토(Neon 계획 검토 세션과 따로) | Opus | `claude/claude-opus-5-5` | `bypassPermissions` | (기본) |
+| Claude 작업자: 디자인, Neon이 직접 고친 것의 검수, 계획 검토(Neon 계획 검토 세션과 따로) | Opus | `claude/claude-opus-5-5` | `bypassPermissions` | (기본) |
 | 자문(필요할 때만, "advisor 호출"): 검수·구현을 대신하지 않는다 | Fable | `claude/claude-fable-5-2` | `auto` | (기본) |
 
 ### 띄우는 규칙
@@ -28,7 +28,7 @@
 - **작업 공간:** 총괄이 묶음마다 브랜치와 worktree를 하나씩 만들고 `create_workspace(isolation="local", path=<worktree 절대경로>, projectId=<총괄 작업 공간의 projectId>)`로 등록한 뒤 그 `workspaceId`로 Neon을 띄운다. Neon은 묶음 브랜치에서 구현자마다 worktree를 따로 만들어 같은 `projectId`로 등록하고, 구현자의 결과를 묶음 브랜치에 합친다. `projectId`를 빼면 Paseo 사이드바에 safetyreport 밖의 새 프로젝트로 뜬다. Paseo가 브랜치·worktree를 만드는 방식(`isolation="worktree"`)은 쓰지 않는다
 - **Muse(`muse-spark-1.3-contributor`)는 쓰지 않는다(2026-12-12 사용자 지시, D653).** OpenCode 조직이 학습 허용을 꺼 두어 부를 수 없다. 구현 1순위는 Hy4 Flash가 맡는다
 - **조사(2026-12-05 사용자 결정, D438의 대체 순서를 없앰):** 조사는 `antigravity/gemini-4-hydrogen-high` 하나만 쓴다. 한도 초과가 로그·화면으로 확인되면 다른 모델로 바꾸지 않고 총괄이 사용자에게 알린다. 한도 초과가 아닌 오류(인증·권한·도구)는 원인을 고쳐 같은 모델로 다시 부른다
-- **Neon이 한도에 걸리면(D437):** 다른 모델로 Neon을 대신 띄우지 않는다. 총괄이 그 묶음의 Neon 몫(지시·검수·보고 정리)을 직접 이어받는다. 이미 일하는 구현자는 그대로 두고, 총괄이 그 구현자에게 직접 지시한다. 기기 전용 Neon이 한도에 걸리면 Opus 전용 세션(`opus-device`)이 같은 일을 맡는다(D442). Neon이 다시 쓸 수 있게 되면, 총괄이 대신하던 Neon 몫(검수·계획 검토 포함)을 Neon에게 넘긴다(D534).
+- **Neon이 한도에 걸리면(2026-12-16 사용자 지시, D437·D442·D534의 대리 규칙을 없앰):** 묶음 Neon·기기 전용 Neon·계획 검토 Neon 모두 Opus(총괄 포함)나 다른 모델이 대신 맡지 않는다. 총괄은 어느 한도(5시간·주간)인지와 풀리는 시각, 멈춘 지점을 사용자에게 알리고, 사용자가 계정을 바꾸거나 한도가 풀리면 같은 Neon에게 「이어서」를 보낸다. 이미 일하는 구현자는 그대로 두되, 그 결과의 검수는 Neon이 돌아와서 한다.
 - **대리(임시) 총괄(D454):** Claude 총괄이 없을 때(사용량 소진 등)는 Neon이 대리 총괄을 맡는다. 사용자가 띄우거나, 총괄이 사용량이 다하기 전에 `HANDOFF.md`를 고쳐 쓰고 띄운다. 대리 총괄 Neon은 묶음 Neon과 다른 세션으로 띄워, 자기가 검수한 묶음을 자기가 감사하지 않게 한다. 대리 총괄은 이 절의 총괄 몫(묶기·발주·감독·통합 직전 감사·통합·`ledger.md`·`HANDOFF.md` 갱신)을 하고, 사용자 결정은 지금처럼 결정 담당 세션을 거친다. Claude 총괄이 돌아오면 `HANDOFF.md` 맨 위 현황으로 인계하고 물러난다
 - **정리:** 각자 **자기가 띄운 에이전트만** `archive_agent`로 정리한다. Neon은 묶음을 보고하기 전에 자기가 띄운 작업자와 그 worktree를 정리한다. 총괄은 통합한 뒤 Neon과 묶음 worktree를 정리한다. **작업 공간도 정리해 사이드바에서 뺀다(D451):** 에이전트를 archive한 뒤 그 일에 쓴 작업 공간을 `archive_workspace`로 정리한다. 작업 공간 정리는 폴더를 지우지 않으므로(2026-11-28 실측: `removedDirectory:false`, 미추적 파일 보존) worktree 폴더는 합쳐졌고 남길 파일이 없음을 확인한 뒤 `git worktree remove`로 따로 지운다. 작업 공간을 정리하면 그 안의 에이전트도 함께 정리되므로, 아직 쓰는 에이전트가 있는 작업 공간은 정리하지 않는다. 특히 총괄·결정 담당처럼 홈 폴더를 함께 쓰는 작업 공간은 정리하지 않는다. 자기가 만든 작업 공간만 정리한다. Neon은 자기가 띄운 작업자의 작업 공간을, 총괄은 통합한 뒤 묶음 작업 공간을 정리한다. 같은 일의 후속 지시는 같은 에이전트에 `send_agent_prompt`로 보낸다. 다른 에이전트·작업 공간·Paseo daemon은 건드리지 않는다
 - **OpenCode 추론 단계(2026-12-05 사용자 결정·실측):** DeepSeek V4.1 Flash와 Hy4 Flash는 `thinkingOptionId`를 `high`로 띄운다. 그 모델이 지원하는 값만 쓴다(DeepSeek V4.1 Flash: low·high·max, Hy4 Flash: none·high). 없는 값(예: medium·xhigh)을 넣으면 만들 때는 통과하고 첫 실행에서 `Variant unavailable` 오류로 멈춘다. 띄운 직후 `get_agent_status`로 error가 아닌지 확인한다
