@@ -47,11 +47,17 @@ for (const [name, scenario] of Object.entries(scenarios)) {
 test('migration: running again changes nothing, and the cloud STATUS cache from 1.2.6 stays usable', async () => {
   const cache = { identity: 'cloud:a', at: Date.now(), result: { connected: true, signedIn: true, error: null, name: '테스트 계정' } };
   const app = await worker({ local: { ...selfhostLocal, [authKey]: session('a'), srStatusCache: cache }, sync: config, legacy: true, granted: { origins: PC_ORIGINS, permissions: [] } });
-  assert.deepEqual(app.stores.local.srStatusCache, cache);
+  const cleaned = { identity: 'cloud:a', at: cache.at, result: { connected: true, signedIn: true, error: null, userId: 'a' } };
+  assert.deepEqual(app.stores.local.srStatusCache, cleaned);
+  assert.equal(JSON.stringify(app.stores.local.srStatusCache).includes('테스트 계정'), false);
+  assert.equal('name' in app.stores.local.srStatusCache.result, false);
   const again = await worker({ local: app.stores.local, sync: app.stores.sync, legacy: true });
   assert.deepEqual(again.stores.local, app.stores.local);
   assert.equal(again.removedPermissions.length, 0, 'the recorded version skips every step');
-  assert.equal((await again.send({ type: 'STATUS' })).signedIn, true);
+  const status = await again.send({ type: 'STATUS' });
+  assert.equal(status.signedIn, true);
+  assert.equal(status.name, undefined);
+  assert.equal(status.userId, 'a');
   assert.equal(again.calls.filter(call => call.auth === 'getSession').length, 0, 'the cached STATUS needs no session read');
 });
 test('migration: without the alarms/notifications APIs (permissions removed) cloud still initializes', async () => {
@@ -103,9 +109,22 @@ test('1.3.0 code has no PC alarm listener, polling, notification or selfhost net
     assert.doesNotMatch(readFileSync(file, 'utf8'), /serverUrl|apiKey|backendMode|pollInterval|crawlStart|SAVE_SERVER|TEST_SERVER|CRAWL_|SET_MODE/, file);
   assert.equal(existsSync('contracts/selfhost-compat'), false);
 });
-test('options explains that PC-only reports must come from the mobile app', () => {
+test('options explains mobile sharing sync and exposes account ID copy without legacy server wording', () => {
   const html = readFileSync('options.html', 'utf8');
-  assert.match(html, /PC에만 있던 신고는 모바일 앱에서 가져와/);
+  const privacy = readFileSync('docs/extension-privacy.md', 'utf8');
+  const readme = readFileSync('README.md', 'utf8');
+  for (const [name, text] of [['options.html', html], ['docs/extension-privacy.md', privacy], ['README.md', readme]])
+    assert.doesNotMatch(text, /PC|셀프호스팅|셀프호스트/, name);
+  assert.match(html, /id="syncNotice"/);
+  assert.match(html, /모바일 앱에서 커뮤니티 공유를 켜면 처리 중인 신고와 처분 결과가 자동으로 연동됩니다\./);
+  assert.match(html, /id="accountId"/);
+  assert.match(html, /id="copyAccountId"/);
+  assert.match(html, /id="accountIdRow"/);
+  assert.match(html, /id="secInfo"/);
+  assert.match(html, /내 신고\(처리 중·완료\)를 조회합니다/);
+  assert.match(html, /href="https:\/\/safemap\.worklazy\.net\/"/);
+  assert.match(html, /href="https:\/\/safemap\.worklazy\.net\/community"/);
+  assert.match(html, /width="40" height="40"/);
   assert.doesNotMatch(html, /type="password"|id="serverUrl"|id="apiKey"|id="backendMode"|<input/);
 });
 test('source manifest: only the minimal permissions remain', () => {

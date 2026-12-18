@@ -38,8 +38,16 @@ const ready = (async () => {
   await migrateFromSelfhost(chrome).catch(() => {});
   const { srStatusCache } = await chrome.storage.local.get('srStatusCache');
   // A worker restart must not force a fresh network check: restore the last known status so
-  // the popup/options can show it immediately.
-  if (srStatusCache && typeof srStatusCache === 'object' && String(srStatusCache.identity).startsWith('cloud:')) statusCache = srStatusCache;
+  // the popup/options can show it immediately. Legacy real-name caches are scrubbed on restore.
+  if (srStatusCache && typeof srStatusCache === 'object' && String(srStatusCache.identity).startsWith('cloud:')) {
+    const raw = srStatusCache.result;
+    const result = sanitizeStatusResult(raw, srStatusCache.identity);
+    const hadName = Boolean(raw && typeof raw === 'object' && Object.hasOwn(raw, 'name'));
+    statusCache = { ...srStatusCache, result };
+    if (hadName || JSON.stringify(raw) !== JSON.stringify(result)) {
+      await chrome.storage.local.set({ srStatusCache: statusCache });
+    }
+  }
   initialized = true;
   clearCache(true, 'WORKER_RESTARTED');
 })();
@@ -129,15 +137,30 @@ async function computeStatus() {
   try {
     const session = await currentSession();
     return { connected: true, signedIn: true, error: null,
-      name: typeof session.user.user_metadata?.full_name === 'string' ? session.user.user_metadata.full_name : null };
+      userId: typeof session.user?.id === 'string' && session.user.id ? session.user.id : null };
   } catch (error) {
-    return { connected: false, signedIn: false, error: error.message === 'NOT_CONFIGURED' ? 'NOT_CONFIGURED' : null };
+    return { connected: false, signedIn: false, error: error.message === 'NOT_CONFIGURED' ? 'NOT_CONFIGURED' : null, userId: null };
   }
+}
+// The status DTO never carries the Kakao real name. When restoring a legacy cache, fill the
+// account UUID from the cloud identity when it names a real account.
+function sanitizeStatusResult(result, identity) {
+  const clean = {
+    connected: result?.connected === true,
+    signedIn: result?.signedIn === true,
+    error: typeof result?.error === 'string' ? result.error : null,
+    userId: typeof result?.userId === 'string' && result.userId ? result.userId : null,
+  };
+  if (!clean.userId && typeof identity === 'string' && identity.startsWith('cloud:')) {
+    const id = identity.slice('cloud:'.length);
+    if (id && id !== 'anonymous' && id !== 'unconfigured') clean.userId = id;
+  }
+  return clean;
 }
 function sameStatusResult(a, b) {
   if (!a || !b) return a === b;
   return a.connected === b.connected && a.error === b.error &&
-    a.signedIn === b.signedIn && a.name === b.name;
+    a.signedIn === b.signedIn && a.userId === b.userId;
 }
 // The actual live check (session read). Concurrent calls for the same
 // identity and generation share one flight; invalidated requests cannot be reused.
@@ -145,7 +168,7 @@ function refreshStatus(identity) {
   const epoch = generation;
   if (statusFlight?.identity === identity && statusFlight.epoch === epoch) return statusFlight.promise;
   const promise = (async () => {
-    const result = await computeStatus();
+    const result = sanitizeStatusResult(await computeStatus(), identity);
     if (epoch !== generation) return result;
     const changed = !sameStatusResult(statusCache?.result, result);
     statusCache = { identity, result, at: Date.now() };
@@ -243,13 +266,14 @@ async function reports(mode, message) {
   const controller = new AbortController();
   activeControllers.add(controller);
   const request = (async () => {
-    const send = token => { if (epoch !== generation) throw new Error('STALE_SESSION'); return cloudFetch(`${SUPABASE_URL}/functions/v1/my-reports/${route}`, {
+    const send = (token, requestBody = body) => { if (epoch !== generation) throw new Error('STALE_SESSION'); return cloudFetch(`${SUPABASE_URL}/functions/v1/my-reports/${route}`, {
       method: 'POST', cache: 'no-store', signal: controller.signal,
       headers: { apikey: PUBLISHABLE_KEY, Authorization: `Bearer ${token}`,
-        'Content-Type': 'application/json' }, body: JSON.stringify(body),
+        'Content-Type': 'application/json' }, body: JSON.stringify(requestBody),
     }); };
     const read = async response => { try { return await response.json(); } catch { return null; } };
-    let response = await send(session.access_token);
+    let token = session.access_token;
+    let response = await send(token);
     let payload = response.ok ? null : await read(response);
     if (response.status === 401 && classifyError(401, payload).refresh) {
       if (generation !== epoch) throw new Error('STALE_SESSION');
@@ -257,7 +281,19 @@ async function reports(mode, message) {
       const refreshed = await refreshFlight;
       if (generation !== epoch) throw new Error('STALE_SESSION');
       if (refreshed.error || !refreshed.data.session) { clearCache(false); statusCache = null; throw new Error('AUTH_REQUIRED'); }
-      response = await send(refreshed.data.session.access_token);
+      token = refreshed.data.session.access_token;
+      response = await send(token);
+      payload = response.ok ? null : await read(response);
+    }
+    // Older v1.3.0 servers reply 400 INVALID_REQUEST to include_active/status_scope on a first page.
+    // Retry once without the new fields; an explicit active-only scope must keep failing rather than
+    // silently returning completed reports instead.
+    if (!response.ok && response.status === 400 && payload?.error?.code === 'INVALID_REQUEST' &&
+        body.include_active === true && body.cursor === null && body.status_scope !== 'active') {
+      const legacyBody = { ...body };
+      delete legacyBody.include_active;
+      delete legacyBody.status_scope;
+      response = await send(token, legacyBody);
       payload = response.ok ? null : await read(response);
     }
     if (generation !== epoch) throw new Error('STALE_SESSION');
@@ -300,7 +336,12 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
   (async () => {
     await ready;
     const type = message.type;
-    if (type === 'STATUS') return status(message);
+    if (type === 'STATUS') {
+      const result = sanitizeStatusResult(await status(message), null);
+      // The safetyreport page context never receives the account UUID.
+      if (role === 'trusted') return result;
+      return { connected: result.connected, signedIn: result.signedIn, error: result.error };
+    }
     if (type === 'SEARCH') return reports('search', message);
     if (type === 'NUMBERS') return reports('numbers', message);
     if (role !== 'trusted') throw new Error('FORBIDDEN');

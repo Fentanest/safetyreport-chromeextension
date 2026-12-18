@@ -28,4 +28,8 @@
 .sr-options-card #cloudTestResult:not(:empty) {margin-top:0;margin-bottom:12px;}
 .sr-options-card:last-child p {font-size:13px;line-height:22px;color:var(--sr-text-muted);}
 .sr-options-card select:last-child {margin-bottom:0;}
+.sr-account-id-row {display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:12px 0 0;padding:10px 12px;border:1px solid var(--sr-border);border-radius:var(--sr-radius-sm);background:var(--sr-surface-2);}
+.sr-account-id-label {flex:none;font-size:12px;font-weight:650;color:var(--sr-text-muted);}
+.sr-account-id {flex:1 1 180px;min-width:0;padding:3px 6px;border:1px solid var(--sr-border);border-radius:6px;background:var(--sr-surface);color:var(--sr-text);font:500 12px/18px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-variant-numeric:tabular-nums;overflow-wrap:anywhere;word-break:break-all;user-select:all;}
+.sr-button.sr-button--sm {min-height:30px;padding:3px 9px;font-size:12px!important;line-height:18px;}
 @media(max-width:480px) {.sr-options {padding:20px 12px 28px;}.sr-options-card {padding:16px;}.sr-options-head h1 {font-size:18px;}}

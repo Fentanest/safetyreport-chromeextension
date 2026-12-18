@@ -89,12 +89,80 @@ test('worker: STATUS shows the cached state instantly; it only re-checks when fo
   const app=await worker({local:{[authKey]:session('a')}});
   const reads=()=>app.calls.filter(c=>c.auth==='getSession').length;
   const first=await app.send({type:'STATUS'});
-  assert.equal(first.connected,true);assert.equal(first.signedIn,true);assert.equal(first.name,'테스트 계정');assert.equal(first.backendMode,undefined);
+  assert.equal(first.connected,true);assert.equal(first.signedIn,true);assert.equal(first.name,undefined);assert.equal(first.userId,'a');assert.equal(first.backendMode,undefined);
   assert.equal(reads(),1,'the first-ever check must still read the session once');
   const second=await app.send({type:'STATUS'});assert.equal(second.signedIn,true);assert.equal(reads(),1);
   await app.send({type:'STATUS',fresh:true});assert.equal(reads(),2);
   await app.chrome.storage.local.set({[authKey]:session('b')});
   await app.send({type:'STATUS'});assert.equal(reads(),3);
+});
+test('worker: STATUS carries the account UUID only to trusted pages and never the Kakao name',async()=>{
+  const app=await worker({local:{[authKey]:session('abc-user')}});
+  const trusted=await app.send({type:'STATUS'},'trusted');
+  assert.equal(trusted.connected,true);assert.equal(trusted.signedIn,true);assert.equal(trusted.error,null);
+  assert.equal(trusted.userId,'abc-user');assert.equal(trusted.name,undefined);
+  assert.equal(Object.keys(trusted).sort().join(','),'connected,error,signedIn,userId');
+  const content=await app.send({type:'STATUS'},'content');
+  assert.equal(content.connected,true);assert.equal(content.signedIn,true);assert.equal(content.error,null);
+  assert.equal(content.name,undefined);assert.equal(content.userId,undefined);assert.equal('userId' in content,false);
+  assert.equal(Object.keys(content).sort().join(','),'connected,error,signedIn');
+});
+test('worker: a legacy srStatusCache name is scrubbed from memory and storage on worker restart',async()=>{
+  const at=Date.now();
+  const legacy={identity:'cloud:a',at,result:{connected:true,signedIn:true,error:null,name:'테스트 계정'}};
+  const app=await worker({local:{[authKey]:session('a'),srStatusCache:legacy},fetchImpl:async()=>{throw new Error('no network expected');}});
+  assert.equal(JSON.stringify(app.stores.local.srStatusCache).includes('테스트 계정'),false);
+  assert.equal('name' in app.stores.local.srStatusCache.result,false);
+  assert.deepEqual(app.stores.local.srStatusCache,{identity:'cloud:a',at,result:{connected:true,signedIn:true,error:null,userId:'a'}});
+  const status=await app.send({type:'STATUS'});
+  assert.equal(status.name,undefined);assert.equal(status.userId,'a');
+  assert.equal(app.calls.filter(c=>c.auth==='getSession').length,0);
+  assert.equal(app.calls.filter(c=>c.url).length,0);
+  const anonymous=await worker({local:{srStatusCache:{identity:'cloud:anonymous',at,result:{connected:false,signedIn:false,error:null,name:'테스트 계정'}}}});
+  assert.equal(anonymous.stores.local.srStatusCache.result.userId,null);
+  assert.equal('name' in anonymous.stores.local.srStatusCache.result,false);
+});
+test('worker: old server INVALID_REQUEST falls back once for first-page all scope, not for active-only scope',async()=>{
+  const bodies=[];
+  const app=await worker({local:{[authKey]:session('a')},fetchImpl:async(_url,options)=>{
+    const body=JSON.parse(options.body);bodies.push(body);
+    if(body.include_active)return new Response(JSON.stringify({error:{code:'INVALID_REQUEST',message:'x',retryable:false},request_id:'r'}),{status:400});
+    return new Response(JSON.stringify(fixture('search-vehicle-first-page')));
+  }});
+  const result=await app.send({type:'SEARCH',kind:'vehicle',query:'12가3456'});
+  assert.equal(result.summary.total,fixture('search-vehicle-first-page').summary.total);
+  assert.equal(bodies.length,2);
+  assert.equal(bodies[0].include_active,true);assert.equal(bodies[0].status_scope,'all');
+  assert.equal('include_active' in bodies[1],false);assert.equal('status_scope' in bodies[1],false);
+
+  const numberBodies=[];
+  const numberApp=await worker({local:{[authKey]:session('a')},fetchImpl:async(_url,options)=>{
+    const body=JSON.parse(options.body);numberBodies.push(body);
+    if(body.include_active)return new Response(JSON.stringify({error:{code:'INVALID_REQUEST'}}),{status:400});
+    return new Response(JSON.stringify(fixture('numbers-first-page')));
+  }});
+  const numbers=await numberApp.send({type:'NUMBERS',kind:'vehicle',query:'12가3456'});
+  assert.equal(numbers.route,'numbers');
+  assert.equal(numberBodies.length,2);
+  assert.equal(numberBodies[0].include_active,true);assert.equal(numberBodies[0].status_scope,'all');
+  assert.equal('include_active' in numberBodies[1],false);assert.equal('status_scope' in numberBodies[1],false);
+
+  const activeBodies=[];
+  const activeApp=await worker({local:{[authKey]:session('a')},fetchImpl:async(_url,options)=>{
+    activeBodies.push(JSON.parse(options.body));
+    return new Response(JSON.stringify({error:{code:'INVALID_REQUEST',message:'x',retryable:false},request_id:'r'}),{status:400});
+  }});
+  await assert.rejects(activeApp.send({type:'SEARCH',kind:'vehicle',query:'12가3456',status_scope:'active'}),/REQUEST_FAILED/);
+  assert.equal(activeBodies.length,1);
+  assert.equal(activeBodies[0].include_active,true);assert.equal(activeBodies[0].status_scope,'active');
+
+  const cursorBodies=[];
+  const cursorApp=await worker({local:{[authKey]:session('a')},fetchImpl:async(_url,options)=>{
+    cursorBodies.push(JSON.parse(options.body));
+    return new Response(JSON.stringify({error:{code:'INVALID_REQUEST',message:'x',retryable:false},request_id:'r'}),{status:400});
+  }});
+  await assert.rejects(cursorApp.send({type:'SEARCH',kind:'vehicle',query:'12가3456',cursor:'abc.def'}),/REQUEST_FAILED/);
+  assert.equal(cursorBodies.length,1);
 });
 test('worker: a cached STATUS survives a worker restart without any network call; a changed account does not reuse it',async()=>{
   const app=await worker({local:{[authKey]:session('a')}});
