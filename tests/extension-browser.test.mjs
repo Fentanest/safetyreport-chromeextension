@@ -462,19 +462,36 @@ test('popup disposition renders a 2-column grid with tone dots, tabular counts a
   const browser=await chromium.launch({executablePath:CHROME,headless:true,args:['--no-sandbox']});
   try{
     const summary=structuredClone(FIXTURES.summary);
-    summary.summary.disposition_6.no_punish_closed=2;
+    // 6개 일반 항목(3행×2열) + 맨 뒤 전체 폭 한 줄을 모두 채운다.
+    Object.assign(summary.summary.disposition_6,{admin_order:1,field_remedy:1,no_punish_closed:2});
     summary.watchlist_count=2;summary.duplicate_plate_count=3;
     const page=await popupHarness(browser,{summary});
-    const grid=await page.locator('.sr-disposition-grid').evaluate(el=>({
-      columns:getComputedStyle(el).gridTemplateColumns.trim().split(/\s+/).length,
-      labels:[...el.querySelectorAll('.sr-disposition-text')].map(n=>n.textContent),
-      count:(()=>{const s=getComputedStyle(el.querySelector('.sr-disposition-count'));return {weight:s.fontWeight,variant:s.fontVariantNumeric,align:s.textAlign,white:s.whiteSpace};})(),
-      dots:[...el.querySelectorAll('.sr-disposition-dot')].map(n=>getComputedStyle(n).backgroundColor),
-      sub:el.querySelector('.sr-disposition-sub')?.textContent||'',
-    }));
+    const grid=await page.locator('.sr-disposition-grid').evaluate(el=>{
+      const rect=e=>e.getBoundingClientRect(), items=[...el.children], sub=el.querySelector('.sr-disposition-sub');
+      return {
+        columns:getComputedStyle(el).gridTemplateColumns.trim().split(/\s+/).length,
+        labels:[...el.querySelectorAll('.sr-disposition-text')].map(n=>n.textContent.trim()),
+        count:(()=>{const s=getComputedStyle(el.querySelector('.sr-disposition-count'));return {weight:s.fontWeight,variant:s.fontVariantNumeric,align:s.textAlign,white:s.whiteSpace};})(),
+        dots:[...el.querySelectorAll('.sr-disposition-dot')].map(n=>getComputedStyle(n).backgroundColor),
+        sub:sub?.textContent||'',
+        items:items.map(n=>({label:n.querySelector('.sr-disposition-text').textContent.trim(),wide:n.classList.contains('sr-disposition-item--wide'),col:getComputedStyle(n).gridColumnStart,h:Math.round(rect(n).height),top:Math.round(rect(n).top)})),
+        subLine:{text:sub?.textContent,top:Math.round(rect(sub).top),parentTop:Math.round(rect(sub.closest('.sr-disposition-item')).top),parentH:Math.round(rect(sub.closest('.sr-disposition-item')).height)},
+      };
+    });
     assert.equal(grid.columns,2,JSON.stringify(grid));
-    assert.deepEqual(grid.labels,['과태료','범칙금','경고·계도','불수용·처분불가','미확인']);
+    assert.deepEqual(grid.labels,['과태료','범칙금','경고·계도','시정·정비명령','현장 조치','미확인','불수용·처분불가 (처분불가 종결 2)']);
     assert.ok(grid.sub.includes('처분불가 종결 2'),grid.sub);
+    // 일반 셀 6개는 모두 같은 1줄 높이로 3행×2열, 종결 항목만 맨 뒤 전체 폭 1줄.
+    const normal=grid.items.filter(x=>!x.wide), wide=grid.items.filter(x=>x.wide);
+    assert.equal(normal.length,6,JSON.stringify(grid.items));
+    assert.equal(wide.length,1,JSON.stringify(grid.items));
+    assert.equal(new Set(normal.map(x=>x.h)).size,1,JSON.stringify(normal));
+    assert.equal(new Set(normal.map(x=>x.top)).size,3,JSON.stringify(normal));
+    assert.equal(grid.items.at(-1).wide,true,JSON.stringify(grid.items));
+    assert.equal(wide[0].col,'1',JSON.stringify(grid.items));
+    assert.equal(wide[0].h,normal[0].h,JSON.stringify(grid.items));
+    assert.ok(Math.abs(grid.subLine.top-grid.subLine.parentTop)<=4,JSON.stringify(grid.subLine));
+    assert.equal(grid.subLine.parentH,normal[0].h,JSON.stringify(grid.subLine));
     assert.equal(grid.count.variant,'tabular-nums');
     assert.equal(grid.count.align,'right');
     assert.equal(grid.count.white,'nowrap');
@@ -586,6 +603,74 @@ test('popup header keeps the full account chip and sync line inside 384px',async
     assert.ok(sizes.syncText.includes('방금 전'),JSON.stringify(sizes));
     assert.ok(sizes.syncRight<=sizes.headerRight,JSON.stringify(sizes));
     assert.ok(sizes.rootScroll<=384,JSON.stringify(sizes));
+    await page.close();
+  }finally{await browser.close();}
+});
+
+test('312px address panel keeps plate + 3 badges on one line and moves ★ 감시 to the meta line',async()=>{
+  const browser=await chromium.launch({executablePath:CHROME,headless:true,args:['--no-sandbox']});
+  try{
+    const data=structuredClone(fx('search-vehicle-active-first-page'));
+    data.reports.items.forEach((item,i)=>{
+      item.vehicle_number=i%2?'34나5678':'12가3456';
+      item.manager_name=i%2?'김담당':'박담당';
+      item.agency_name_current='예시 종로경찰서';item.agency_name_original='예시 종로경찰서';
+    });
+    const page=await browser.newPage({viewport:{width:1366,height:768}});
+    await page.addInitScript(({base,data})=>{
+      const attach=Element.prototype.attachShadow;
+      Element.prototype.attachShadow=function(options){return attach.call(this,{...options,mode:'open'});};
+      window.chrome={runtime:{getURL:n=>base+n,lastError:null,onMessage:{addListener(){}},sendMessage:(_m,cb)=>cb({data})},
+        storage:{sync:{get:(_k,cb)=>cb({theme:'light'}),onChanged:{addListener(){}}},onChanged:{addListener(){}}}};
+    },{base:`${url('')}/`,data});
+    await page.goto(url('tests/fixture.html'));
+    await page.addScriptTag({url:url('shared-ui.js')});await page.addScriptTag({url:url('content.js')});
+    await page.locator('#add1').evaluate((el,address)=>{el.textContent=address;},'서울특별시 종로구 사직로 161');
+    await page.locator('#sr-address-panel-host .sr-record-key').first().waitFor();
+    await page.waitForTimeout(80);
+    const m=await page.locator('#sr-address-panel-host').evaluate(host=>{
+      const root=host.shadowRoot;
+      const card=[...root.querySelectorAll('.sr-record')].find(c=>[...c.querySelectorAll('.sr-record-badges > *')].some(b=>b.textContent.includes('40,000원')));
+      const rect=e=>{const r=e.getBoundingClientRect();return {top:Math.round(r.top),left:Math.round(r.left),h:Math.round(r.height)};};
+      const line1=card.querySelector('.sr-record-line1'),key=card.querySelector('.sr-record-key'),badges=card.querySelector('.sr-record-badges'),meta=card.querySelector('.sr-record-meta');
+      return {panelWidth:Math.round(root.querySelector('.sr-panel').getBoundingClientRect().width),
+        key:rect(key),line1Height:Math.round(line1.getBoundingClientRect().height),
+        badges:[...badges.children].map(n=>({text:n.textContent.trim(),...rect(n)})),
+        badgeText:badges.textContent,metaText:meta?.textContent||''};
+    });
+    assert.equal(m.panelWidth,312,JSON.stringify(m));
+    assert.deepEqual(m.badges.map(b=>b.text),['주정차위반','수용','과태료 40,000원'],JSON.stringify(m));
+    assert.equal(new Set(m.badges.map(b=>b.top)).size,1,JSON.stringify(m));
+    assert.equal(m.key.top,m.badges[0].top,JSON.stringify(m));
+    assert.equal(m.line1Height,m.key.h,JSON.stringify(m));
+    assert.ok(!m.badgeText.includes('감시'),m.badgeText);
+    assert.ok(m.metaText.includes('★ 감시'),m.metaText);
+    await page.close();
+  }finally{await browser.close();}
+});
+
+test('an open options tab follows a theme change made in the popup',async()=>{
+  const browser=await chromium.launch({executablePath:CHROME,headless:true,args:['--no-sandbox']});
+  try{
+    const page=await browser.newPage({viewport:{width:800,height:900}});
+    await page.addInitScript(({base})=>{
+      const listeners=[];
+      window.__emitTheme=value=>listeners.forEach(fn=>fn({theme:{newValue:value}},'sync'));
+      window.chrome={runtime:{id:'abcdefghijklmnopabcdefghijklmnop',lastError:null,getURL:n=>base+n,
+        onMessage:{addListener(){}},sendMessage:(_m,cb)=>cb({data:{connected:true,signedIn:false}})},
+        storage:{sync:{get:(_k,cb)=>cb({theme:'light'}),set:async()=>{},onChanged:{addListener(){}}},
+          onChanged:{addListener:fn=>listeners.push(fn)}}};
+    },{base:`${url('')}/`});
+    await page.goto(url('options.html'));
+    await page.waitForFunction(()=>document.getElementById('status')?.textContent!=='계정 확인 중…');
+    assert.equal(await page.evaluate(()=>document.documentElement.dataset.srTheme),'light');
+    assert.equal(await page.locator('#theme').inputValue(),'light');
+    await page.evaluate(()=>window.__emitTheme('dark'));
+    assert.equal(await page.evaluate(()=>document.documentElement.dataset.srTheme),'dark');
+    assert.equal(await page.locator('#theme').inputValue(),'dark');
+    await page.evaluate(()=>window.__emitTheme('system'));
+    assert.equal(await page.evaluate(()=>document.documentElement.dataset.srTheme),'light');
+    assert.equal(await page.locator('#theme').inputValue(),'system');
     await page.close();
   }finally{await browser.close();}
 });

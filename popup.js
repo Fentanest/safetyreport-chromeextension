@@ -103,7 +103,11 @@
     const barTotal=segments.reduce((sum,x)=>sum+x.n,0);
     const bar=barTotal>0?`<div class="sr-compact-bar">${segments.filter(x=>x.n>0).map(x=>`<span class="sr-bar-seg sr-bar-seg--${x.tone}" style="width:${(x.n/barTotal*100).toFixed(3)}%" title="${SRUI.esc(x.label)} ${SRUI.count(x.n)}건"></span>`).join('')}</div>`:'';
     const visible=segments.filter(x=>x.n>0);
-    const grid=visible.length?`<div class="sr-disposition-grid">${visible.map(x=>`<div class="sr-disposition-item sr-disposition-item--${x.tone}"><span class="sr-disposition-label"><i class="sr-disposition-dot" aria-hidden="true"></i><span class="sr-disposition-text">${SRUI.esc(x.label)}</span></span><b class="sr-disposition-count sr-numeric">${SRUI.count(x.n)}</b>${x.closed>0?`<small class="sr-disposition-sub">처분불가 종결 ${SRUI.count(x.closed)}</small>`:''}</div>`).join('')}</div>`:'';
+    // 종결 건이 있는 불수용·처분불가만 전체 폭 한 줄로 맨 뒤에 둔다. 나머지는 모두 같은 1줄 높이로 2열에 채운다.
+    const isWide=x=>x.tone==='reject'&&x.closed>0;
+    const ordered=[...visible.filter(x=>!isWide(x)),...visible.filter(isWide)];
+    const item=x=>`<div class="sr-disposition-item sr-disposition-item--${x.tone}${isWide(x)?' sr-disposition-item--wide':''}"><span class="sr-disposition-label"><i class="sr-disposition-dot" aria-hidden="true"></i><span class="sr-disposition-text">${SRUI.esc(x.label)}${isWide(x)?` <small class="sr-disposition-sub">(처분불가 종결 ${SRUI.count(x.closed)})</small>`:''}</span></span><b class="sr-disposition-count sr-numeric">${SRUI.count(x.n)}</b></div>`;
+    const grid=ordered.length?`<div class="sr-disposition-grid">${ordered.map(item).join('')}</div>`:'';
     const f=s.fine_amount||{};
     const sum=f.confirmed_sum_won===null||f.confirmed_sum_won===undefined?'확인된 금액 없음':SRUI.money(f.confirmed_sum_won);
     const watch=num(data.watchlist_count), dup=num(data.duplicate_plate_count);

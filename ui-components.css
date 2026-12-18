@@ -184,6 +184,16 @@
 .sr-record-top {gap:8px;}
 .sr-record-badges {gap:4px;}
 .sr-record-key.sr-plate {padding:2px 7px;white-space:nowrap;flex:none;}
+/* 312px 주소 패널에서도 [34나5678] [주정차위반] [수용] [과태료 40,000원]이 한 줄에 들어가도록
+   컴팩트 간격만 다듬는다. content.js가 같은 shadow root에 주입하는 밀도 규칙보다 구체도를 높여 덮어쓴다. */
+@container sr-panel (max-width: 440px) {
+  .sr-panel .sr-record-list {padding-inline:8px;}
+  .sr-ui .sr-record {padding-inline:7px;}
+  .sr-ui .sr-record-line1 {gap:4px;}
+  .sr-ui .sr-record-key.sr-plate {padding-inline:6px;}
+  .sr-ui .sr-record-badges {gap:3px;}
+  .sr-ui .sr-badge {padding-inline:4px;}
+}
 .sr-plain-count:empty {display:none;}
 /* 컴팩트 폭(차량 340 / 주소 312)에서도 [아이콘] 제목 [건수]를 한 줄로 유지한다. */
 .sr-panel .sr-header-title {gap:6px;font-size:var(--sr-font-title);flex-wrap:nowrap;white-space:nowrap;min-width:0;}

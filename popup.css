@@ -50,12 +50,14 @@ body{font:400 var(--sr-font-body)/1.5 var(--sr-font)}
 .sr-disposition-head b{color:var(--sr-text);font-size:var(--sr-font-meta);white-space:nowrap}
 .sr-disposition-card .sr-compact-bar{margin:4px 0 5px}
 .sr-disposition-card .sr-disposition-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:5px 14px;margin:4px 0 0}
-.sr-disposition-item{display:grid;grid-template-columns:minmax(0,1fr) auto;grid-template-rows:auto auto;align-items:center;column-gap:6px;min-width:0}
+.sr-disposition-item{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;column-gap:6px;min-width:0}
 .sr-disposition-label{display:flex;align-items:center;gap:5px;min-width:0;font-size:var(--sr-font-meta);color:var(--sr-text)}
 .sr-disposition-dot{width:7px;height:7px;border-radius:50%;flex:none}
 .sr-disposition-text{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.sr-disposition-count{grid-column:2;grid-row:1;font-weight:700;color:var(--sr-text);text-align:right;white-space:nowrap;font-variant-numeric:tabular-nums}
-.sr-disposition-sub{grid-column:1 / -1;grid-row:2;padding-left:12px;font-size:10.5px;line-height:13px;color:var(--sr-text-muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.sr-disposition-count{grid-column:2;font-weight:700;color:var(--sr-text);text-align:right;white-space:nowrap;font-variant-numeric:tabular-nums}
+.sr-disposition-sub{font-size:10.5px;color:var(--sr-text-muted);white-space:nowrap}
+/* 종결 건이 있는 불수용·처분불가는 마지막 행 전체 폭을 써서 라벨과 숫자가 한 줄에 정렬된다. */
+.sr-disposition-item--wide{grid-column:1 / -1}
 .sr-disposition-item--fine .sr-disposition-dot{background:var(--sr-tone-fine-base)}
 .sr-disposition-item--penalty .sr-disposition-dot{background:var(--sr-tone-penalty-base)}
 .sr-disposition-item--partial .sr-disposition-dot{background:var(--sr-tone-partial-base)}

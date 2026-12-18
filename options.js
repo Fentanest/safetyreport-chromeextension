@@ -60,6 +60,12 @@
     catch { return null; }
   }
   chrome.storage.onChanged.addListener((changes, area) => {
+    // 팝업에서 테마를 바꾸면 이미 열려 있는 설정 탭도 즉시 따라가도록 한다.
+    if (area === 'sync' && changes.theme) {
+      theme.value = changes.theme.newValue || 'system';
+      applyTheme(theme.value);
+      return;
+    }
     if (area !== 'local') return;
     if (Object.entries(changes).some(([key, value]) => /^sb-.+-auth-token$/.test(key)
       && accountIdentity(value.oldValue) !== accountIdentity(value.newValue))) scheduleRefresh();

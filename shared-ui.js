@@ -248,6 +248,7 @@ globalThis.SRUI = (() => {
     const statusText = item.status_label || (st ? st.name : '결과 미상');
     const statusBadge = `<span class="sr-badge sr-badge--${statusTone}${item.status === 'supplement' ? ' sr-badge--supplement' : ''}">${esc(statusText)}</span>`;
     const watch = item.is_watched === true ? '<span class="sr-record-watch" title="감시 중">★ 감시</span>' : '';
+    // 감시 표시는 상단 배지 줄을 넘기지 않도록 카드 하단 메타 줄로 옮긴다.
     const rating = Number.isInteger(item.rating) && item.rating >= 1 && item.rating <= 5
       ? `<span class="sr-rating"><span aria-hidden="true">${'★'.repeat(item.rating)}${'☆'.repeat(5 - item.rating)}</span><span class="sr-sr-only">별점 ${item.rating}/5</span></span>` : '';
 
@@ -272,10 +273,11 @@ globalThis.SRUI = (() => {
     else if (answered) metaParts.push(omitPlate ? esc(answered) : `답변 ${esc(answered)}`);
     // 주소 박스에서는 헤더에 이미 주소가 있으므로 카드에서 반복하지 않는다.
     if (contextKind !== 'address' && item.address) metaParts.push(esc(item.address));
+    if (watch) metaParts.push(watch);
 
     const past = item.agency_name_original && item.agency_name_current && item.agency_name_original !== item.agency_name_current
       ? `<p class="sr-record-past">당시 ${esc(item.agency_name_original)}</p>` : '';
-    const badges = categoryChip + statusBadge + dispositionBadge(item) + watch + (lawLine ? '' : rating);
+    const badges = categoryChip + statusBadge + dispositionBadge(item) + (lawLine ? '' : rating);
     const inner = `<div class="sr-record-line1">${key}<div class="sr-record-badges">${badges}</div></div>${lawLine}${metaParts.length ? `<div class="sr-record-meta sr-record-meta-inline">${metaParts.join('<span class="sr-meta-sep"> · </span>')}</div>` : ''}${past}`;
     return `<article class="sr-record sr-record--${statusTone}">${url ? `<a class="sr-record-main" href="${url}" target="_blank" rel="noopener noreferrer" aria-label="${esc(label)} 안전신문고 원문">${inner}</a>` : `<div class="sr-record-main">${inner}</div>`}</article>`;
   }

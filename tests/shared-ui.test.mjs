@@ -174,3 +174,14 @@ test('new helpers escape untrusted strings and never expose private content',()=
   assert.ok(!ui.errorText('STALE_SESSION').includes('모드'));
   assert.ok(ui.errorText('CLOUD_SHORT_VEHICLE_UNSUPPORTED').includes('차량번호 길이가 서버 기준과 맞지 않습니다'));
 });
+
+test('★ 감시 stays out of the top badge row and rides the bottom meta line',()=>{
+  const html=ui.record({status:'accepted',disposition:'fine',amount_kind:'fine',confirmed_amount_won:40000,
+    vehicle_number:'34나5678',violation_law:'도로교통법 제32조',report_date:'2026-12-16',is_watched:true});
+  const badgeStart=html.indexOf('class="sr-record-badges"'), badgeEnd=html.indexOf('</div>',badgeStart);
+  assert.ok(badgeStart>=0&&badgeEnd>badgeStart,html);
+  assert.ok(!html.slice(badgeStart,badgeEnd).includes('sr-record-watch'),html.slice(badgeStart,badgeEnd));
+  assert.ok(html.includes('class="sr-record-meta sr-record-meta-inline"'),html);
+  assert.ok(html.includes('sr-record-watch'),html);
+  assert.ok(html.indexOf('sr-record-watch')>badgeEnd,html);
+});
