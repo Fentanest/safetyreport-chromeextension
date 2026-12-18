@@ -151,6 +151,10 @@ function sanitizeStatusResult(result, identity) {
     error: typeof result?.error === 'string' ? result.error : null,
     userId: typeof result?.userId === 'string' && result.userId ? result.userId : null,
   };
+  if (!clean.signedIn) {
+    clean.userId = null;
+    return clean;
+  }
   if (!clean.userId && typeof identity === 'string' && identity.startsWith('cloud:')) {
     const id = identity.slice('cloud:'.length);
     if (id && id !== 'anonymous' && id !== 'unconfigured') clean.userId = id;

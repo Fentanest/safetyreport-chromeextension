@@ -122,6 +122,21 @@ test('worker: a legacy srStatusCache name is scrubbed from memory and storage on
   assert.equal(anonymous.stores.local.srStatusCache.result.userId,null);
   assert.equal('name' in anonymous.stores.local.srStatusCache.result,false);
 });
+test('worker: failed refresh never fills the expired account UUID into a signed-out STATUS',async()=>{
+  const expired={...session('a'),expires_at:1};
+  const app=await worker({local:{[authKey]:expired},auth:{
+    refreshSession:async()=>({error:{message:'expired'},data:{session:null}}),
+  }});
+  const status=await app.send({type:'STATUS'},'trusted');
+  assert.equal(status.signedIn,false);assert.equal(status.connected,false);
+  assert.equal(status.userId,null);assert.equal(status.name,undefined);
+  assert.equal(app.calls.filter(c=>c.auth==='getSession').length,1);
+  assert.equal(app.stores.local.srStatusCache.identity,'cloud:a');
+  assert.equal(app.stores.local.srStatusCache.result.signedIn,false);
+  assert.equal(app.stores.local.srStatusCache.result.userId,null);
+  const content=await app.send({type:'STATUS'},'content');
+  assert.equal(content.signedIn,false);assert.equal(content.userId,undefined);assert.equal('userId' in content,false);
+});
 test('worker: old server INVALID_REQUEST falls back once for first-page all scope, not for active-only scope',async()=>{
   const bodies=[];
   const app=await worker({local:{[authKey]:session('a')},fetchImpl:async(_url,options)=>{
