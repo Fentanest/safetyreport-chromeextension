@@ -85,6 +85,15 @@ test('release build follows VERSION, includes cloud config, and replaces ZIP wit
     assert.deepEqual(packaged.permissions, ['storage', 'identity', 'clipboardWrite']);
     assert.deepEqual(packaged.host_permissions, ['https://supabase.release-fixture.example/*']);
     assert.equal(packaged.optional_permissions, undefined); assert.equal(packaged.optional_host_permissions, undefined);
+    // v1.4.0: 4종 공식 아이콘 세트 + 루트 사본이 ZIP에 모두 들어가고 매니페스트에 32px가 등록된다.
+    for (const name of ['icon.png', 'icons/icon16.png', 'icons/icon32.png', 'icons/icon48.png', 'icons/icon128.png']) {
+      assert.ok(entries.includes(name), `missing ${name}`);
+    }
+    assert.equal(packaged.icons['16'], 'icons/icon16.png');
+    assert.equal(packaged.icons['32'], 'icons/icon32.png');
+    assert.equal(packaged.icons['48'], 'icons/icon48.png');
+    assert.equal(packaged.icons['128'], 'icons/icon128.png');
+    assert.equal(packaged.action.default_icon['32'], 'icons/icon32.png');
     assert.ok(!JSON.stringify(packaged).includes('alarms') && !JSON.stringify(packaged).includes('notifications'));
     assert.ok(!bundle.includes('chrome.alarms') && !bundle.includes('chrome.notifications'), 'the bundle has no PC alarm or notification path');
     const content = await readFile('content.js','utf8');

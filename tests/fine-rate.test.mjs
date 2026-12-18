@@ -67,3 +67,17 @@ test('manager rates round original counts to one decimal instead of using pre-ro
   const large = { ...manager(), total: 2000, status: { ...manager().status, accepted: 333 }, disposition: { fine: 333 } };
   ratio(ui.managers({ items: [large] }), '16.7% (333/2,000건)', '16.7% (333/2,000건)');
 });
+
+test('disposition_6 and active_count are auxiliary chips that never move the completed denominator', () => {
+  const p = { ...manager(), total: 10,
+    disposition_6: { fine: 3, penalty: 0, warning: 0, admin_order: 2, field_remedy: 1, no_punish: 0, no_punish_closed: 0, investigation: 1, unknown: 0 },
+    active_count: 2 };
+  const html = ui.managers({ items: [p] }, true);
+  ratio(html, '80.0% (8/10건)', '30.0% (3/10건)');
+  assert.ok(html.includes('일부 수용 1건'));
+  assert.ok(html.includes('고유 완료 신고 기준 · 결과 미상 포함'));
+  for (const chip of ['시정 2', '현장 1', '조사 1', '처리 중 2건']) assert.ok(html.includes(chip), chip);
+  assert.ok(!html.includes('sr-manager-chip sr-badge--penalty'), '0건 처분은 칩으로 꾸미지 않는다');
+  // 보조 값이 늘어나도 완료 분모는 그대로다.
+  ratio(ui.managers({ items: [{ ...p, active_count: 9, disposition_6: { ...p.disposition_6, admin_order: 8 } }] }), '80.0% (8/10건)', '30.0% (3/10건)');
+});
