@@ -27,7 +27,7 @@ for (const file of ['popup.html','popup.css','popup.js','options.html','options.
   'content.js','content.css','shared-ui.js','ui-tokens.css','ui-components.css','icon.png']) {
   await copyFile(file, resolve(out, file));
 }
-for (const file of ['icon16.png','icon48.png','icon128.png']) await copyFile(`icons/${file}`, resolve(out, 'icons', file));
+for (const file of ['icon16.png','icon32.png','icon48.png','icon128.png']) await copyFile(`icons/${file}`, resolve(out, 'icons', file));
 await copyFile('assets/kakao_login_kr_medium.svg', resolve(out, 'assets', 'kakao_login_kr_medium.svg'));
 await build({ entryPoints: ['src/background.js'], bundle: true, format: 'esm', platform: 'browser',
   target: 'chrome120', outfile: resolve(out, 'background.js'), legalComments: 'none',

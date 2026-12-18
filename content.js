@@ -12,11 +12,12 @@
     timer: null, open: false, dismissed: false, data: null, copying: false, cancelCopy: false, managerOpen: false,
     collapsed: false, // address-only, changed exclusively by the manual fold button
     clearTimer: null, loading: false, status: '', // independent of the current source DOM node
+    scope: 'all', // 상태 필터 탭: 'all' | 'active' | 'completed'
   }]));
   const panels = {};
   const DATA_TTL = 60_000;
   const EDGE = 12, GAP = 10;
-  const ADDRESS_WIDTH = 364, FOLDED_ADDRESS_WIDTH = 220, VEHICLE_WIDTH = 420, MIN_VEHICLE_WIDTH = 280;
+  const ADDRESS_WIDTH = 312, FOLDED_ADDRESS_WIDTH = 188, VEHICLE_WIDTH = 340, MIN_VEHICLE_WIDTH = 256;
   let theme = 'system', scanQueued = false, positionQueued = false;
   const themeValue = () => theme === 'system'
     ? (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light') : theme;
@@ -44,39 +45,42 @@
     // ui-tokens.css/ui-components.css directly in light DOM and never see this stylesheet, so these rules only
     // ever affect the two website panels, never the popup or the options page.
     const style = document.createElement('style');
-    style.textContent = `:host{all:initial;display:block;--sr-font-body:13px;--sr-font-meta:12px;--sr-font-title:15px;--sr-font-key:14px;--sr-font-metric:20px}
+    style.textContent = `:host{all:initial;display:block;--sr-font-body:12px;--sr-font-meta:11px;--sr-font-title:13px;--sr-font-key:12.5px;--sr-font-metric:17px;--sr-font-badge:11px;--sr-font-amount:13.5px}
 .sr-ui{width:100%;line-height:1.4}
 .sr-panel{width:100%;height:auto}
-.sr-panel-header{align-items:flex-start;padding:10px 12px}
+.sr-panel-header{align-items:flex-start;padding:7px 10px}
 .sr-panel-content{overflow-x:hidden}
-.sr-header-title{line-height:21px}
-.sr-header-caption{line-height:18px}
+.sr-header-title{line-height:18px}
+.sr-header-caption{line-height:16px}
 .sr-icon-badge{width:24px;height:24px}
 .sr-icon-badge svg{width:14px;height:14px}
 .sr-plain-count{height:19px;padding:0 7px}
-.sr-button{min-height:28px;padding:4px 8px}
-.sr-icon-button{width:28px;height:28px}
-.sr-section{padding:10px 12px}
-.sr-section-heading{margin-bottom:8px}
-.sr-section-title{line-height:19px}
-.sr-section.sr-tile{margin:8px 12px;padding:10px}
-.sr-section.sr-tile:last-child{margin-bottom:8px}
+.sr-button{min-height:26px;padding:3px 7px}
+.sr-icon-button{width:26px;height:26px}
+.sr-section{padding:8px 10px}
+.sr-section-heading{margin-bottom:6px}
+.sr-section-title{line-height:18px}
+.sr-section.sr-tile{margin:6px 10px;padding:8px}
+.sr-section.sr-tile:last-child{margin-bottom:6px}
 .sr-bar{height:6px;margin-bottom:8px}
-.sr-legend-item,.sr-disposition,.sr-amount-line,.sr-note,.sr-officer-agency,.sr-officer-results,.sr-record-meta,.sr-record-agency,.sr-record-address,.sr-record-foot,.sr-panel-footer{line-height:18px}
-.sr-amount-line{margin-top:8px;padding-top:8px}
-.sr-officer{padding:8px 0}
-.sr-record-list{padding:0 12px 8px;gap:6px}
-.sr-record{padding:9px}
-.sr-record-key{line-height:19px}
-.sr-record-law{line-height:19px;margin-bottom:4px}
-.sr-record-top{margin-bottom:5px}
-.sr-badge{min-height:22px;line-height:18px;padding:1px 7px}
-.sr-list-heading{padding:10px 12px 6px}
-.sr-panel-footer{padding:7px 12px}
-.sr-more{margin:8px 12px 10px}
-.sr-ui details>summary{min-height:26px}
-.sr-ui details>summary.sr-officer-summary{min-height:28px;line-height:21px}
-.sr-panel-content>p.sr-note{margin:10px!important;padding:10px;line-height:18px}
+.sr-legend-item,.sr-disposition,.sr-amount-line,.sr-note,.sr-officer-agency,.sr-officer-results,.sr-record-meta,.sr-record-agency,.sr-record-address,.sr-record-foot,.sr-panel-footer{line-height:16px}
+.sr-amount-line{margin-top:6px;padding-top:6px}
+.sr-officer{padding:6px 0}
+.sr-compact-summary{padding:0 10px 6px}
+.sr-scope-tabs{padding:4px 0 4px}
+.sr-dup-banner{padding:4px 10px}
+.sr-record-list{padding:0 10px 8px;gap:5px}
+.sr-record{padding:7px 9px}
+.sr-record-key{line-height:17px}
+.sr-record-line1{margin-bottom:4px}
+.sr-record-law{line-height:16px;margin-bottom:3px}
+.sr-badge{min-height:18px;line-height:15px;padding:0 5px}
+.sr-list-heading{padding:8px 10px 5px}
+.sr-panel-footer{padding:5px 10px}
+.sr-more{margin:6px 10px 8px}
+.sr-ui details>summary{min-height:22px}
+.sr-ui details>summary.sr-officer-summary{min-height:24px;line-height:18px}
+.sr-panel-content>p.sr-note{margin:8px!important;padding:8px;line-height:16px}
 .sr-panel-collapsed .sr-panel-content,.sr-panel-collapsed .sr-panel-footer{display:none}`;
     root.append(style);
     const shell = document.createElement('div');
@@ -92,6 +96,10 @@
       if (action === 'more-managers') loadMoreManagers(kind);
       if (action === 'copy') copyNumbers(kind);
       if (action === 'cancel-copy') states[kind].cancelCopy = true;
+      if (action === 'scope') {
+        const next = event.target.closest('button')?.dataset.scope;
+        if (next && next !== states[kind].scope) { states[kind].scope = next; search(kind); }
+      }
       if (action === 'toggle-collapse') {
         const st = states[kind];
         st.collapsed = !st.collapsed;
@@ -115,7 +123,7 @@
     const aw = Math.max(0, Math.min(states.address.collapsed ? FOLDED_ADDRESS_WIDTH : ADDRESS_WIDTH, vw-EDGE*2));
     const sideRoom = vw - EDGE*2 - aw - GAP;
     const stacked = both && sideRoom < MIN_VEHICLE_WIDTH;
-    const addressTop = oy + (stacked || vh < 700 ? EDGE : Math.min(70, vh-EDGE));
+    const addressTop = oy + (stacked || vh < 700 ? EDGE : Math.min(60, vh-EDGE));
     const place = (p, width, left, top, maxHeight) => {
       Object.assign(p.host.style,{width:`${width}px`,left:`${left}px`,top:`${top}px`});
       p.host.style.removeProperty('height');
@@ -139,7 +147,7 @@
         if (both) { width = Math.min(width,sideRoom); left = ox+EDGE; }
         const below = Math.max(0,oy+vh-EDGE-(rect.bottom+6));
         const above = Math.max(0,rect.top-6-(oy+EDGE));
-        maxHeight = Math.min(availableHeight,Math.max(below,above,160));
+        maxHeight = Math.min(availableHeight,Math.max(below,above,160),440);
         top = below >= Math.min(above,200) ? rect.bottom+6 : rect.top-6-maxHeight;
         top = Math.max(oy+EDGE,Math.min(top,oy+vh-EDGE-maxHeight));
       }
@@ -166,7 +174,7 @@
   }
   function invalidate(kind) {
     const s = states[kind]; clearTimeout(s.timer); s.generation++; s.data = null; s.cancelCopy = true; s.managerOpen = false;
-    s.loadedAt = 0; s.loading = s.reportsLoading = s.managersLoading = false; s.message = ''; s.status = '';
+    s.loadedAt = 0; s.loading = s.reportsLoading = s.managersLoading = false; s.message = ''; s.status = ''; s.scope = 'all';
   }
   function show(kind) {
     states[kind].open = true; states[kind].dismissed = false;
@@ -179,21 +187,24 @@
     const s = states[kind], p = panel(kind), data = s.data;
     if (message) s.status = message;
     const heading = kind === 'vehicle' ? '이 차량의 내 신고' : '이 주소의 내 신고';
-    const scope = '클라우드 · 내가 공유한 완료 신고';
-    const total = Number(data?.summary?.total || 0), missing = Number(data?.summary?.report_number_missing || 0);
-    // a search that genuinely matched nothing doesn't need the result/disposition tiles or an empty-list box;
-    // one line says so. This only changes the content-script panels — shared-ui.js's summary()/records() (used
-    // by popup.js/options.js too) are untouched.
-    const zeroState = !!data && total === 0;
+    const footerText = '내가 공유한 신고 (처리 중 포함)';
+    const completedTotal = Number(data?.summary?.total || 0);
+    const activeTotal = Number(data?.summary?.active_counts?.total || 0);
+    const allTotal = completedTotal + activeTotal;
+    const missing = Number(data?.summary?.report_number_missing || 0);
+    // 완료가 0건이어도 처리 중 건이 있으면 0건 화면으로 감추지 않는다.
+    const zeroState = !!data && allTotal === 0;
     const collapsible = kind === 'address';
     const collapsed = collapsible && s.collapsed;
     const collapseButton = collapsible
       ? `<button class="sr-icon-button" data-action="toggle-collapse" aria-expanded="${!collapsed}" aria-label="${collapsed ? '패널 펼치기' : '패널 접기'}">${SRUI.icon(collapsed ? 'chevronDown' : 'chevronUp')}</button>`
       : '';
+    const banner = kind === 'vehicle' && data ? SRUI.duplicateBanner(data.plate_stats, data.summary?.active_counts) : '';
     const body = !data ? `<p class="sr-section sr-note" role="status">${SRUI.esc(s.status || (kind === 'address' && !s.query ? '주소를 선택해 주세요.' : '조회 중…'))}</p>`
       : zeroState ? `<p class="sr-section sr-note" role="status">${SRUI.esc(kind === 'vehicle' ? '이 차량으로 내 신고가 없습니다.' : '이 주소로 내 신고가 없습니다.')}</p>`
-      : `${s.message?`<p class="sr-section sr-note" role="status">${SRUI.esc(s.message)}</p>`:''}${SRUI.summary(data.summary)}${kind==='address'?SRUI.managers(data.managers,s.managerOpen):''}${SRUI.records(data.reports)}${data.reports?.next_cursor?`<button class="sr-button sr-more" data-action="more" ${s.reportsLoading?'disabled':''}>${s.reportsLoading?'불러오는 중…':'신고 더 보기'}</button>`:''}`;
-    p.shell.innerHTML = `<header class="sr-panel-header"><div class="sr-header-copy"><div class="sr-header-title"><span class="sr-icon-badge">${SRUI.icon(kind === 'vehicle' ? 'car' : 'pin')}</span>${heading}<span class="sr-plain-count">${data ? `${SRUI.count(total)}건` : ''}</span></div><p class="sr-header-caption">${SRUI.queryBadge(kind, s.query)}</p></div><div class="sr-header-actions">${data && total>missing ? `<button class="sr-button" data-action="copy">${SRUI.icon('copy','sr-icon-sm')}신고번호 복사</button>` : ''}${collapseButton}<button class="sr-icon-button" data-action="close" aria-label="닫기">${SRUI.icon('close')}</button></div></header><div class="sr-panel-content">${body}</div><footer class="sr-panel-footer"><span>${s.copying?'신고번호를 모으는 중…':SRUI.esc(scope)}</span>${s.copying?'<button class="sr-text-button" data-action="cancel-copy">취소</button>':''}</footer>`;
+      : `${s.message?`<p class="sr-section sr-note" role="status">${SRUI.esc(s.message)}</p>`:''}${banner}${SRUI.compactSummary(data.summary, { scope: s.scope, interactive: true })}${kind==='address'?SRUI.managers(data.managers,s.managerOpen):''}${SRUI.records(data.reports, { contextKind: kind, queryNorm: s.query, scope: s.scope })}${data.reports?.next_cursor?`<button class="sr-button sr-more" data-action="more" ${s.reportsLoading?'disabled':''}>${s.reportsLoading?'불러오는 중…':'신고 더 보기'}</button>`:''}`;
+    const canCopy = data && allTotal > 0 && (activeTotal > 0 || completedTotal > missing);
+    p.shell.innerHTML = `<header class="sr-panel-header"><div class="sr-header-copy"><div class="sr-header-title"><span class="sr-icon-badge">${SRUI.icon(kind === 'vehicle' ? 'car' : 'pin')}</span>${heading}<span class="sr-plain-count">${data ? `${SRUI.count(allTotal)}건` : ''}</span></div><p class="sr-header-caption">${SRUI.queryBadge(kind, s.query)}</p></div><div class="sr-header-actions">${canCopy ? `<button class="sr-button" data-action="copy">${SRUI.icon('copy','sr-icon-sm')}신고번호 복사</button>` : ''}${collapseButton}<button class="sr-icon-button" data-action="close" aria-label="닫기">${SRUI.icon('close')}</button></div></header><div class="sr-panel-content">${body}</div><footer class="sr-panel-footer"><span>${s.copying?'신고번호를 모으는 중…':SRUI.esc(footerText)}</span>${s.copying?'<button class="sr-text-button" data-action="cancel-copy">취소</button>':''}${data?'<a class="sr-subtle-link" href="https://safemap.worklazy.net/" target="_blank" rel="noopener noreferrer">safemap ↗</a>':''}</footer>`;
     p.shell.classList.toggle('sr-panel-collapsed', collapsed);
     queuePosition();
     const managerButton = p.shell.querySelector('[data-action="more-managers"]');
@@ -206,9 +217,9 @@
     s.loading = true; s.status = '';
     render(kind);
     try {
-      const result=await send({type:'SEARCH',kind,query,fresh:retried});
+      const result=await send({type:'SEARCH',kind,query,fresh:retried,include_active:true,status_scope:s.scope});
       if (generation!==s.generation || query!==s.query || !s.open || s.dismissed || (kind === 'vehicle' && !s.node?.isConnected)) return;
-      s.data={summary:result.summary,reports:result.reports,managers:result.managers}; s.loadedAt=Date.now(); render(kind);
+      s.data={summary:result.summary,reports:result.reports,managers:result.managers,plate_stats:result.plate_stats ?? null,status_scope:result.status_scope ?? s.scope}; s.loadedAt=Date.now(); render(kind);
     } catch(error) {
       if (generation!==s.generation || !s.open) return;
       if (error.message==='DATASET_CHANGED' && !retried) { s.loading=false; return await search(kind,true); }
@@ -223,7 +234,7 @@
     if (!cursor || s[flag]) return;
     const generation=s.generation; s[flag]=true; s.message=''; render(kind);
     try {
-      const next=await send({type:'SEARCH',kind,query:s.query,cursor,...(part==='managers'?{part}: {})});
+      const next=await send({type:'SEARCH',kind,query:s.query,cursor,include_active:true,status_scope:s.scope,...(part==='managers'?{part}: {})});
       if (generation!==s.generation || !s.open || s.data?.[part]?.next_cursor!==cursor) return;
       // The other list may have advanced while this request was pending.
       s.data={...s.data,[part]:{...next[part],items:[...s.data[part].items,...next[part].items]}};
@@ -243,7 +254,7 @@
       const numbers=[]; let cursor=null, expected=null, missing=0, seen=new Set();
       do {
         if (s.cancelCopy || generation!==s.generation) throw new Error('CANCELLED');
-        const page=await send({type:'NUMBERS',kind,query,cursor});
+        const page=await send({type:'NUMBERS',kind,query,cursor,include_active:true,status_scope:s.scope});
         if (expected===null) { expected=page.unique_numbers; missing=page.without_number; }
         if (page.unique_numbers!==expected || !Array.isArray(page.items)) throw new Error('DATASET_CHANGED');
         for (const n of page.items) { if (seen.has(n)) throw new Error('INVALID_PAGE'); seen.add(n); numbers.push(n); }
