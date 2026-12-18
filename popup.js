@@ -37,7 +37,7 @@
     toggle.setAttribute('aria-label',label);
     toggle.setAttribute('aria-pressed',String(dark));
   }
-  function applyTheme(){chrome.storage.sync.get('theme',value=>renderTheme(effectiveTheme(value.theme||'system')));}
+  function applyTheme(){chrome.storage.sync.get('theme',value=>renderTheme(effectiveTheme(value?.theme||'system')));}
   applyTheme();
   chrome.storage.onChanged.addListener((changes,area)=>{if(area==='sync'&&changes.theme)renderTheme(effectiveTheme(changes.theme.newValue||'system'));});
   matchMedia('(prefers-color-scheme: dark)').addEventListener('change',applyTheme);

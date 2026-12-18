@@ -562,3 +562,30 @@ test('new disposition grid text meets 4.5:1 contrast in both themes',async()=>{
     }
   }finally{await browser.close();}
 });
+
+test('popup header keeps the full account chip and sync line inside 384px',async()=>{
+  const browser=await chromium.launch({executablePath:CHROME,headless:true,args:['--no-sandbox']});
+  try{
+    const summary=structuredClone(FIXTURES.summary);
+    summary.last_synced_at=new Date().toISOString();
+    const page=await popupHarness(browser,{summary});
+    const sizes=await page.evaluate(()=>{
+      const chip=document.getElementById('accountIdChip');
+      const caption=document.querySelector('.sr-header-caption');
+      const sync=document.getElementById('syncLine');
+      const header=document.querySelector('.sr-popup-header');
+      return {chipText:chip.textContent,chipScroll:chip.scrollWidth,chipClient:chip.clientWidth,
+        captionScroll:caption.scrollWidth,captionClient:caption.clientWidth,
+        syncText:sync.textContent,syncRight:sync.getBoundingClientRect().right,
+        headerRight:header.getBoundingClientRect().right,rootScroll:document.documentElement.scrollWidth};
+    });
+    assert.equal(sizes.chipText,'a1b2c3d4…9f0e',JSON.stringify(sizes));
+    assert.ok(!sizes.chipText.includes('……'),sizes.chipText);
+    assert.ok(sizes.chipScroll<=sizes.chipClient+1,JSON.stringify(sizes));
+    assert.ok(sizes.captionScroll<=sizes.captionClient+1,JSON.stringify(sizes));
+    assert.ok(sizes.syncText.includes('방금 전'),JSON.stringify(sizes));
+    assert.ok(sizes.syncRight<=sizes.headerRight,JSON.stringify(sizes));
+    assert.ok(sizes.rootScroll<=384,JSON.stringify(sizes));
+    await page.close();
+  }finally{await browser.close();}
+});

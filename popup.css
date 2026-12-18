@@ -9,12 +9,14 @@ body{font:400 var(--sr-font-body)/1.5 var(--sr-font)}
 .sr-popup-header .sr-brand{gap:8px}
 .sr-popup-header .sr-icon-badge--brand{width:30px;height:30px;border-radius:9px;padding:0;border:0;background:transparent;overflow:hidden}
 .sr-popup-header .sr-icon-badge--brand img{width:30px;height:30px;border-radius:inherit;display:block;object-fit:cover}
-.sr-popup-header h1{font-size:var(--sr-font-title);line-height:18px;margin:0;font-weight:700}
+/* 헤더는 2줄: 윗줄 제목+버튼, 아랫줄 전체 폭 캡션(ID 칩·동기화 줄이 잘리지 않게) */
+.sr-popup-header .sr-header-top{display:flex;align-items:center;justify-content:space-between;gap:6px;min-width:0}
+.sr-popup-header h1{font-size:var(--sr-font-title);line-height:18px;margin:0;font-weight:700;white-space:nowrap}
 .sr-popup-header .sr-header-caption{gap:5px;margin-top:2px!important;font-size:var(--sr-font-meta);line-height:15px;white-space:nowrap;overflow:hidden}
-.sr-popup-header .sr-header-actions{gap:2px}
+.sr-popup-header .sr-header-actions{gap:2px;flex:none}
 .sr-popup-header .sr-icon-button{width:26px;height:26px}
-.sr-status-led{width:8px;height:8px}
-.sr-account-chip{max-width:120px;min-height:17px;padding:0 6px;border:1px solid var(--sr-border);border-radius:999px;background:var(--sr-surface-2);color:var(--sr-primary);font-size:var(--sr-font-meta);line-height:15px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.sr-status-led{width:8px;height:8px;flex:none}
+.sr-account-chip{flex:none;max-width:none;min-height:17px;padding:0 6px;border:1px solid var(--sr-border);border-radius:999px;background:var(--sr-surface-2);color:var(--sr-primary);font-size:var(--sr-font-meta);line-height:15px;white-space:nowrap}
 .sr-account-chip:hover{background:var(--sr-primary-soft)}
 .sr-sync-line{font-size:var(--sr-font-meta);color:var(--sr-text-muted);white-space:nowrap}
 .sr-panel-content{min-height:0;overflow-y:auto;overflow-x:hidden}
