@@ -278,7 +278,12 @@ globalThis.SRUI = (() => {
     return `<article class="sr-record sr-record--${statusTone}">${url ? `<a class="sr-record-main" href="${url}" target="_blank" rel="noopener noreferrer" aria-label="${esc(label)} 안전신문고 원문">${inner}</a>` : `<div class="sr-record-main">${inner}</div>`}</article>`;
   }
   // page = my-reports-v1 ReportPage (items accumulated by the caller)
-  const records = (page, ctx = {}) => `<div class="sr-list-heading"><span>완료 신고</span><span>${count(page?.total)}건</span></div><div class="sr-record-list">${page?.items?.length ? page.items.map(item => record(item, ctx)).join('') : '<p class="sr-section sr-note">조회된 신고가 없습니다.</p>'}</div>`;
+  const records = (page, ctx = {}) => {
+    const isActive = ctx.scope === 'active';
+    const heading = isActive ? '처리 중 신고' : ctx.scope === 'all' ? '신고 내역' : '완료 신고';
+    const empty = isActive ? '처리 중인 신고가 없습니다.' : '조회된 신고가 없습니다.';
+    return `<div class="sr-list-heading"><span>${heading}</span><span>${count(page?.total)}건</span></div><div class="sr-record-list">${page?.items?.length ? page.items.map(item => record(item, ctx)).join('') : `<p class="sr-section sr-note">${empty}</p>`}</div>`;
+  };
 
   const shortUuid = uuid => {
     const s = String(uuid ?? '');

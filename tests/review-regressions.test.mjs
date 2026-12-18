@@ -79,12 +79,14 @@ test('panels: hash navigation preserves unchanged address results; dismissed add
 async function options(page) {
   await page.addInitScript(() => {
     window.__calls = []; window.__runtime = []; window.__storage = [];
-    window.__signedIn = false;
+    window.__signedIn = false; window.__copied = null;
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: async text => { window.__copied = text; } } });
     window.__broadcast = () => window.__runtime.forEach(fn => fn({ type: 'AUTH_CHANGED' }));
     chrome.storage = { sync: { get(_key, cb) { cb({ theme: 'light' }); }, set: async () => {} }, onChanged: { addListener(fn) { window.__storage.push(fn); } } };
     chrome.runtime = { lastError: null, onMessage: { addListener(fn) { window.__runtime.push(fn); } }, sendMessage(message, callback) {
       window.__calls.push(message.type);
-      if (message.type === 'STATUS') callback({ data: { connected: window.__signedIn, signedIn: window.__signedIn, error: null } });
+      if (message.type === 'STATUS') callback({ data: { connected: window.__signedIn, signedIn: window.__signedIn, error: null,
+        userId: window.__signedIn ? 'a1b2c3d4e5f6a7b89f0e' : null } });
       if (message.type === 'LOGIN' || message.type === 'LOGOUT') callback({ error: 'REQUEST_FAILED' });
       if (message.type === 'TEST_CLOUD') window.__cloudTest = () => callback({ data: { connected: true } });
     } };
@@ -92,12 +94,24 @@ async function options(page) {
   await page.goto(url('options.html'));
   await page.waitForFunction(() => document.getElementById('status').textContent === '로그인하지 않았습니다.');
 }
-test('options: only the cloud account is configurable; the PC notice explains where PC-only reports went', async () => withPage(async page => {
+test('options: sync notice replaces the old PC notice and the page shows no PC wording', async () => withPage(async page => {
   await options(page);
-  for (const id of ['backendMode', 'selfhostSettings', 'serverUrl', 'apiKey', 'btnSave', 'btnTest', 'modeBadge']) assert.equal(await page.locator('#' + id).count(), 0, id);
+  for (const id of ['backendMode', 'selfhostSettings', 'serverUrl', 'apiKey', 'btnSave', 'btnTest', 'modeBadge', 'pcNotice']) assert.equal(await page.locator('#' + id).count(), 0, id);
   assert.equal(await page.locator('#cloudSettings').isVisible(), true);
-  assert.ok((await page.locator('#pcNotice').textContent()).includes('PC에만 있던 신고는 모바일 앱에서 가져와'));
+  assert.equal(await page.locator('#syncNotice').count(), 1);
+  assert.ok((await page.locator('body').textContent()).includes('모바일 앱에서 커뮤니티 공유를 켜면'));
+  assert.equal((await page.locator('body').textContent()).includes('PC'), false);
   assert.deepEqual(await page.evaluate(() => window.__calls), ['STATUS']);
+}));
+test('options: signed-in account shows the account UUID and copies the full ID', async () => withPage(async page => {
+  await options(page);
+  await page.evaluate(() => { window.__signedIn = true; window.__broadcast(); });
+  await page.waitForFunction(() => document.getElementById('accountIdRow').hidden === false);
+  assert.equal(await page.locator('#accountId').textContent(), 'a1b2c3d4e5f6a7b89f0e');
+  await page.locator('#copyAccountId').click();
+  await page.waitForFunction(() => window.__copied !== null);
+  assert.equal(await page.evaluate(() => window.__copied), 'a1b2c3d4e5f6a7b89f0e');
+  assert.equal(await page.locator('#copyAccountId').textContent(), 'ID 복사됨');
 }));
 for (const notification of ['runtime', 'storage']) {
   test(`options: ${notification} status updates preserve pending and completed cloud connection tests`, async () => withPage(async page => {
@@ -153,4 +167,4 @@ test('popup: a signed-out account sees the login prompt and no crawl or server c
   });
   await page.goto(url('popup.html')); await page.locator('#login').waitFor();
   for (const id of ['crawlStart', 'crawlStop', 'serverHome', 'modeBadge']) assert.equal(await page.locator('#' + id).count(), 0, id);
-}, { width: 460, height: 570 }));
+}, { width: 384, height: 540 }));

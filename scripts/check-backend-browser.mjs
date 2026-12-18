@@ -78,6 +78,9 @@ try{
         quiet=(await chrome.storage.local.get('srMigration')).srMigration===undefined?quiet+1:0;
       }
       if(quiet<2)throw new Error('could not rewind srMigration');
+      // 레거시 캐시에 실명이 남아 있어도 워커 재시작 시 지워지고 계정 ID만 남아야 한다.
+      if(scenario.cloud)await chrome.storage.local.set({srStatusCache:{identity:'cloud:existing',at:Date.now(),
+        result:{connected:true,signedIn:true,error:null,name:'구버전 실명'}}});
       return Object.keys(await chrome.storage.local.get(null));
     },{legacy,scenario,authKey,session,origin});
     await context.close();context=null;
@@ -93,9 +96,19 @@ try{
     assert.equal(state.alarms,'undefined');assert.equal(state.notifications,'undefined');
     assert.deepEqual(state.manifest.permissions,['storage','identity','clipboardWrite']);
     if(scenario.cloud)assert.equal(state.local[authKey],session,`${name}: the cloud session is kept`);
-    assert.equal((await status(options)).data.signedIn,scenario.cloud);
-    for(const id of ['backendMode','selfhostSettings','serverUrl','apiKey'])assert.equal(await options.locator('#'+id).count(),0,id);
-    assert.ok((await options.locator('#pcNotice').textContent()).includes('PC에만 있던 신고는 모바일 앱에서 가져와'));
+    const statusResult=(await status(options)).data;
+    assert.equal(statusResult.signedIn,scenario.cloud);
+    if(scenario.cloud){
+      assert.equal(statusResult.name,undefined,`${name}: STATUS must not expose a real name`);
+      assert.equal(statusResult.userId,'existing',`${name}: STATUS exposes the account UUID`);
+      const cached=await options.evaluate(async()=>(await chrome.storage.local.get('srStatusCache')).srStatusCache);
+      assert.equal(cached?.result?.name,undefined,`${name}: legacy name must be removed from the cache`);
+    }
+    for(const id of ['backendMode','selfhostSettings','serverUrl','apiKey','pcNotice'])assert.equal(await options.locator('#'+id).count(),0,id);
+    assert.equal(await options.locator('#syncNotice').count(),1);
+    const bodyText=await options.locator('body').textContent();
+    assert.equal(bodyText.includes('PC'),false,`${name}: no PC wording`);
+    assert.equal(bodyText.includes('셀프호스팅'),false,`${name}: no selfhost wording`);
     assert.equal(await options.locator(scenario.cloud?'#logout':'#login').isVisible(),true);
     if(name==='loggedOut')for(const theme of ['light','dark']){await options.locator('#theme').selectOption(theme);await options.screenshot({path:join(artifacts,`options-${theme}.png`),fullPage:true});}
     if(!scenario.cloud){

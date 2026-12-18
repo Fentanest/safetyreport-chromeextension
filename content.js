@@ -98,7 +98,13 @@
       if (action === 'cancel-copy') states[kind].cancelCopy = true;
       if (action === 'scope') {
         const next = event.target.closest('button')?.dataset.scope;
-        if (next && next !== states[kind].scope) { states[kind].scope = next; search(kind); }
+        if (next && next !== states[kind].scope) {
+          const st = states[kind];
+          st.generation++; // 이전 조회 응답을 세대로 취소한다.
+          st.loading = st.reportsLoading = st.managersLoading = false;
+          st.scope = next;
+          search(kind);
+        }
       }
       if (action === 'toggle-collapse') {
         const st = states[kind];

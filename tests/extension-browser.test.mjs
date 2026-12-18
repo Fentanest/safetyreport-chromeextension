@@ -12,7 +12,7 @@ const CHROME=process.env.CHROME_PATH||'/usr/bin/google-chrome';
 const fx=name=>JSON.parse(readFileSync(resolve(root,`contracts/my-reports/fixtures/${name}.json`),'utf8'));
 const FIXTURES={first:fx('search-vehicle-first-page'),next:fx('search-vehicle-next-page'),managers:fx('search-managers-page'),
   summary:fx('summary-first-page'),summaryNext:fx('summary-next-page'),numbers1:fx('numbers-first-page'),numbers2:fx('numbers-last-page'),
-  empty:fx('search-empty')};
+  empty:fx('search-empty'),active:fx('search-vehicle-active-first-page')};
 
 async function setup(page) {
   await page.addInitScript(({base,data})=>{
@@ -106,19 +106,21 @@ test('address panel stays in viewport at narrow width with readable ShadowRoot t
     await page.locator('#add1').evaluate(el=>{el.textContent='서울특별시 종로구 예시로 1';});
     await page.locator('#sr-address-panel-host .sr-record-key').first().waitFor();
     const info=await page.locator('#sr-address-panel-host').evaluate(host=>{
-      const rect=host.getBoundingClientRect(),shell=host.shadowRoot.querySelector('.sr-panel');
+      const rect=host.getBoundingClientRect(),shell=host.shadowRoot.querySelector('.sr-panel'),root=host.shadowRoot;
       return {right:rect.right,width:rect.width,scrollWidth:shell.scrollWidth,clientWidth:shell.clientWidth,
-        font:getComputedStyle(host.shadowRoot.querySelector('.sr-record-agency')).fontSize};
+        metaFont:getComputedStyle(root.querySelector('.sr-record-meta-inline')).fontSize,
+        lawFont:getComputedStyle(root.querySelector('.sr-record-law')).fontSize};
     });
-    assert.ok(info.right<=391&&info.width<=366&&info.scrollWidth<=info.clientWidth+1,JSON.stringify(info));
-    assert.equal(info.font,'14px');
+    assert.ok(info.right<=391&&info.width<=314&&info.scrollWidth<=info.clientWidth+1,JSON.stringify(info));
+    assert.equal(info.metaFont,'11px');
+    assert.equal(info.lawFont,'12px');
   }finally{await browser.close();}
 });
 
 test('popup uses a single scroll body and hides excluded fields in light and dark',async()=>{
   const browser=await chromium.launch({executablePath:CHROME,headless:true,args:['--no-sandbox']});
   try{
-    const page=await browser.newPage({viewport:{width:460,height:570}});
+    const page=await browser.newPage({viewport:{width:384,height:540}});
     await setup(page);await page.goto(url('popup.html'));
     await page.locator('.sr-record-key').first().waitFor();
     for(const theme of ['light','dark']){
@@ -126,10 +128,10 @@ test('popup uses a single scroll body and hides excluded fields in light and dar
       const sizes=await page.evaluate(()=>({root:document.documentElement.scrollWidth,body:document.body.scrollWidth,
         content:document.getElementById('content').scrollWidth,client:document.getElementById('content').clientWidth,
         footer:document.querySelector('footer').getBoundingClientRect().bottom}));
-      assert.ok(sizes.root<=460&&sizes.body<=460&&sizes.content<=sizes.client+1,JSON.stringify(sizes));
-      assert.ok(sizes.footer<=571,JSON.stringify(sizes));
+      assert.ok(sizes.root<=384&&sizes.body<=384&&sizes.content<=sizes.client+1,JSON.stringify(sizes));
+      assert.ok(sizes.footer<=541,JSON.stringify(sizes));
       assert.equal(await page.getByText('신고 본문').count(),0);
-      assert.equal(await page.getByText('처리중').count(),0);
+      assert.equal(await page.getByText('조사·확인 중').count(),0);
     }
   }finally{await browser.close();}
 });
@@ -157,19 +159,26 @@ test('popup and vehicle panel fit a 390px viewport',async()=>{
 test('status and disposition badges meet text contrast in both themes',async()=>{
   const browser=await chromium.launch({executablePath:CHROME,headless:true,args:['--no-sandbox']});
   const luminance=color=>{
-    const channels=color.match(/[\d.]+/g).slice(0,3).map(Number).map(value=>value/255)
-      .map(value=>value<=0.04045?value/12.92:((value+0.055)/1.055)**2.4);
+    let channels;
+    if(color.startsWith('#')){
+      const hex=color.slice(1),full=hex.length===3?hex.split('').map(c=>c+c).join(''):hex;
+      channels=[0,2,4].map(i=>parseInt(full.slice(i,i+2),16)/255);
+    }else channels=color.match(/[\d.]+/g).slice(0,3).map(Number).map(value=>value/255);
+    channels=channels.map(value=>value<=0.04045?value/12.92:((value+0.055)/1.055)**2.4);
     return channels[0]*0.2126+channels[1]*0.7152+channels[2]*0.0722;
   };
   try{
-    const page=await browser.newPage({viewport:{width:460,height:570}});
+    const page=await browser.newPage({viewport:{width:384,height:540}});
     await setup(page);await page.goto(url('popup.html'));await page.locator('.sr-record-key').first().waitFor();
     for(const theme of ['light','dark']){
       const colors=await page.evaluate(value=>{
         document.documentElement.dataset.srTheme=value;
-        return ['accept','partial','reject','fine','penalty','unknown'].map(tone=>{
+        const surface=getComputedStyle(document.body).getPropertyValue('--sr-surface').trim()||'#ffffff';
+        return ['accept','partial','reject','fine','penalty','progress','order','remedy','unknown','category','inferred'].map(tone=>{
           const sample=document.createElement('span');sample.className=`sr-badge sr-badge--${tone}`;document.body.append(sample);
-          const style=getComputedStyle(sample),pair=[style.color,style.backgroundColor];sample.remove();return {tone,pair};
+          const style=getComputedStyle(sample);
+          const background=tone==='inferred'?surface:style.backgroundColor; //推定 배지는 투명이라 카드 배경과 대비
+          const pair=[style.color,background];sample.remove();return {tone,pair};
         });
       },theme);
       for(const {tone,pair} of colors){
@@ -224,15 +233,18 @@ test('v1 paging: more reports and more managers append; copy collects every numb
   }finally{await browser.close();}
 });
 
-test('popup: whole-scope summary, recent window label, more recent via cursor',async()=>{
+test('popup: 4열 KPI, 단일 처분 카드, 최근 3일 답변 커서 페이징',async()=>{
   const browser=await chromium.launch({executablePath:CHROME,headless:true,args:['--no-sandbox']});
   try{
-    const page=await browser.newPage({viewport:{width:460,height:570}});
+    const page=await browser.newPage({viewport:{width:384,height:540}});
     await setup(page);await page.goto(url('popup.html'));
     await page.locator('.sr-record-key').first().waitFor();
     const s=FIXTURES.summary;
-    assert.equal(await page.locator('.sr-total strong').textContent(),String(s.summary.total));
-    assert.ok((await page.locator('.sr-list-heading').first().textContent()).includes('09.27~09.29'));
+    const kpi=await page.locator('.sr-kpi-value').allTextContents();
+    assert.equal(kpi.length,4);
+    assert.ok(kpi[0].includes(String(s.summary.total)),JSON.stringify(kpi));
+    assert.ok((await page.locator('.sr-tab-period').textContent()).includes('09.27~09.29'));
+    assert.ok((await page.locator('.sr-disposition-card').textContent()).includes(`처분 분포 (완료 ${s.summary.total}건)`));
     assert.equal(await page.locator('.sr-record').count(),s.recent.items.length);
     await page.locator('#more').click();
     await page.waitForFunction(n=>document.querySelectorAll('.sr-record').length===n,s.recent.items.length+FIXTURES.summaryNext.recent.items.length);
@@ -366,5 +378,66 @@ test('zero results collapse to a single line instead of empty result/disposition
       assert.ok(panel.height<180,`zero-result panel should be compact: ${JSON.stringify(panel)}`);
     }
     await page.close();
+  }finally{await browser.close();}
+});
+
+test('vehicle panel: 8 statuses, 6-way dispositions, inferred law, duplicate banner and scope tabs',async()=>{
+  const browser=await chromium.launch({executablePath:CHROME,headless:true,args:['--no-sandbox']});
+  try{
+    const page=await browser.newPage({viewport:{width:1366,height:900}});
+    await setup(page);await page.goto(url('tests/fixture.html'));
+    await page.evaluate(active=>{window.__searchFirst={vehicle:active};},FIXTURES.active);
+    await page.addScriptTag({url:url('shared-ui.js')});await page.addScriptTag({url:url('content.js')});
+    await page.locator('#VHRNO').fill('12가3456');await page.locator('#VHRNO').click();
+    await page.locator('#sr-vehicle-panel-host .sr-record-key').first().waitFor();
+    const text=await page.locator('#sr-vehicle-panel-host').evaluate(host=>host.shadowRoot.textContent);
+    for(const label of ['처리 중','보완 요청','취하','시정·정비명령','추정','중복 주의','과태료율'])assert.ok(text.includes(label),label);
+    assert.ok(!text.includes('조사·확인 중'));
+    const rateColor=await page.locator('#sr-vehicle-panel-host').evaluate(host=>{
+      const root=host.shadowRoot,el=root.querySelector('.sr-rate--low,.sr-rate--mid,.sr-rate--high');
+      if(!el)return null;
+      const tone=el.className.match(/sr-rate--(high|mid|low)/)[1];
+      const token=tone==='high'?'accept':tone==='mid'?'partial':'reject';
+      const value=getComputedStyle(root.querySelector('.sr-panel')).getPropertyValue(`--sr-tone-${token}-fg`).trim();
+      const probe=document.createElement('span');probe.style.color=value;
+      root.querySelector('.sr-panel').append(probe);
+      const expected=getComputedStyle(probe).color;probe.remove();
+      return {actual:getComputedStyle(el).color,expected};
+    });
+    assert.ok(rateColor,'과태료율 신호등 class가 있어야 한다');
+    assert.equal(rateColor.actual,rateColor.expected,'.sr-summary-rates b가 신호등 색을 덮어쓰면 안 된다');
+    const scopes=await page.locator('#sr-vehicle-panel-host').evaluate(host=>[...host.shadowRoot.querySelectorAll('[data-action="scope"]')].map(b=>b.dataset.scope));
+    assert.deepEqual(scopes,['all','active','completed']);
+    await page.locator('#sr-vehicle-panel-host').evaluate(host=>host.shadowRoot.querySelector('[data-scope="active"]').click());
+    await page.waitForFunction(()=>window.__calls.some(c=>c.type==='SEARCH'&&c.status_scope==='active'));
+    const sent=await page.evaluate(()=>window.__calls.filter(c=>c.type==='SEARCH').map(c=>c.status_scope));
+    assert.ok(sent.includes('all')&&sent.includes('active'),JSON.stringify(sent));
+  }finally{await browser.close();}
+});
+
+test('popup: account UUID chip, active tab auto-selected when no recent answers, 3-button footer',async()=>{
+  const browser=await chromium.launch({executablePath:CHROME,headless:true,args:['--no-sandbox']});
+  try{
+    const page=await browser.newPage({viewport:{width:384,height:540}});
+    const summary=structuredClone(FIXTURES.summary);
+    summary.recent={...summary.recent,items:[],total:0,next_cursor:null};
+    summary.active_preview={items:FIXTURES.active.reports.items.slice(0,2),total:2,page_size:20,offset:0,next_cursor:null};
+    await page.addInitScript(({base,summary})=>{
+      window.chrome.runtime={getURL:name=>base+name,lastError:null,onMessage:{addListener(){}},openOptionsPage(){},
+        sendMessage:(message,respond)=>respond({data:message.type==='STATUS'?{connected:true,signedIn:true,userId:'a1b2c3d4e5f6a7b89f0e'}:summary})};
+      window.chrome.storage={sync:{get:(_key,respond)=>respond({theme:'light'}),onChanged:{addListener(){}}},onChanged:{addListener(){}}};
+    },{base:`${url('')}/`,summary});
+    await page.goto(url('popup.html'));
+    await page.locator('#accountIdChip').waitFor();
+    await page.waitForFunction(()=>document.querySelector('.sr-tab--active')?.dataset.tab==='active');
+    assert.equal(await page.locator('#accountIdChip').textContent(),'a1b2c3d4…9f0e');
+    const text=await page.locator('.sr-popup').evaluate(el=>el.textContent);
+    assert.ok(!text.includes('시험 사용자'));
+    assert.ok(text.includes('처리 중 대기 (2)'));
+    assert.equal(await page.locator('.sr-record').count(),2);
+    assert.deepEqual(await page.locator('.sr-popup-footer a').evaluateAll(els=>els.map(el=>el.textContent.trim())),['안전신문고','내 현황·통계','커뮤니티 지도']);
+    await page.locator('[data-tab="recent"]').click();
+    await page.waitForFunction(()=>document.querySelector('.sr-tab--active')?.dataset.tab==='recent');
+    assert.ok((await page.locator('.sr-tab-period').textContent()).includes('~'));
   }finally{await browser.close();}
 });

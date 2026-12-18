@@ -245,7 +245,7 @@
 .sr-scope-tab {min-height:22px;padding:1px 8px;border:1px solid var(--sr-border);border-radius:999px;background:var(--sr-surface);color:var(--sr-text-muted);font-size:var(--sr-font-meta);line-height:18px;white-space:nowrap;}
 .sr-scope-tab--active {background:var(--sr-primary-soft);border-color:var(--sr-primary);color:var(--sr-primary);font-weight:700;}
 .sr-summary-rates {margin-left:auto;display:inline-flex;align-items:baseline;flex-wrap:wrap;gap:4px 10px;color:var(--sr-text-muted);font-size:var(--sr-font-meta);white-space:nowrap;}
-.sr-summary-rates b {color:var(--sr-text);}
+.sr-summary-rates b:not(.sr-rate--high):not(.sr-rate--mid):not(.sr-rate--low) {color:var(--sr-text);}
 .sr-compact-bar {display:flex;height:5px;border-radius:999px;overflow:hidden;background:var(--sr-surface-3);margin:2px 0 5px;}
 .sr-mini-chips {display:flex;align-items:center;flex-wrap:wrap;gap:3px 8px;font-size:var(--sr-font-meta);line-height:16px;color:var(--sr-text-muted);}
 .sr-mini-chip {display:inline-flex;align-items:center;gap:3px;white-space:nowrap;}

@@ -42,9 +42,9 @@ try{
       contentClient:document.getElementById('content').clientWidth
     })`}})});
   const result=JSON.parse((await reply).result.result.value);
-  assert.equal(result.bodyWidth,460);
-  assert.ok(result.viewportWidth>=460&&result.viewportWidth<=800,JSON.stringify(result));
-  assert.ok(result.viewportHeight<=600&&result.footerBottom<=result.viewportHeight+1,JSON.stringify(result));
+  assert.equal(result.bodyWidth,384);
+  assert.ok(result.viewportWidth>=384&&result.viewportWidth<=800,JSON.stringify(result));
+  assert.ok(result.viewportHeight<=540&&result.footerBottom<=result.viewportHeight+1,JSON.stringify(result));
   assert.ok(result.contentScroll<=result.contentClient+1,JSON.stringify(result));
   console.log(JSON.stringify(result));
 }finally{await context.close();await rm(profile,{recursive:true,force:true});}
