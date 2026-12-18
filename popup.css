@@ -5,7 +5,8 @@ html,body{margin:0;width:384px;height:540px;overflow:hidden;background:var(--sr-
 body{font:400 var(--sr-font-body)/1.5 var(--sr-font)}
 .sr-popup{height:100%;width:100%;display:grid;grid-template-rows:auto minmax(0,1fr) auto;background:var(--sr-surface);border:1px solid var(--sr-border);overflow:hidden}
 .sr-popup-header{align-items:center;padding:6px 10px;gap:7px;min-height:0}
-.sr-popup-header .sr-brand{gap:7px}
+.sr-brand{display:flex;align-items:center;gap:8px;min-width:0;flex:1}
+.sr-popup-header .sr-brand{gap:8px}
 .sr-popup-header .sr-icon-badge--brand{width:30px;height:30px;border-radius:9px;padding:0;border:0;background:transparent;overflow:hidden}
 .sr-popup-header .sr-icon-badge--brand img{width:30px;height:30px;border-radius:inherit;display:block;object-fit:cover}
 .sr-popup-header h1{font-size:var(--sr-font-title);line-height:18px;margin:0;font-weight:700}
@@ -65,5 +66,6 @@ body{font:400 var(--sr-font-body)/1.5 var(--sr-font)}
 .sr-tabs-section .sr-more{width:100%;margin:6px 0 2px}
 .sr-tabs-section .sr-note{margin:0!important;padding:10px;font-size:var(--sr-font-meta);line-height:17px}
 
-@media (max-width:383px){html,body{width:100vw}.sr-popup-header{padding-inline:8px}.sr-popup-footer{padding-inline:6px}.sr-kpi{padding-inline:3px}}
-@media (max-height:539px){html,body{height:100vh}}
+/* Chrome이 popup을 25x25로 측정하는 초기 프레임에서 100vw/100vh가 고정되지 않도록 하한을 둔다. */
+@media (min-width:320px) and (max-width:383px){html,body{width:100vw}.sr-popup-header{padding-inline:8px}.sr-popup-footer{padding-inline:6px}.sr-kpi{padding-inline:3px}}
+@media (min-height:320px) and (max-height:539px){html,body{height:100vh}}

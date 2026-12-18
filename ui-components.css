@@ -114,7 +114,7 @@
 .sr-record-top {display:flex;align-items:flex-start;justify-content:space-between;gap:10px;min-width:0;margin-bottom:7px;}
 .sr-record-key {font-size:var(--sr-font-key);line-height:22px;font-weight:700;min-width:0;overflow-wrap:anywhere;}
 /* 번호판 뱃지: 둥근 테두리 + tabular 숫자로 살짝 도드라지게 */
-.sr-record-key.sr-plate {padding:4px 9px;border:1.5px solid var(--sr-border);border-radius:7px;background:var(--sr-surface-2);font-variant-numeric:tabular-nums;letter-spacing:.3px;}
+.sr-record-key.sr-plate {padding:4px 9px;border:1.5px solid var(--sr-border);border-radius:7px;background:var(--sr-surface-2);font-variant-numeric:tabular-nums;letter-spacing:.3px;white-space:nowrap;flex:none;}
 .sr-record-badges {display:flex;flex-wrap:wrap;gap:6px;justify-content:flex-end;min-width:0;}
 .sr-badge {display:inline-flex;align-items:center;justify-content:center;gap:4px;font-size:var(--sr-font-badge);line-height:20px;font-weight:600;min-height:26px;padding:2px 8px;border:1px solid transparent;border-radius:6px;white-space:nowrap;}
 .sr-badge--accept {color:var(--sr-tone-accept-fg);background:var(--sr-tone-accept-bg);border-color:var(--sr-tone-accept-border);}
@@ -183,9 +183,11 @@
 .sr-record-law {gap:8px;}
 .sr-record-top {gap:8px;}
 .sr-record-badges {gap:4px;}
-.sr-record-key.sr-plate {padding:2px 7px;}
+.sr-record-key.sr-plate {padding:2px 7px;white-space:nowrap;flex:none;}
 .sr-plain-count:empty {display:none;}
-.sr-panel .sr-header-title {gap:6px;font-size:var(--sr-font-title);}
+/* 컴팩트 폭(차량 340 / 주소 312)에서도 [아이콘] 제목 [건수]를 한 줄로 유지한다. */
+.sr-panel .sr-header-title {gap:6px;font-size:var(--sr-font-title);flex-wrap:nowrap;white-space:nowrap;min-width:0;}
+.sr-panel .sr-header-title>*{flex:none;white-space:nowrap;}
 .sr-panel .sr-icon-badge {width:26px;height:26px;}
 .sr-panel .sr-plain-count {padding-inline:6px;}
 .sr-panel-content>p.sr-note,.sr-status-message,.sr-record-list>p.sr-note {
@@ -270,7 +272,7 @@
 
 /* 맥락 인지형 컴팩트 3줄 신고 카드 */
 .sr-record-line1 {display:flex;align-items:flex-start;justify-content:space-between;gap:6px;min-width:0;}
-.sr-record-key.sr-record-date {padding:0;border:0;background:transparent;font-variant-numeric:tabular-nums;letter-spacing:.2px;color:var(--sr-primary);}
+.sr-record-key.sr-record-date {padding:0;border:0;background:transparent;font-variant-numeric:tabular-nums;letter-spacing:.2px;color:var(--sr-primary);white-space:nowrap;flex:none;}
 .sr-record-law .sr-badge {vertical-align:middle;}
 .sr-record-meta-inline {gap:3px 6px;}
 .sr-record-meta-inline .sr-meta-sep {color:var(--sr-border);}

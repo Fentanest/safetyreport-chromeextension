@@ -32,20 +32,70 @@ function synthetic(){
       status:'processing',status_label:'처리 중',disposition:'unknown',disposition_kind:'in_progress',disposition_subkind:'investigation',
       violation_law:null,inferred_law:null,law_source:'none',completed_date:null,report_date:'2026-12-15',manager_name:'박담당'},
   );
-  first.reports.total=first.reports.items.length;
-  first.managers.items.forEach((m,i)=>{
-    m.manager_name=i%2?'김담당':'박담당';
-    m.agency_name_current='예시 종로경찰서'; m.agency_name_original='예시 종로경찰서';
-  });
+  const items=first.reports.items;
+  first.reports.total=items.length;
+
+  // 실제 카드 8건에서 완료·미종결·처분·중복 건수를 다시 계산해 KPI·막대·칩·배너가 어긋나지 않게 한다.
+  const completed=items.filter(i=>['accepted','partial','rejected','completed_unknown'].includes(i.status));
+  const active=items.filter(i=>['processing','supplement','transferred'].includes(i.status));
+  const withdrawn=items.filter(i=>i.status==='withdrawn');
+  const status={accepted:0,partial:0,rejected:0,completed_unknown:0};
+  const disposition={fine:0,warning:0,penalty:0,none:0,unknown:0};
+  const disposition_6={fine:0,penalty:0,warning:0,admin_order:0,field_remedy:0,no_punish:0,no_punish_closed:0,investigation:0,unknown:0};
+  const category={traffic:0,parking:0,safety:0,living:0,other:0};
+  let fineCount=0,confirmedCount=0,confirmedSum=0;
+  for(const i of items){
+    if(Object.hasOwn(category,i.category))category[i.category]++;
+    if(!completed.includes(i))continue;
+    status[i.status]++;
+    if(['fine','warning','penalty'].includes(i.disposition))disposition[i.disposition]++;
+    else if(i.disposition==='none')disposition.none++;
+    else disposition.unknown++;
+    if(Object.hasOwn(disposition_6,i.disposition_kind))disposition_6[i.disposition_kind]++;
+    if(i.disposition_kind==='no_punish'&&i.disposition_subkind==='no_punish_closed')disposition_6.no_punish_closed++;
+    if(i.disposition_kind==='fine'&&i.amount_kind==='fine'&&Number.isFinite(i.confirmed_amount_won)){
+      fineCount++;confirmedCount++;confirmedSum+=i.confirmed_amount_won;
+    }
+  }
+  const rate=n=>completed.length?Math.round(n*1000/completed.length)/10:null;
+  const countStatus=name=>items.filter(i=>i.status===name).length;
+  const s=first.summary;
+  s.total=completed.length;
+  s.status=status;
+  s.accept_rate=rate(status.accepted);
+  s.disposition=disposition;
+  s.disposition_6=disposition_6;
+  s.fine_rate=rate(disposition_6.fine);
+  s.fine_amount={fine_count:fineCount,confirmed_count:confirmedCount,confirmed_sum_won:confirmedCount?confirmedSum:null,
+    unconfirmed_count:fineCount-confirmedCount,other_count:0};
+  s.category=category;
+  s.active_counts={total:active.length+withdrawn.length,in_progress:active.length,processing:countStatus('processing'),
+    supplement:countStatus('supplement'),transferred:countStatus('transferred'),withdrawn:withdrawn.length};
+  s.completed_date_missing=completed.filter(i=>!i.completed_date).length;
+  s.report_number_missing=items.filter(i=>!i.report_number).length;
+  const plate=first.plate_stats;
+  plate.total_all=items.length;plate.completed=completed.length;plate.in_progress=active.length;plate.withdrawn=withdrawn.length;
+  plate.latest_report_date=items.map(i=>i.report_date).filter(Boolean).sort().at(-1)||null;
+  plate.recent_7d_count=items.filter(i=>i.report_date&&i.report_date>='2026-12-11').length;
+  const manager=first.managers.items[0];
+  manager.manager_name='박담당';manager.agency_name_current='예시 종로경찰서';manager.agency_name_original='예시 종로경찰서';
+  manager.total=s.total;manager.status={...status};manager.accept_rate=s.accept_rate;
+  manager.disposition={...disposition};manager.disposition_6={...disposition_6};
+  manager.fine_rate=s.fine_rate;manager.fine_amount={...s.fine_amount};manager.active_count=active.length;
+  first.managers.total_managers=1;first.managers.unassigned_count=0;first.managers.next_cursor=null;
+  first.status_scope='all';
+
   const summary=structuredClone(fx('summary-first-page'));
   summary.account={contributor:'active'};
   summary.last_synced_at=new Date().toISOString();
   summary.watchlist_count=2; summary.duplicate_plate_count=3;
-  summary.active_counts={total:3,in_progress:2,processing:1,supplement:1,transferred:0,withdrawn:1};
-  summary.fine_rate=62.5;
-  summary.active_preview={items:first.reports.items.filter(i=>i.status==='processing'||i.status==='supplement'),
-    total:2,page_size:20,offset:0,next_cursor:null};
-  summary.recent={...summary.recent,items:first.reports.items.slice(0,4),total:4,next_cursor:null};
+  // 계정 전체 요약도 같은 미종결 건수·처분 구성을 쓰도록 맞춘다(합계는 summary.total 12건 유지).
+  summary.summary.active_counts={...s.active_counts};
+  summary.summary.disposition_6={fine:3,penalty:1,warning:1,admin_order:1,field_remedy:1,no_punish:4,
+    no_punish_closed:1,investigation:0,unknown:1};
+  summary.summary.fine_rate=Math.round(summary.summary.disposition_6.fine*1000/summary.summary.total)/10;
+  summary.active_preview={items:active,total:active.length,page_size:20,offset:0,next_cursor:null};
+  summary.recent={...summary.recent,items:completed,total:completed.length,next_cursor:null};
   return {first,summary};
 }
 const data=synthetic();
