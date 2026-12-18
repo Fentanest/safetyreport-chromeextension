@@ -151,6 +151,17 @@ test('shortUuid and formatSyncTime cover relative and absolute times',()=>{
   assert.equal(ui.formatSyncTime(old,now),`${p2(d.getMonth()+1)}.${p2(d.getDate())} ${p2(d.getHours())}:${p2(d.getMinutes())}`);
 });
 
+test('sun, moon and gear icons are distinct; gear is a closed cog, not an 8-spoke sun',()=>{
+  const sun=ui.icon('sun'), moon=ui.icon('moon'), gear=ui.icon('gear');
+  for(const svg of [sun,moon,gear])assert.ok(svg.startsWith('<svg')&&svg.endsWith('</svg>'),svg);
+  assert.equal(new Set([sun,moon,gear]).size,3);
+  assert.ok(sun.includes('<circle cx="12" cy="12" r="4"'),sun);       // 중앙 원 + 8갈래 광선
+  assert.ok(moon.includes('a6 6 0 0 0 9 9'),moon);                    // 초승달
+  assert.ok(gear.includes('<circle cx="12" cy="12" r="3"'),gear);     // 닫힌 톱니바퀴의 중앙 원
+  assert.ok(gear.includes('2z"/>'),gear);                             // 연속 외곽 경로(닫힘)
+  assert.ok(!gear.includes('M12 3v2.6'),gear);                        // 예전 8갈래 해 경로 아님
+});
+
 test('new helpers escape untrusted strings and never expose private content',()=>{
   const evil='<img src=x onerror=alert(1)>';
   const html=ui.record({status:'processing',vehicle_number:evil,inferred_law:evil,agency_name_current:evil,manager_name:evil,address:evil,report_title:'SECRET_TITLE',report_body:'SECRET_BODY',answer_body:'SECRET_ANSWER'});

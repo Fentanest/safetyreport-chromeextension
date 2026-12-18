@@ -22,9 +22,24 @@
   };
   const rateText=value=>(value===null||value===undefined||!Number.isFinite(Number(value))?'—':`${Number(value)}%`);
   function setDot(state){statusDot.className=`sr-status-led sr-status-led--${state}`;}
-  function applyTheme(){chrome.storage.sync.get('theme',value=>{const choice=value.theme||'system';document.documentElement.dataset.srTheme=choice==='system'?(matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light'):choice;});}
+  function effectiveTheme(choice){
+    if(choice==='system')return matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light';
+    return choice==='dark'?'dark':'light';
+  }
+  function renderTheme(resolved){
+    document.documentElement.dataset.srTheme=resolved;
+    const toggle=document.getElementById('themeToggle');
+    if(!toggle)return;
+    const dark=resolved==='dark';
+    toggle.innerHTML=SRUI.icon(dark?'sun':'moon');
+    const label=dark?'밝은 화면으로 전환':'어두운 화면으로 전환';
+    toggle.title=label;
+    toggle.setAttribute('aria-label',label);
+    toggle.setAttribute('aria-pressed',String(dark));
+  }
+  function applyTheme(){chrome.storage.sync.get('theme',value=>renderTheme(effectiveTheme(value.theme||'system')));}
   applyTheme();
-  chrome.storage.onChanged.addListener((changes,area)=>{if(area==='sync'&&changes.theme)applyTheme();});
+  chrome.storage.onChanged.addListener((changes,area)=>{if(area==='sync'&&changes.theme)renderTheme(effectiveTheme(changes.theme.newValue||'system'));});
   matchMedia('(prefers-color-scheme: dark)').addEventListener('change',applyTheme);
 
   function setAccount(userId){
@@ -87,12 +102,13 @@
     ];
     const barTotal=segments.reduce((sum,x)=>sum+x.n,0);
     const bar=barTotal>0?`<div class="sr-compact-bar">${segments.filter(x=>x.n>0).map(x=>`<span class="sr-bar-seg sr-bar-seg--${x.tone}" style="width:${(x.n/barTotal*100).toFixed(3)}%" title="${SRUI.esc(x.label)} ${SRUI.count(x.n)}건"></span>`).join('')}</div>`:'';
-    const legend=segments.filter(x=>x.n>0).map(x=>`<span class="sr-mini-chip sr-mini-chip--${x.tone}"><i></i>${SRUI.esc(x.label)} ${SRUI.count(x.n)}${x.closed>0?` (처분불가 종결 ${SRUI.count(x.closed)})`:''}</span>`).join('');
+    const visible=segments.filter(x=>x.n>0);
+    const grid=visible.length?`<div class="sr-disposition-grid">${visible.map(x=>`<div class="sr-disposition-item sr-disposition-item--${x.tone}"><span class="sr-disposition-label"><i class="sr-disposition-dot" aria-hidden="true"></i><span class="sr-disposition-text">${SRUI.esc(x.label)}</span></span><b class="sr-disposition-count sr-numeric">${SRUI.count(x.n)}</b>${x.closed>0?`<small class="sr-disposition-sub">처분불가 종결 ${SRUI.count(x.closed)}</small>`:''}</div>`).join('')}</div>`:'';
     const f=s.fine_amount||{};
     const sum=f.confirmed_sum_won===null||f.confirmed_sum_won===undefined?'확인된 금액 없음':SRUI.money(f.confirmed_sum_won);
     const watch=num(data.watchlist_count), dup=num(data.duplicate_plate_count);
-    const extras=(watch>0||dup>0)?`<div class="sr-disposition-extras">${watch>0?`<span>★ 감시 <b>${SRUI.count(watch)}건</b></span>`:''}${dup>0?`<span>중복차량 <b>${SRUI.count(dup)}대</b></span>`:''}</div>`:'';
-    return `<section class="sr-section sr-disposition-card"><div class="sr-disposition-head"><span>처분 분포 (완료 ${SRUI.count(completed)}건)</span><b>확정 과태료 ${sum}</b></div>${bar}<div class="sr-mini-chips">${legend}</div>${extras}</section>`;
+    const extras=(watch>0||dup>0)?`<div class="sr-disposition-extras">${watch>0?`<span class="sr-extra-chip">★ 감시 <b class="sr-numeric">${SRUI.count(watch)}건</b></span>`:''}${dup>0?`<span class="sr-extra-chip">중복차량 <b class="sr-numeric">${SRUI.count(dup)}대</b></span>`:''}</div>`:'';
+    return `<section class="sr-section sr-disposition-card"><div class="sr-disposition-head"><span>처분 분포 (완료 ${SRUI.count(completed)}건)</span><b>확정 과태료 ${sum}</b></div>${bar}${grid}${extras}</section>`;
   }
   function activeTotal(){
     return num(data.active_preview?.total,num(data.summary?.active_counts?.in_progress));
@@ -152,6 +168,12 @@
   }
   chrome.runtime.onMessage.addListener(message=>{if(message?.type==='AUTH_CHANGED'||message?.type==='WORKER_RESTARTED'||message?.type==='STATUS_CHANGED')load();});
   document.getElementById('refresh').addEventListener('click',()=>load(true));
+  document.getElementById('themeToggle').addEventListener('click',()=>{
+    const current=document.documentElement.dataset.srTheme==='dark'?'dark':'light';
+    const next=current==='dark'?'light':'dark';
+    renderTheme(next);
+    try{chrome.storage?.sync?.set?.({theme:next});}catch{/* 저장 API가 없는 최소 mock에서도 토글은 동작한다 */}
+  });
   document.getElementById('settings').addEventListener('click',()=>chrome.runtime.openOptionsPage());
   load();
 })();

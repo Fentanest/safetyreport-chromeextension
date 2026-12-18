@@ -10,6 +10,8 @@ const output=resolve(process.env.SR_UI_OUTPUT || 'artifacts/ui-review');
 await mkdir(output,{recursive:true});
 const fx=name=>JSON.parse(readFileSync(resolve(`contracts/my-reports/fixtures/${name}.json`),'utf8'));
 const CHROME=process.env.SR_CHROMIUM_PATH||process.env.CHROME_PATH||'/usr/bin/google-chrome';
+const b64=buffer=>`data:image/png;base64,${buffer.toString('base64')}`;
+const EXT_ICON=b64(readFileSync(resolve('icons/icon32.png')));
 
 // 익명 합성 픽스처: 실제 이름·주소·번호판은 0건. 6종 처분·미종결·추정 법규를 전부 포함한다.
 function synthetic(){
@@ -88,6 +90,7 @@ function synthetic(){
   const summary=structuredClone(fx('summary-first-page'));
   summary.account={contributor:'active'};
   summary.last_synced_at=new Date().toISOString();
+  summary.recent_start='2026-12-16'; summary.recent_end='2026-12-18';
   summary.watchlist_count=2; summary.duplicate_plate_count=3;
   // 계정 전체 요약도 같은 미종결 건수·처분 구성을 쓰도록 맞춘다(합계는 summary.total 12건 유지).
   summary.summary.active_counts={...s.active_counts};
@@ -149,6 +152,7 @@ async function optionsPage(theme){
   return page;
 }
 
+// 실사용 Chrome 창 구도(1440×900) 예시. 바탕은 익명 합성 신고서 폼이고, 세 박스는 실제 v1.4.0 코드 캡처다.
 async function generateExample(theme='light'){
   const suffix=theme==='dark'?'-dark':'';
   const dark=theme==='dark';
@@ -158,30 +162,108 @@ async function generateExample(theme='light'){
   const address=await panels({width:1366,height:768},theme,'example-address');
   const addressShot=await address.locator('#sr-address-panel-host').screenshot();
   await address.close();
-  const act=await popup(theme,'active');
+  const act=await popup(theme,'recent');
   const popupShot=await act.locator('.sr-popup').screenshot();
   await act.close();
-  const b64=buffer=>`data:image/png;base64,${buffer.toString('base64')}`;
-  const bg=dark?'#111827':'#eef2f7';
-  const fg=dark?'#e9eef8':'#15213b';
-  const sub=dark?'#9fb0cc':'#5a6a85';
-  const page=await browser.newPage({viewport:{width:1280,height:800}});
+
+  const tabBg=dark?'#202124':'#dee1e6';
+  const toolBg=dark?'#35363a':'#f1f3f4';
+  const pageBg=dark?'#1f2021':'#ffffff';
+  const fg=dark?'#e8eaed':'#202124';
+  const sub=dark?'#9aa0a6':'#5f6368';
+  const inputBg=dark?'#2d2f31':'#ffffff';
+  const line=dark?'#3c4043':'#dadce0';
+  const mapBg=dark?'#292a2d':'#eef1f4';
+  const road=dark?'#4a4d51':'#ffffff';
+  const block=dark?'#323337':'#e2e6ea';
+  const water=dark?'#173651':'#cfe3f2';
+  const park=dark?'#20402f':'#d9ecd9';
+  const pin=dark?'#8ab4f8':'#1a73e8';
+  const page=await browser.newPage({viewport:{width:1440,height:900}});
   await page.setContent(`<!doctype html><html lang="ko"><head><meta charset="utf-8"><style>
-    *{box-sizing:border-box}html,body{margin:0;width:1280px;height:800px;background:${bg};color:${fg};
+    *{box-sizing:border-box}html,body{margin:0;width:1440px;height:900px;overflow:hidden;background:${pageBg};color:${fg};
       font-family:-apple-system,BlinkMacSystemFont,'Apple SD Gothic Neo','Noto Sans KR',sans-serif}
-    h1{margin:0 0 4px;font-size:22px}p{margin:0 0 14px;font-size:13px;color:${sub}}
-    .row{display:flex;gap:18px;align-items:flex-start;padding:0 28px}
-    .box{display:flex;flex-direction:column;gap:8px}
-    .box span{font-size:12px;color:${sub};font-weight:700}
-    img{display:block;box-shadow:0 6px 20px rgba(0,0,0,${dark?'.34':'.14'});border-radius:12px;background:${dark?'#1b2436':'#fff'}}
-  </style></head><body><div style="padding:24px 28px 12px"><h1>나만의 안전신문고</h1><p>처리 중인 신고부터 처분 결과까지, 안전신문고 화면과 확장에서 한눈에 확인하세요.</p></div>
-  <div class="row"><div class="box"><span>차량 조회</span><img src="${b64(vehicleShot)}" width="340"></div>
-  <div class="box"><span>주소 조회</span><img src="${b64(addressShot)}" width="312"></div>
-  <div class="box"><span>확장 팝업</span><img src="${b64(popupShot)}" width="384"></div></div></body></html>`);
+    .tabbar{height:36px;background:${tabBg};display:flex;align-items:flex-end;padding-left:8px}
+    .tab{width:252px;height:34px;background:${pageBg};border-radius:9px 9px 0 0;display:flex;align-items:center;gap:8px;padding:0 11px;font-size:12px;color:${fg}}
+    .tab .favicon{width:16px;height:16px;display:inline-flex;flex:none}
+    .tab .tabtitle{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;flex:1}
+    .tab .tabclose{color:${sub};font-size:15px}
+    .newtab{align-self:center;margin-left:8px;color:${sub};font-size:19px;line-height:1}
+    .winbtns{margin-left:auto;align-self:center;display:flex;align-items:center;gap:24px;padding:0 16px;color:${sub};font-size:16px;line-height:1}
+    .winbtns .x{font-size:19px}
+    .toolbar{height:44px;background:${toolBg};display:flex;align-items:center;padding:0 10px;gap:10px;color:${sub}}
+    .nav{width:20px;height:20px;display:inline-flex;flex:none}
+    .nav svg{width:18px;height:18px;fill:none;stroke:currentColor;stroke-width:1.9;stroke-linecap:round;stroke-linejoin:round}
+    .addr{flex:1;height:28px;background:${inputBg};border:1px solid ${dark?'#3c4043':'#c6c9ce'};border-radius:14px;display:flex;align-items:center;padding:0 12px;gap:8px;font-size:12.5px;color:${fg}}
+    .addr .url{flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+    .addr .star{color:#f9ab00;font-size:15px}
+    .tools{display:flex;align-items:center;gap:14px}
+    .tools .ext{width:30px;height:30px;border-radius:6px;background:rgba(26,115,232,.18);display:inline-flex;align-items:center;justify-content:center;border:1px solid rgba(26,115,232,.45)}
+    .tools .ext img{width:20px;height:20px;display:block}
+    .tools svg{width:18px;height:18px;fill:none;stroke:currentColor;stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round;display:block}
+    .canvas{position:relative;width:1440px;height:820px;background:${pageBg}}
+    .flabel{position:absolute;left:420px;font-size:14px;font-weight:700}
+    .req{color:#d93025}
+    .guide{position:absolute;left:420px;font-size:11.5px;line-height:16px;color:${sub}}
+    .searchrow{position:absolute;left:420px;display:flex;align-items:center;gap:6px;font-size:11.5px}
+    .sbtn{padding:4px 9px;border-radius:3px;color:#fff;font-weight:700}
+    .sbtn.blue{background:#1a73e8}.sbtn.gray{background:${dark?'#5f6368':'#80868b'}}.sbtn.green{background:#1e8e3e}.sbtn.orange{background:#f9ab00}
+    .found{margin-left:6px;color:${fg}}.goldstar{color:#f9ab00;font-size:16px}
+    .map{position:absolute;left:420px;width:680px;height:200px;border:1px solid ${line};border-radius:4px;overflow:hidden;background:${mapBg}}
+    .map svg.base{display:block;width:680px;height:200px}
+    .map .mlabel{position:absolute;font-size:9px;color:${dark?'#c6c9ce':'#3c4043'};white-space:nowrap}
+    .map .pin{position:absolute;width:24px;height:32px}
+    .map .toggle{position:absolute;right:8px;top:8px;display:flex;border:1px solid ${line};border-radius:3px;overflow:hidden;font-size:10px}
+    .map .toggle span{padding:3px 7px;background:${inputBg};color:${sub}}
+    .map .toggle span.on{background:#1a73e8;color:#fff}
+    .map .zoom{position:absolute;left:8px;bottom:8px;display:flex;flex-direction:column;border:1px solid ${line};border-radius:3px;overflow:hidden}
+    .map .zoom span{width:20px;height:20px;line-height:18px;text-align:center;background:${inputBg};color:${fg};font-size:13px}
+    .map .zoom span+span{border-top:1px solid ${line}}
+    .input{position:absolute;left:420px;width:260px;height:34px;border:1px solid ${line};border-radius:3px;background:${inputBg};color:${fg};font-size:12.5px;padding:0 10px;line-height:32px;white-space:nowrap;overflow:hidden}
+    .input.ph{color:${sub}}
+    .input .cal{float:right;color:${sub}} .input .cal svg{width:14px;height:14px;vertical-align:middle;fill:none;stroke:currentColor;stroke-width:1.6}
+    .textarea{position:absolute;left:420px;width:260px;height:90px;border:1px solid ${line};border-radius:3px;background:${inputBg};color:${sub};font-size:11.5px;padding:8px 10px}
+    .textarea .counter{position:absolute;right:9px;bottom:7px;color:${sub}}
+    .recommend{position:absolute;left:420px;font-size:11.5px;color:${fg}}
+    .checkbox{position:absolute;left:420px;font-size:11.5px;color:${fg}}
+    .float{position:absolute;border-radius:12px;box-shadow:0 8px 26px rgba(0,0,0,${dark?'.48':'.18'});background:${inputBg}}
+    .float img{display:block;border-radius:12px}
+  </style></head><body>
+  <div class="tabbar"><div class="tab"><span class="favicon"><svg viewBox="0 0 24 24"><path d="M12 2 4 5v6c0 5 3.4 9.4 8 11 4.6-1.6 8-6 8-11V5l-8-3z" fill="#1a73e8"/><path d="m9 12 2 2 4-4" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg></span><span class="tabtitle">안전신문고&gt;신고서 작성</span><span class="tabclose">×</span></div><span class="newtab">+</span><div class="winbtns"><span>−</span><span>□</span><span class="x">×</span></div></div>
+  <div class="toolbar"><span class="nav"><svg viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7"/></svg></span><span class="nav"><svg viewBox="0 0 24 24"><path d="M9 5l7 7-7 7"/></svg></span><span class="nav"><svg viewBox="0 0 24 24"><path d="M20 11a8 8 0 0 0-13.7-4.7L4 8.6"/><path d="M4 4v4.6h4.6"/><path d="M4 13a8 8 0 0 0 13.7 4.7L20 15.4"/><path d="M20 20v-4.6h-4.6"/></svg></span><div class="addr"><span class="url">safetyreport.go.kr/#safereport/safereport3</span><span class="star">★</span></div><div class="tools"><span class="ext"><img src="${EXT_ICON}" alt="확장 프로그램"></span><span><svg viewBox="0 0 24 24"><path d="M10 4h4v2a2 2 0 1 0 4 0V4h2v6h-2a2 2 0 1 0 0 4h2v6h-4v-2a2 2 0 1 0-4 0v2h-4v-4a2 2 0 1 1 0-4H6V4h4z"/></svg></span><span><svg viewBox="0 0 24 24"><circle cx="12" cy="8" r="3.2"/><path d="M5.5 20c0-3.4 2.9-5.8 6.5-5.8s6.5 2.4 6.5 5.8"/></svg></span><span><svg viewBox="0 0 24 24" fill="currentColor" stroke="none"><circle cx="12" cy="5" r="1.4"/><circle cx="12" cy="12" r="1.4"/><circle cx="12" cy="19" r="1.4"/></svg></span></div></div>
+  <div class="canvas">
+    <div class="flabel" style="top:106px">발생 지역 <span class="req">✓</span></div>
+    <div class="guide" style="top:130px">도로명주소나 지번으로 신고 위치를 찾을 수 있습니다.<br>지도에서 정확한 위치를 확인해 주세요.</div>
+    <div class="searchrow" style="top:168px"><span class="sbtn blue">도로명검색</span><span class="sbtn gray">지번검색</span><span class="sbtn green">키워드 검색</span><span class="sbtn orange">즐겨 찾기</span><span class="found">서울특별시 종로구 예시로 1</span><span class="goldstar">★</span></div>
+    <div class="map" style="top:202px">
+      <svg class="base" viewBox="0 0 680 200"><rect width="680" height="200" fill="${mapBg}"/>
+        <rect x="20" y="120" width="150" height="66" rx="4" fill="${park}"/><polygon points="560,0 680,0 680,70 600,58" fill="${water}"/>
+        <g fill="${block}"><rect x="30" y="20" width="70" height="34" rx="3"/><rect x="115" y="22" width="56" height="30" rx="3"/><rect x="200" y="12" width="74" height="38" rx="3"/><rect x="320" y="20" width="60" height="32" rx="3"/><rect x="420" y="18" width="76" height="36" rx="3"/><rect x="250" y="130" width="70" height="46" rx="3"/><rect x="360" y="128" width="80" height="48" rx="3"/><rect x="470" y="132" width="70" height="44" rx="3"/><rect x="580" y="118" width="70" height="58" rx="3"/></g>
+        <path d="M0 108h680" stroke="${road}" stroke-width="20"/><path d="M300 0v200" stroke="${road}" stroke-width="16"/><path d="M0 60h680" stroke="${road}" stroke-width="8" opacity=".8"/><path d="M540 0v200" stroke="${road}" stroke-width="8" opacity=".8"/>
+        <path d="M0 108h680" stroke="${dark?'#5f6368':'#f1c75b'}" stroke-width="2" stroke-dasharray="8 7"/><path d="M300 0v200" stroke="${dark?'#5f6368':'#f1c75b'}" stroke-width="2" stroke-dasharray="8 7"/>
+      </svg>
+      <span class="mlabel" style="left:14px;top:40px">종로예시역</span><span class="mlabel" style="left:120px;top:40px">예시중앙공원</span><span class="mlabel" style="left:178px;top:120px">예시구청</span><span class="mlabel" style="left:40px;top:94px">예시대로</span><span class="mlabel" style="left:86px;top:150px">예시로 1길</span>
+      <span class="pin" style="left:218px;top:78px"><svg viewBox="0 0 24 32"><path d="M12 0C5.4 0 0 5.4 0 12c0 8.4 12 20 12 20s12-11.6 12-20C24 5.4 18.6 0 12 0z" fill="${pin}"/><circle cx="12" cy="12" r="4.5" fill="#fff"/></svg></span>
+      <div class="toggle"><span class="on">지도</span><span>스카이뷰</span></div><div class="zoom"><span>+</span><span>−</span></div>
+    </div>
+    <div class="flabel" style="top:418px">제목 <span class="req">✓</span></div>
+    <div class="input ph" style="top:442px">최소 2자, 최대 150자 작성 가능</div>
+    <div class="flabel" style="top:490px">내용 <span class="req">✓</span></div>
+    <div class="textarea" style="top:514px">교통 위반 사항을 신고해 주세요.<span class="counter">(0/1600)</span></div>
+    <div class="recommend" style="top:612px">☑ 추천 단어</div>
+    <div class="flabel" style="top:640px">차량 번호 <span class="req">✓</span></div>
+    <div class="input" style="top:664px">12가3456</div>
+    <div class="checkbox" style="top:706px">☐ 차량 번호 없음</div>
+    <div class="flabel" style="top:734px">발생 일자 <span class="req">✓</span></div>
+    <div class="input" style="top:758px">2026. 12. 18.<span class="cal"><svg viewBox="0 0 24 24"><rect x="3.5" y="5" width="17" height="15" rx="2"/><path d="M3.5 9.5h17M8 3v3M16 3v3"/></svg></span></div>
+    <div class="float" style="left:16px;top:16px;width:340px"><img src="${b64(vehicleShot)}" width="340" alt="차량 조회 패널"></div>
+    <div class="float" style="right:16px;top:16px;width:312px"><img src="${b64(addressShot)}" width="312" alt="주소 조회 패널"></div>
+    <div class="float" style="left:706px;top:256px;width:384px;height:540px"><img src="${b64(popupShot)}" width="384" height="540" alt="확장 팝업"></div>
+  </div></body></html>`);
   await page.waitForTimeout(150);
   await page.screenshot({path:resolve(`example${suffix}.png`)});
   await page.close();
-  console.log(`example${suffix}.png: 1280x800`);
+  console.log(`example${suffix}.png: 1440x900`);
 }
 
 // README 화면 미리보기용 개별 이미지. 모두 위의 익명 합성 데이터에서만 캡처한다.
@@ -205,6 +287,17 @@ async function generateDocsImages(){
   console.log('docs/images: vehicle-panel.png, address-panel.png, popup-light.png, popup-dark.png, options.png');
 }
 
+async function generatePopupDocs(){
+  const dir=resolve('docs/images');
+  await mkdir(dir,{recursive:true});
+  for(const theme of ['light','dark']){
+    const p=await popup(theme,'recent');
+    await p.locator('.sr-popup').screenshot({path:resolve(dir,`popup-${theme}.png`)});
+    await p.close();
+  }
+  console.log('docs/images: popup-light.png, popup-dark.png');
+}
+
 try{
   for(const theme of ['light','dark']){
     for(const [size,name,folded] of [['1920x1080','panels-1920',false],['1366x768','panels-1366',false],['600x700','panels-600',true]]){
@@ -220,5 +313,6 @@ try{
     await generateExample('dark');
   }
   if(process.env.SR_GENERATE_DOCS==='1')await generateDocsImages();
+  if(process.env.SR_GENERATE_POPUP_DOCS==='1')await generatePopupDocs();
   console.log(output);
 }finally{await browser.close();}

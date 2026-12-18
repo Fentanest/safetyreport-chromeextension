@@ -441,3 +441,124 @@ test('popup: account UUID chip, active tab auto-selected when no recent answers,
     assert.ok((await page.locator('.sr-tab-period').textContent()).includes('~'));
   }finally{await browser.close();}
 });
+
+// 팝업 전용 하네스: 테마 저장 호출과 설정 페이지 이동을 직접 관측한다.
+async function popupHarness(browser,{theme='light',summary=FIXTURES.summary,colorScheme='light'}={}){
+  const page=await browser.newPage({viewport:{width:384,height:540}});
+  await page.emulateMedia({colorScheme});
+  await page.addInitScript(({base,summary,theme})=>{
+    const sets=[];window.__themeSets=sets;window.__optionCalls=0;
+    window.chrome={runtime:{id:'abcdefghijklmnopabcdefghijklmnop',lastError:null,getURL:name=>`${base}${name}`,
+      onMessage:{addListener(){}},openOptionsPage(){window.__optionCalls++;},
+      sendMessage:(m,cb)=>cb({data:m.type==='STATUS'?{signedIn:true,userId:'a1b2c3d4e5f6a7b89f0e'}:summary})},
+      storage:{sync:{get:(_k,cb)=>cb({theme}),set:async value=>{sets.push(value);},onChanged:{addListener(){}}},onChanged:{addListener(){}}}};
+  },{base:`${url('')}/`,summary,theme});
+  await page.goto(url('popup.html'));
+  await page.locator('.sr-record-key').first().waitFor();
+  return page;
+}
+
+test('popup disposition renders a 2-column grid with tone dots, tabular counts and pill extras',async()=>{
+  const browser=await chromium.launch({executablePath:CHROME,headless:true,args:['--no-sandbox']});
+  try{
+    const summary=structuredClone(FIXTURES.summary);
+    summary.summary.disposition_6.no_punish_closed=2;
+    summary.watchlist_count=2;summary.duplicate_plate_count=3;
+    const page=await popupHarness(browser,{summary});
+    const grid=await page.locator('.sr-disposition-grid').evaluate(el=>({
+      columns:getComputedStyle(el).gridTemplateColumns.trim().split(/\s+/).length,
+      labels:[...el.querySelectorAll('.sr-disposition-text')].map(n=>n.textContent),
+      count:(()=>{const s=getComputedStyle(el.querySelector('.sr-disposition-count'));return {weight:s.fontWeight,variant:s.fontVariantNumeric,align:s.textAlign,white:s.whiteSpace};})(),
+      dots:[...el.querySelectorAll('.sr-disposition-dot')].map(n=>getComputedStyle(n).backgroundColor),
+      sub:el.querySelector('.sr-disposition-sub')?.textContent||'',
+    }));
+    assert.equal(grid.columns,2,JSON.stringify(grid));
+    assert.deepEqual(grid.labels,['과태료','범칙금','경고·계도','불수용·처분불가','미확인']);
+    assert.ok(grid.sub.includes('처분불가 종결 2'),grid.sub);
+    assert.equal(grid.count.variant,'tabular-nums');
+    assert.equal(grid.count.align,'right');
+    assert.equal(grid.count.white,'nowrap');
+    assert.ok(Number(grid.count.weight)>=700,JSON.stringify(grid.count));
+    assert.ok(new Set(grid.dots).size>=4,JSON.stringify(grid.dots));
+    assert.ok(grid.dots.every(c=>c!=='rgba(0, 0, 0, 0)'),JSON.stringify(grid.dots));
+    const overflow=await page.evaluate(()=>({root:document.documentElement.scrollWidth,content:document.getElementById('content').scrollWidth,client:document.getElementById('content').clientWidth}));
+    assert.ok(overflow.root<=384&&overflow.content<=overflow.client+1,JSON.stringify(overflow));
+    const extras=await page.locator('.sr-disposition-extras').evaluate(el=>({border:getComputedStyle(el).borderTopWidth,chips:[...el.querySelectorAll('.sr-extra-chip')].map(n=>n.textContent)}));
+    assert.ok(Number.parseFloat(extras.border)>=1,JSON.stringify(extras));
+    assert.equal(extras.chips.length,2);
+    assert.ok(extras.chips[0].includes('★ 감시 2건')&&extras.chips[1].includes('중복차량 3대'),JSON.stringify(extras.chips));
+    await page.close();
+    const zero=structuredClone(FIXTURES.summary);
+    zero.summary.disposition_6={fine:0,penalty:0,warning:0,admin_order:0,field_remedy:0,no_punish:0,no_punish_closed:0,investigation:0,unknown:0};
+    const zeroPage=await popupHarness(browser,{summary:zero});
+    assert.equal(await zeroPage.locator('.sr-disposition-grid').count(),0);
+    await zeroPage.close();
+  }finally{await browser.close();}
+});
+
+test('theme toggle flips instantly, saves theme and never opens options; settings opens options',async()=>{
+  const browser=await chromium.launch({executablePath:CHROME,headless:true,args:['--no-sandbox']});
+  try{
+    const page=await popupHarness(browser,{theme:'light'});
+    const toggle=()=>page.locator('#themeToggle').evaluate(el=>({title:el.title,label:el.getAttribute('aria-label'),pressed:el.getAttribute('aria-pressed'),svg:el.innerHTML}));
+    assert.equal(await page.evaluate(()=>document.documentElement.dataset.srTheme),'light');
+    let t=await toggle();
+    assert.equal(t.title,'어두운 화면으로 전환');assert.equal(t.label,'어두운 화면으로 전환');assert.equal(t.pressed,'false');
+    assert.ok(t.svg.includes('a6 6 0 0 0 9 9'),t.svg); // 밝은 화면에서는 달(어두운 화면으로 전환)
+    await page.locator('#themeToggle').click();
+    assert.equal(await page.evaluate(()=>document.documentElement.dataset.srTheme),'dark');
+    assert.deepEqual(await page.evaluate(()=>window.__themeSets),[{theme:'dark'}]);
+    assert.equal(await page.evaluate(()=>window.__optionCalls),0);
+    t=await toggle();
+    assert.equal(t.title,'밝은 화면으로 전환');assert.equal(t.label,'밝은 화면으로 전환');assert.equal(t.pressed,'true');
+    assert.ok(t.svg.includes('<circle cx="12" cy="12" r="4"'),t.svg); // 어두운 화면에서는 해
+    await page.locator('#themeToggle').click();
+    assert.equal(await page.evaluate(()=>document.documentElement.dataset.srTheme),'light');
+    assert.deepEqual(await page.evaluate(()=>window.__themeSets),[{theme:'dark'},{theme:'light'}]);
+    t=await toggle();assert.ok(t.svg.includes('a6 6 0 0 0 9 9')&&t.pressed==='false',JSON.stringify(t));
+    await page.locator('#settings').click();
+    assert.equal(await page.evaluate(()=>window.__optionCalls),1);
+    await page.close();
+    for(const [scheme,expected,next] of [['dark','dark','light'],['light','light','dark']]){
+      const sys=await popupHarness(browser,{theme:'system',colorScheme:scheme});
+      assert.equal(await sys.evaluate(()=>document.documentElement.dataset.srTheme),expected);
+      await sys.locator('#themeToggle').click();
+      assert.equal(await sys.evaluate(()=>document.documentElement.dataset.srTheme),next);
+      assert.deepEqual(await sys.evaluate(()=>window.__themeSets),[{theme:next}]);
+      assert.equal(await sys.evaluate(()=>window.__optionCalls),0);
+      await sys.close();
+    }
+  }finally{await browser.close();}
+});
+
+test('new disposition grid text meets 4.5:1 contrast in both themes',async()=>{
+  const browser=await chromium.launch({executablePath:CHROME,headless:true,args:['--no-sandbox']});
+  const luminance=color=>{
+    const channels=color.startsWith('#')
+      ? (()=>{const hex=color.slice(1),full=hex.length===3?hex.split('').map(c=>c+c).join(''):hex;return [0,2,4].map(i=>parseInt(full.slice(i,i+2),16)/255);})()
+      : color.match(/[\d.]+/g).slice(0,3).map(Number).map(value=>value/255);
+    const lin=channels.map(value=>value<=0.04045?value/12.92:((value+0.055)/1.055)**2.4);
+    return lin[0]*0.2126+lin[1]*0.7152+lin[2]*0.0722;
+  };
+  try{
+    const summary=structuredClone(FIXTURES.summary);
+    summary.summary.disposition_6.no_punish_closed=2;summary.watchlist_count=2;
+    const page=await popupHarness(browser,{summary});
+    for(const theme of ['light','dark']){
+      const samples=await page.evaluate(value=>{
+        document.documentElement.dataset.srTheme=value;
+        return ['.sr-disposition-count','.sr-disposition-label','.sr-disposition-sub','.sr-extra-chip','.sr-extra-chip b'].map(selector=>{
+          const el=document.querySelector(selector);if(!el)return null;
+          let bg=getComputedStyle(el).backgroundColor,p=el.parentElement;
+          while(bg==='rgba(0, 0, 0, 0)'&&p){bg=getComputedStyle(p).backgroundColor;p=p.parentElement;}
+          return {selector,pair:[getComputedStyle(el).color,bg]};
+        }).filter(Boolean);
+      },theme);
+      assert.equal(samples.length,5,JSON.stringify(samples));
+      for(const {selector,pair} of samples){
+        const [a,b]=pair.map(luminance),ratio=(Math.max(a,b)+0.05)/(Math.min(a,b)+0.05);
+        assert.ok(ratio>=4.5,`${theme} ${selector}: ${ratio} ${JSON.stringify(pair)}`);
+      }
+    }
+  }finally{await browser.close();}
+});
