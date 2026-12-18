@@ -149,34 +149,60 @@ async function optionsPage(theme){
   return page;
 }
 
-async function generateExample(){
-  const vehicle=await panels({width:1366,height:768},'light','example-vehicle');
+async function generateExample(theme='light'){
+  const suffix=theme==='dark'?'-dark':'';
+  const dark=theme==='dark';
+  const vehicle=await panels({width:1366,height:768},theme,'example-vehicle');
   const vehicleShot=await vehicle.locator('#sr-vehicle-panel-host').screenshot();
   await vehicle.close();
-  const address=await panels({width:1366,height:768},'light','example-address');
+  const address=await panels({width:1366,height:768},theme,'example-address');
   const addressShot=await address.locator('#sr-address-panel-host').screenshot();
   await address.close();
-  const act=await popup('light','active');
+  const act=await popup(theme,'active');
   const popupShot=await act.locator('.sr-popup').screenshot();
   await act.close();
   const b64=buffer=>`data:image/png;base64,${buffer.toString('base64')}`;
+  const bg=dark?'#111827':'#eef2f7';
+  const fg=dark?'#e9eef8':'#15213b';
+  const sub=dark?'#9fb0cc':'#5a6a85';
   const page=await browser.newPage({viewport:{width:1280,height:800}});
   await page.setContent(`<!doctype html><html lang="ko"><head><meta charset="utf-8"><style>
-    *{box-sizing:border-box}html,body{margin:0;width:1280px;height:800px;background:#eef2f7;color:#15213b;
+    *{box-sizing:border-box}html,body{margin:0;width:1280px;height:800px;background:${bg};color:${fg};
       font-family:-apple-system,BlinkMacSystemFont,'Apple SD Gothic Neo','Noto Sans KR',sans-serif}
-    h1{margin:0 0 4px;font-size:22px}p{margin:0 0 14px;font-size:13px;color:#5a6a85}
+    h1{margin:0 0 4px;font-size:22px}p{margin:0 0 14px;font-size:13px;color:${sub}}
     .row{display:flex;gap:18px;align-items:flex-start;padding:0 28px}
     .box{display:flex;flex-direction:column;gap:8px}
-    .box span{font-size:12px;color:#5a6a85;font-weight:700}
-    img{display:block;box-shadow:0 6px 20px rgba(21,33,59,.14);border-radius:12px;background:#fff}
+    .box span{font-size:12px;color:${sub};font-weight:700}
+    img{display:block;box-shadow:0 6px 20px rgba(0,0,0,${dark?'.34':'.14'});border-radius:12px;background:${dark?'#1b2436':'#fff'}}
   </style></head><body><div style="padding:24px 28px 12px"><h1>나만의 안전신문고</h1><p>처리 중인 신고부터 처분 결과까지, 안전신문고 화면과 확장에서 한눈에 확인하세요.</p></div>
   <div class="row"><div class="box"><span>차량 조회</span><img src="${b64(vehicleShot)}" width="340"></div>
   <div class="box"><span>주소 조회</span><img src="${b64(addressShot)}" width="312"></div>
   <div class="box"><span>확장 팝업</span><img src="${b64(popupShot)}" width="384"></div></div></body></html>`);
   await page.waitForTimeout(150);
-  await page.screenshot({path:resolve('example.png')});
+  await page.screenshot({path:resolve(`example${suffix}.png`)});
   await page.close();
-  console.log('example.png: 1280x800');
+  console.log(`example${suffix}.png: 1280x800`);
+}
+
+// README 화면 미리보기용 개별 이미지. 모두 위의 익명 합성 데이터에서만 캡처한다.
+async function generateDocsImages(){
+  const dir=resolve('docs/images');
+  await mkdir(dir,{recursive:true});
+  const vehicle=await panels({width:1366,height:768},'light','docs-vehicle');
+  await vehicle.locator('#sr-vehicle-panel-host').screenshot({path:resolve(dir,'vehicle-panel.png')});
+  await vehicle.close();
+  const address=await panels({width:1366,height:768},'light','docs-address');
+  await address.locator('#sr-address-panel-host').screenshot({path:resolve(dir,'address-panel.png')});
+  await address.close();
+  for(const theme of ['light','dark']){
+    const p=await popup(theme,'recent');
+    await p.locator('.sr-popup').screenshot({path:resolve(dir,`popup-${theme}.png`)});
+    await p.close();
+  }
+  const options=await optionsPage('light');
+  await options.screenshot({path:resolve(dir,'options.png'),fullPage:true});
+  await options.close();
+  console.log('docs/images: vehicle-panel.png, address-panel.png, popup-light.png, popup-dark.png, options.png');
 }
 
 try{
@@ -189,6 +215,10 @@ try{
     await (await popup(theme,'active')).close();
     await (await optionsPage(theme)).close();
   }
-  if(process.env.SR_GENERATE_EXAMPLE==='1')await generateExample();
+  if(process.env.SR_GENERATE_EXAMPLE==='1'){
+    await generateExample('light');
+    await generateExample('dark');
+  }
+  if(process.env.SR_GENERATE_DOCS==='1')await generateDocsImages();
   console.log(output);
 }finally{await browser.close();}
