@@ -250,8 +250,8 @@ async function generateStorePromos(){
     <div class="left">
       <div class="icon-wrap"><img src="${APP_ICON}" alt=""></div>
       <h1>나만의 안전신문고</h1>
-      <p>처리 중부터 과태료 결과까지<br>안전신문고 화면에서 한눈에</p>
-      <div class="pills"><span class="pill">차량·주소 조회</span><span class="pill">6종 처분</span><span class="pill">다크 모드</span></div>
+      <p>차량번호·주소만 넣으면<br>내 이전 신고와 결과가 바로 뜹니다</p>
+      <div class="pills"><span class="pill">차량별 신고 이력</span><span class="pill">담당자 과태료율</span><span class="pill">신고번호 복사</span></div>
     </div>
     <div class="card"><img src="${b64(popupLightShot)}" alt=""></div>
   </body></html>`);
@@ -271,16 +271,15 @@ async function generateStorePromos(){
       color:#ffffff;font-family:-apple-system,BlinkMacSystemFont,'Apple SD Gothic Neo','Noto Sans KR',sans-serif}
     .glow1{position:absolute;left:-80px;top:-100px;width:520px;height:520px;border-radius:50%;background:radial-gradient(circle,rgba(59,130,246,.32),transparent 70%)}
     .glow2{position:absolute;right:80px;bottom:-140px;width:560px;height:560px;border-radius:50%;background:radial-gradient(circle,rgba(14,165,233,.25),transparent 70%)}
-    .left{position:absolute;left:68px;top:64px;width:510px;display:flex;flex-direction:column;gap:18px;z-index:3}
+    .left{position:absolute;left:64px;top:76px;width:520px;display:flex;flex-direction:column;gap:20px;z-index:3}
     .brand{display:flex;align-items:center;gap:18px}
     .icon-wrap{width:84px;height:84px;border-radius:20px;overflow:hidden;box-shadow:0 12px 28px rgba(0,0,0,.38);flex:none}
     .icon-wrap img{width:84px;height:84px;display:block}
-    .kicker{font-size:13px;font-weight:700;letter-spacing:.04em;color:#93c5fd;text-transform:uppercase;margin-bottom:4px}
+    .kicker{font-size:14px;font-weight:700;letter-spacing:-.01em;color:#93c5fd;margin-bottom:4px}
     h1{margin:0;font-size:38px;line-height:1.18;font-weight:800;letter-spacing:-.025em}
-    .lead{margin:0;font-size:19px;line-height:1.55;color:#dbeafe;font-weight:500}
-    .features{display:flex;flex-wrap:wrap;gap:10px;margin-top:6px}
-    .feat{padding:8px 15px;border-radius:999px;background:rgba(255,255,255,.12);border:1px solid rgba(255,255,255,.22);font-size:14px;font-weight:600;color:#f8fafc}
-    .subnote{margin-top:6px;font-size:13px;color:#93c5fd}
+    .lead{margin:0;font-size:19px;line-height:1.58;color:#dbeafe;font-weight:500}
+    .features{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin-top:4px}
+    .feat{padding:11px 14px;border-radius:12px;background:rgba(255,255,255,.11);border:1px solid rgba(255,255,255,.2);font-size:14px;line-height:1.35;font-weight:650;color:#f8fafc}
     .stage{position:absolute;right:40px;top:24px;width:770px;height:512px;z-index:2}
     .shot{position:absolute;border-radius:14px;overflow:hidden;box-shadow:0 22px 48px rgba(2,8,24,.55),0 0 0 1px rgba(255,255,255,.14)}
     .shot img{display:block}
@@ -289,16 +288,15 @@ async function generateStorePromos(){
     <div class="left">
       <div class="brand">
         <div class="icon-wrap"><img src="${APP_ICON}" alt=""></div>
-        <div><div class="kicker">CHROME EXTENSION</div><h1>나만의 안전신문고</h1></div>
+        <div><div class="kicker">안전신문고 신고 조회 확장</div><h1>나만의 안전신문고</h1></div>
       </div>
-      <p class="lead">안전신문고 화면 옆에서 차량·주소별 내 신고 이력과<br>처리 중·처분 결과를 바로 확인하세요.</p>
+      <p class="lead">신고서를 작성하면서 같은 차량·같은 위치의 내 이전 신고와<br>처분 결과, 담당자별 과태료율을 바로 확인하세요.</p>
       <div class="features">
-        <span class="feat">처리 중·완료 통합 조회</span>
-        <span class="feat">6종 처분 · 과태료율</span>
-        <span class="feat">중복 신고 주의 안내</span>
-        <span class="feat">라이트 · 다크 즉시 전환</span>
+        <span class="feat">차량번호 입력 시 이전 신고 조회</span>
+        <span class="feat">위치별 신고·담당자 과태료율</span>
+        <span class="feat">최근 답변·처리 중 신고 한눈에</span>
+        <span class="feat">신고번호 일괄 복사·원문 이동</span>
       </div>
-      <div class="subnote">비공식 개인 도구 · 최소 권한 · 실명 비노출</div>
     </div>
     <div class="stage">
       <div class="shot" style="left:0;top:36px;width:248px;transform:rotate(-2deg)"><img src="${b64(vehicleShot)}" width="248" alt=""></div>
