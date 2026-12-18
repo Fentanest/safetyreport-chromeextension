@@ -39,7 +39,27 @@
       "other": 0
     },
     "completed_date_missing": 1,
-    "report_number_missing": 1
+    "report_number_missing": 1,
+    "fine_rate": 30.0,
+    "active_counts": {
+      "total": 0,
+      "in_progress": 0,
+      "processing": 0,
+      "supplement": 0,
+      "transferred": 0,
+      "withdrawn": 0
+    },
+    "disposition_6": {
+      "fine": 3,
+      "penalty": 0,
+      "warning": 1,
+      "admin_order": 0,
+      "field_remedy": 0,
+      "no_punish": 5,
+      "no_punish_closed": 0,
+      "investigation": 0,
+      "unknown": 1
+    }
   },
   "reports": {
     "items": [
@@ -66,7 +86,14 @@
         "manager_key": "m1:example-m1",
         "manager_name": "박담당",
         "violation_law": "도로교통법 제32조",
-        "rating": 5
+        "rating": 5,
+        "disposition_kind": "fine",
+        "disposition_subkind": null,
+        "inferred_law": null,
+        "law_source": "extracted",
+        "fine_estimate_won": null,
+        "is_watched": false,
+        "duplicate_member_count": null
       },
       {
         "report_number": "SPP-2609-00000002",
@@ -91,7 +118,14 @@
         "manager_key": "m1:example-m1",
         "manager_name": "박담당",
         "violation_law": null,
-        "rating": null
+        "rating": null,
+        "disposition_kind": "no_punish",
+        "disposition_subkind": "reject_official",
+        "inferred_law": null,
+        "law_source": "none",
+        "fine_estimate_won": null,
+        "is_watched": false,
+        "duplicate_member_count": null
       },
       {
         "report_number": "SPP-2609-00000003",
@@ -116,7 +150,14 @@
         "manager_key": "m1:example-m2",
         "manager_name": "김담당",
         "violation_law": null,
-        "rating": 1
+        "rating": 1,
+        "disposition_kind": "warning",
+        "disposition_subkind": null,
+        "inferred_law": null,
+        "law_source": "none",
+        "fine_estimate_won": null,
+        "is_watched": false,
+        "duplicate_member_count": null
       }
     ],
     "total": 10,
@@ -153,7 +194,20 @@
           "confirmed_sum_won": 40000,
           "unconfirmed_count": 0,
           "other_count": 0
-        }
+        },
+        "fine_rate": 40.0,
+        "disposition_6": {
+          "fine": 2,
+          "penalty": 0,
+          "warning": 0,
+          "admin_order": 0,
+          "field_remedy": 0,
+          "no_punish": 3,
+          "no_punish_closed": 0,
+          "investigation": 0,
+          "unknown": 0
+        },
+        "active_count": 0
       },
       {
         "agency_key": "a1:example-g2",
@@ -182,7 +236,20 @@
           "confirmed_sum_won": null,
           "unconfirmed_count": 1,
           "other_count": 0
-        }
+        },
+        "fine_rate": 50.0,
+        "disposition_6": {
+          "fine": 1,
+          "penalty": 0,
+          "warning": 1,
+          "admin_order": 0,
+          "field_remedy": 0,
+          "no_punish": 0,
+          "no_punish_closed": 0,
+          "investigation": 0,
+          "unknown": 0
+        },
+        "active_count": 0
       }
     ],
     "total_managers": 2,
@@ -190,5 +257,14 @@
     "page_size": 2,
     "offset": 0,
     "next_cursor": null
+  },
+  "status_scope": "completed",
+  "plate_stats": {
+    "total_all": 10,
+    "completed": 10,
+    "in_progress": 0,
+    "withdrawn": 0,
+    "latest_report_date": "2026-09-20",
+    "recent_7d_count": 0
   }
 }

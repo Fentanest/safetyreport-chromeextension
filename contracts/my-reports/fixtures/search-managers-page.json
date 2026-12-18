@@ -39,7 +39,20 @@
           "confirmed_sum_won": null,
           "unconfirmed_count": 1,
           "other_count": 0
-        }
+        },
+        "fine_rate": 50.0,
+        "disposition_6": {
+          "fine": 1,
+          "penalty": 0,
+          "warning": 1,
+          "admin_order": 0,
+          "field_remedy": 0,
+          "no_punish": 0,
+          "no_punish_closed": 0,
+          "investigation": 0,
+          "unknown": 0
+        },
+        "active_count": 0
       }
     ],
     "total_managers": 2,
@@ -47,5 +60,7 @@
     "page_size": 1,
     "offset": 1,
     "next_cursor": null
-  }
+  },
+  "status_scope": "completed",
+  "plate_stats": null
 }

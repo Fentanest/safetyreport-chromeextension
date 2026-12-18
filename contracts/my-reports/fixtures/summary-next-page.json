@@ -36,12 +36,23 @@
         "manager_key": "m1:example-m2",
         "manager_name": "김담당",
         "violation_law": null,
-        "rating": 1
+        "rating": 1,
+        "disposition_kind": "warning",
+        "disposition_subkind": null,
+        "inferred_law": null,
+        "law_source": "none",
+        "fine_estimate_won": null,
+        "is_watched": false,
+        "duplicate_member_count": null
       }
     ],
     "total": 3,
     "page_size": 2,
     "offset": 2,
     "next_cursor": null
-  }
+  },
+  "active_preview": null,
+  "last_synced_at": "2026-09-29T02:30:00.000Z",
+  "watchlist_count": 0,
+  "duplicate_plate_count": 1
 }

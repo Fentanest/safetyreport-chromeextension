@@ -39,7 +39,27 @@
       "other": 0
     },
     "completed_date_missing": 0,
-    "report_number_missing": 0
+    "report_number_missing": 0,
+    "fine_rate": null,
+    "active_counts": {
+      "total": 0,
+      "in_progress": 0,
+      "processing": 0,
+      "supplement": 0,
+      "transferred": 0,
+      "withdrawn": 0
+    },
+    "disposition_6": {
+      "fine": 0,
+      "penalty": 0,
+      "warning": 0,
+      "admin_order": 0,
+      "field_remedy": 0,
+      "no_punish": 0,
+      "no_punish_closed": 0,
+      "investigation": 0,
+      "unknown": 0
+    }
   },
   "reports": {
     "items": [],
@@ -55,5 +75,7 @@
     "page_size": 10,
     "offset": 0,
     "next_cursor": null
-  }
+  },
+  "status_scope": "completed",
+  "plate_stats": null
 }

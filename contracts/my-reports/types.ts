@@ -35,31 +35,61 @@ export const LIMITS = {
   cursor_ttl_seconds: 15 * 60,
   /** recent window: Asia/Seoul today and the 2 previous days, by completed_date */
   recent_days: 3,
+  /** summary.active_preview: top N in-progress reports on the first summary page */
+  active_preview_limit: 20,
 } as const;
 
 export type Kind = 'vehicle' | 'address';
-export type Status = 'accepted' | 'partial' | 'rejected' | 'completed_unknown';
+export type CompletedStatus = 'accepted' | 'partial' | 'rejected' | 'completed_unknown';
+export type ActiveStatus = 'processing' | 'supplement' | 'transferred' | 'withdrawn';
+export type Status = CompletedStatus | ActiveStatus;
+export type StatusScope = 'completed' | 'all' | 'active';
 export type Disposition = 'fine' | 'warning' | 'penalty' | 'none' | 'unknown';
+export type DispositionKind =
+  | 'fine' | 'penalty' | 'warning' | 'admin_order' | 'field_remedy'
+  | 'no_punish' | 'in_progress' | 'withdrawn' | 'disposition_unknown';
+export type DispositionSubkind =
+  | 'reject_official' | 'no_punish_closed' | 'pending' | 'investigation'
+  | 'no_penalty_category' | 'unknown';
+export type LawSource = 'extracted' | 'extracted_statute' | 'inferred' | 'none';
 // 5분류(observation-v5, 2026-10-11): traffic·parking·safety·living·other. 코드표: contracts/report-categories.json.
 export type Category = 'traffic' | 'parking' | 'safety' | 'living' | 'other';
 export type AmountKind = 'fine' | 'penalty' | 'combined' | 'unknown';
 export type ContributorState = 'active' | 'none' | 'revoked';
 export type SearchPart = 'reports' | 'managers';
 
-export const STATUSES: readonly Status[] = ['accepted', 'partial', 'rejected', 'completed_unknown'];
+export const COMPLETED_STATUSES: readonly CompletedStatus[] = ['accepted', 'partial', 'rejected', 'completed_unknown'];
+export const ACTIVE_STATUSES: readonly ActiveStatus[] = ['processing', 'supplement', 'transferred', 'withdrawn'];
+export const STATUSES: readonly Status[] = [...COMPLETED_STATUSES, ...ACTIVE_STATUSES];
+export const STATUS_SCOPES: readonly StatusScope[] = ['completed', 'all', 'active'];
 export const DISPOSITIONS: readonly Disposition[] = ['fine', 'warning', 'penalty', 'none', 'unknown'];
+export const DISPOSITION_KINDS: readonly DispositionKind[] = [
+  'fine', 'penalty', 'warning', 'admin_order', 'field_remedy',
+  'no_punish', 'in_progress', 'withdrawn', 'disposition_unknown',
+];
+export const DISPOSITION_SUBKINDS: readonly DispositionSubkind[] = [
+  'reject_official', 'no_punish_closed', 'pending', 'investigation', 'no_penalty_category', 'unknown',
+];
+export const LAW_SOURCES: readonly LawSource[] = ['extracted', 'extracted_statute', 'inferred', 'none'];
 export const CATEGORIES: readonly Category[] = ['traffic', 'parking', 'safety', 'living', 'other'];
 export const AMOUNT_KINDS: readonly AmountKind[] = ['fine', 'penalty', 'combined', 'unknown'];
 
 export const STATUS_LABEL: Record<Status, string> = {
-  accepted: '수용', partial: '일부 수용', rejected: '불수용', completed_unknown: '결과 미상',
+  accepted: '수용',
+  partial: '일부 수용',
+  rejected: '불수용',
+  completed_unknown: '결과 미상',
+  processing: '처리 중',
+  supplement: '보완 요청',
+  transferred: '이송',
+  withdrawn: '취하',
 };
 
-/** The only official detail link form (safetyreport PC web/templates/base.html `safetyWebUrl`). */
+/** The only official detail link form (safetyreport web/templates/base.html `safetyWebUrl`). */
 export const OFFICIAL_DETAIL_PREFIX = 'https://www.safetyreport.go.kr/#mypage/mysafereport/' as const;
 /** source_report_id accepted by the ingest contract (server/ingest/handler.ts REPORT_ID) */
 export const SOURCE_REPORT_ID = /^[0-9A-Za-z_-]{1,40}$/;
-export const REPORT_NUMBER = /^SPP-[0-9]{4,6}-[0-9]{6,8}$/;
+export const REPORT_NUMBER = /^SPP-(?:[0-9]{4,6}-[0-9]{6,8}|[0-9]{4}-[0-9]{2}[A-Z][0-9]{4})$/;
 
 // ---------------------------------------------------------------- requests (JSON body, POST only)
 
@@ -74,6 +104,10 @@ export interface SearchRequest {
   page_size?: number;
   /** managers page size (1..50, default 10); with a cursor: omit or send the same value */
   managers_page_size?: number;
+  /** v1.4.0: default false keeps the v1.3.0 completed-only scope. true allows active/withdrawn rows. */
+  include_active?: boolean;
+  /** v1.4.0: with include_active true, default 'all'. Ignored as an error unless completed when false. */
+  status_scope?: StatusScope;
 }
 
 export interface SummaryRequest {
@@ -88,6 +122,9 @@ export interface NumbersRequest {
   cursor?: string | null;
   /** 1..500, default 200 */
   page_size?: number;
+  /** v1.4.0: same scope semantics as SearchRequest */
+  include_active?: boolean;
+  status_scope?: StatusScope;
 }
 
 // ---------------------------------------------------------------- DTOs
@@ -124,10 +161,50 @@ export interface ReportRow {
   violation_law: string | null;
   /** stored numeric rating 1..5, null = none */
   rating: number | null;
+  /** v1.4.0: 6-way disposition (+ in_progress/withdrawn/disposition_unknown) */
+  disposition_kind: DispositionKind;
+  disposition_subkind: DispositionSubkind | null;
+  /** positive-disposition law inferred from the report category when the text had none; never mixed with violation_law */
+  inferred_law: string | null;
+  law_source: LawSource;
+  /** statutory minimum estimate; never added to confirmed_amount_won totals */
+  fine_estimate_won: number | null;
+  /** community_user_watchlist contains this report_number */
+  is_watched: boolean;
+  /** group member count when this report belongs to a duplicate group; null otherwise */
+  duplicate_member_count: number | null;
 }
 
 export interface StatusCounts { accepted: number; partial: number; rejected: number; completed_unknown: number }
 export interface DispositionCounts { fine: number; warning: number; penalty: number; none: number; unknown: number }
+export interface ActiveCounts {
+  total: number;
+  in_progress: number;
+  processing: number;
+  supplement: number;
+  transferred: number;
+  withdrawn: number;
+}
+export interface Disposition6Counts {
+  fine: number;
+  penalty: number;
+  warning: number;
+  admin_order: number;
+  field_remedy: number;
+  no_punish: number;
+  /** subset of no_punish closed after acceptance */
+  no_punish_closed: number;
+  investigation: number;
+  unknown: number;
+}
+export interface PlateStats {
+  total_all: number;
+  completed: number;
+  in_progress: number;
+  withdrawn: number;
+  latest_report_date: string | null;
+  recent_7d_count: number;
+}
 export interface CategoryCounts { traffic: number; parking: number; safety: number; living: number; other: number }
 
 export interface FineAmount {
@@ -157,6 +234,12 @@ export interface Summary {
   completed_date_missing: number;
   /** reports without report_number (never copied by /numbers; show "번호 없는 n건 제외") */
   report_number_missing: number;
+  /** v1.4.0: disposition_6.fine / total x 100 rounded to 1 decimal; null when total = 0 */
+  fine_rate: number | null;
+  /** v1.4.0: active + withdrawn counts of the whole input scope (independent of the completed denominator) */
+  active_counts: ActiveCounts;
+  /** v1.4.0: mutually exclusive 6-way disposition of completed reports; the 8 additive buckets sum to total */
+  disposition_6: Disposition6Counts;
 }
 
 export interface ManagerRow {
@@ -170,6 +253,11 @@ export interface ManagerRow {
   accept_rate: number | null;
   disposition: DispositionCounts;
   fine_amount: FineAmount;
+  /** v1.4.0: disposition_6.fine / total x 100 rounded to 1 decimal; null when total = 0 */
+  fine_rate: number | null;
+  disposition_6: Disposition6Counts;
+  /** v1.4.0: in-progress (processing/supplement/transferred) reports assigned to this manager */
+  active_count: number;
 }
 
 export interface ReportPage {
@@ -209,6 +297,10 @@ export interface SearchResponse {
   reports: ReportPage | null;
   /** first reports page: managers page 1; part 'managers': the requested page; reports next pages: null */
   managers: ManagerPage | null;
+  /** v1.4.0: effective status scope ('completed' when include_active is absent/false) */
+  status_scope: StatusScope;
+  /** v1.4.0: vehicle searches only, first reports page only; null otherwise */
+  plate_stats: PlateStats | null;
 }
 
 export interface SummaryResponse {
@@ -225,6 +317,14 @@ export interface SummaryResponse {
   /** own completed reports with recent_start <= completed_date <= recent_end; first page only */
   recent_summary: Summary | null;
   recent: ReportPage;
+  /** v1.4.0: top 20 in-progress reports (supplement first) on the first page; null on cursor pages */
+  active_preview: ReportPage | null;
+  /** v1.4.0: latest own parsed/facts update time in UTC ISO 8601; null when no active consent or no data */
+  last_synced_at: string | null;
+  /** v1.4.0: distinct watchlisted report numbers while consent is active; 0 otherwise */
+  watchlist_count: number;
+  /** v1.4.0: distinct normalised vehicle numbers with 2+ non-withdrawn reports */
+  duplicate_plate_count: number;
 }
 
 export interface NumbersResponse {
@@ -269,8 +369,8 @@ export const ERRORS: Record<ErrorCode, { status: number; retryable: boolean; mes
   INVALID_REQUEST: { status: 400, retryable: false, message: '요청 형식이 올바르지 않습니다.' },
   QUERY_LENGTH: { status: 400, retryable: false, message: '검색어 길이가 조건에 맞지 않습니다.' },
   INVALID_CURSOR: { status: 400, retryable: false, message: '페이지 정보가 올바르지 않습니다. 처음부터 다시 조회해 주세요.' },
-  AUTH_REQUIRED: { status: 401, retryable: false, message: '로그인이 필요합니다.' },
-  SESSION_EXPIRED: { status: 401, retryable: true, message: '로그인이 만료되었습니다. 다시 로그인해 주세요.' },
+  AUTH_REQUIRED: { status: 401, retryable: false, message: '카카오 로그인이 필요합니다.' },
+  SESSION_EXPIRED: { status: 401, retryable: true, message: '로그인 시간이 지났습니다. 다시 로그인해 주세요.' },
   KAKAO_REQUIRED: { status: 403, retryable: false, message: '카카오 계정으로 로그인해야 합니다.' },
   ACCOUNT_INELIGIBLE: { status: 403, retryable: false, message: '이 계정으로는 내 신고를 조회할 수 없습니다.' },
   ORIGIN_FORBIDDEN: { status: 403, retryable: false, message: '허용되지 않은 요청입니다.' },
@@ -282,7 +382,7 @@ export const ERRORS: Record<ErrorCode, { status: number; retryable: boolean; mes
   CURSOR_EXPIRED: { status: 409, retryable: true, message: '조회한 지 오래되었습니다. 처음부터 다시 불러와 주세요.' },
   NUMBERS_LIMIT_EXCEEDED: { status: 422, retryable: false, message: '한 번에 복사할 수 있는 신고번호 수를 넘었습니다.' },
   RESULT_TOO_LARGE: { status: 422, retryable: false, message: '결과가 너무 큽니다. 페이지 크기를 줄여 주세요.' },
-  RATE_LIMITED: { status: 429, retryable: true, message: '잠시 후 다시 시도해 주세요.' },
+  RATE_LIMITED: { status: 429, retryable: true, message: '요청이 많아 잠시 후 다시 시도해 주세요.' },
   SERVICE_UNAVAILABLE: { status: 503, retryable: true, message: '잠시 후 다시 시도해 주세요.' },
   QUERY_TIMEOUT: { status: 503, retryable: true, message: '조회가 오래 걸려 중단했습니다. 잠시 후 다시 시도해 주세요.' },
 };

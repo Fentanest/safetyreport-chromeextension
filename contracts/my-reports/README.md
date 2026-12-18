@@ -1,10 +1,19 @@
-# my-reports-v1 — 본인 완료 신고 조회 API (정본 계약)
+# my-reports-v1 — 본인 신고 조회 API (정본 계약)
 
 소유: `safetyreport-community-map`. 소비자: `safetyreport-chromeextension`.
 이 폴더가 정본이다. 기계 판독 스키마는 `my-reports-v1.schema.json`, TypeScript 타입·상수·정규화 함수는 `types.ts`,
 예시 응답은 `fixtures/`. 세 가지와 이 문서는 `tests/product/myReportsContract.test.ts`가 서로 맞는지 검사한다.
 확장 레포로 복사할 때는 `python3 scripts/integration/sync_contract_copy.py --contract my-reports --to <확장 레포>`로
 바이트 그대로 복사하고 `MANIFEST.sha256`으로 확인한다. 복사본을 고치지 않는다.
+
+**v1.4.0 하위호환 확장 요약:** 요청의 `include_active`(기본 `false`)와 `status_scope`(`completed|all|active`),
+8종 상태(`accepted`, `partial`, `rejected`, `completed_unknown`, `processing`, `supplement`, `transferred`, `withdrawn` —
+라벨 `'처리 중'`, `'보완 요청'`, `'이송'`, `'취하'`), 6종 처분 + 보조(`DispositionKind`/`DispositionSubkind`),
+2계층 법규(`violation_law`/`inferred_law`/`law_source`), 차량 중복 통계(`plate_stats`), 팝업 요약
+(`active_preview`, `last_synced_at`, `watchlist_count`, `duplicate_plate_count`), 담당자 과태료율·처분6·진행 건수
+(`fine_rate`, `disposition_6`, `active_count`)를 **추가**한다. 완료 분모(`summary.total` = 완료 4종 합)와 완료 전용
+비율(`accept_rate`, `fine_rate`)은 미종결 신고가 유입되어도 바뀌지 않는다. v1.3.0 확장은 새 필드를 무시하며
+`include_active`를 보내지 않으므로 기존과 똑같이 완료 4종만 받는다.
 
 ## 1. 경로와 공통 규칙
 
@@ -45,9 +54,11 @@
    `aud=authenticated`·`iss`(설정 시)·`session_id`를 대조한다.
 2. DB 안에서 `private.community_identity_state(user, session)`로 삭제·정지(banned)·익명이 아닌 사용자인지,
    Kakao identity가 있는지, 그 세션이 아직 유효한지 매 요청 확인한다. 커서가 있는 다음 페이지·번호복사도 똑같다.
-3. 조회 대상은 `contributor_id = 검증된 사용자 UUID`인 업로드뿐이다. 이 사용자의 PC·모바일·복원 dataset을 모두 포함한다.
+3. 조회 대상은 `contributor_id = 검증된 사용자 UUID`인 업로드뿐이다. 이 사용자의 여러 기기·복원 dataset을 모두 포함한다.
    다른 기기의 세션 ID와 같을 필요는 없다. writer 등록·재연결·writer_epoch 변경은 하지 않는다.
-4. 접근 허용 자료 = 완료 상태 4종 + 그 업로드의 동의 계보가 활성(`private.community_lineage_active`)인 것.
+4. 기본(`include_active` 미전송/`false`) 접근 허용 자료 = 완료 상태 4종 + 그 업로드의 동의 계보가 활성
+   (`private.community_lineage_active`)인 것. `include_active: true`이면 같은 활성 계보 안의 미종결
+   (`processing`·`supplement`·`transferred`)·`withdrawn` 자료도 포함하며 `status_scope`로 범위를 고른다.
    동의 문구 버전 갱신은 계보가 이어지므로 그대로 보인다. 사용자가 철회한 계보의 자료는 보이지 않는다.
 5. 커뮤니티 지도의 10건 기준은 여기 적용하지 않는다. 0건이면 정상 빈 결과, 1~9건도 그대로 보인다.
 6. 계정 상태(`account.contributor`)
@@ -56,10 +67,23 @@
    - `revoked`: 모든 동의를 철회했다. 철회된 계보의 자료는 나오지 않으므로 보통 0건.
    - 정지된 기여자(`contributor_profiles.status <> 'active'`)는 0건으로 위장하지 않고 `403 ACCOUNT_INELIGIBLE`.
 
-### 1.3 완료 신고와 중복 제거
+### 1.3 신고 상태, 원천, 중복 제거
 
-- 완료 상태: `accepted`(수용), `partial`(일부 수용), `rejected`(불수용), `completed_unknown`(결과 미상: 원문 ‘답변완료’/‘기타’).
-  처리중·보완요청·취하·이송은 목록·통계 어디에도 없다. `completed_unknown`을 불수용으로 세지 않는다.
+- 완료 상태 4종: `accepted`(수용), `partial`(일부 수용), `rejected`(불수용), `completed_unknown`(결과 미상: 원문 ‘답변완료’/‘기타’).
+- 미종결·취하 4종: `processing`(처리 중), `supplement`(보완 요청), `transferred`(이송), `withdrawn`(취하).
+  라벨은 `STATUS_LABEL`이 정본이며 `processing`은 반드시 `'처리 중'`이다.
+- 기본 요청(`include_active` 미전송/`false`)은 완료 4종만 반환하며 `summary.total === sum(summary.status)`가 유지된다.
+  `include_active: true` + `status_scope`:
+  - `'all'`(기본): 완료 4종 + 미종결 3종 + 취하
+  - `'active'`: `processing`·`supplement`·`transferred` (취하는 포함하지 않음)
+  - `'completed'`: 완료 4종
+  - `include_active`가 `false`인데 `status_scope`가 `'all'`/`'active'`이면 `400 INVALID_REQUEST`.
+- **원천(하이브리드):** `community_report_parsed`(우선, 1순위)로 미종결·6종 처분·2계층 법규를 읽고, 같은
+  `(dataset_key, source_report_key)`에 없는 구 `community_report_facts` 완료 행(2순위)을 보강한다. 삭제 펜스,
+  툼스톤(사용자·데이터셋), 전역 중복 숨김(`apply_globally = true`·`status <> 'not_duplicate'`·비대표)을 적용하고
+  생존 행의 관심 목록(`is_watched`)과 중복 그룹 인원(`duplicate_member_count`)을 결합한다.
+  같은 `report_identity`(rid)는 `parsed` 우선·최신 답변·답변일 순으로 1건만 남겨 중복 집계 0건을 보장한다.
+- `completed_date`는 완료 4종일 때만 값이 있고 미종결·취하는 `null`이다. `completed_unknown`을 불수용으로 세지 않는다.
 - 한 신고 = 본인 업로드 안의 `report_identity` 하나. 순서는 **본인 범위 확정 → identity와 대표 관측 선택 → 검색 조건 → 집계·페이지**.
   - `report_identity = source_report_key | coalesce(관측의 신고번호, 그 키의 최초 신고번호, 'legacy')`.
     “그 키의 최초 신고번호”는 본인의 접근 허용 완료 관측 전체 이력에서 정한다(검색 조건·날짜와 무관).
@@ -86,7 +110,7 @@
 - **주소 기준형** = 정규화한 주소에서 끝의 ` (…)` 참고항목 한 묶음을 뗀 값. 예: `서울특별시 종로구 예시로 1 (예시동)`과
   `서울특별시 종로구 예시로 1`은 같은 주소다. `예시로 1`과 `예시로 12`, `예시로 1-3`은 다른 주소다.
   구·동 단위 확장, 반경 검색, 지오코딩은 하지 않는다. 표기가 다르면(`서울` vs `서울특별시`) 다른 주소다.
-  - 기존 PC 서버 `/api/v1/address`(`search_by_address`)는 `위반장소 LIKE %q%`(부분 포함)였다. 이 방식은
+  - 기존 주소 검색 API(`search_by_address`)는 `위반장소 LIKE %q%`(부분 포함)였다. 이 방식은
     `예시로 1`로 `예시로 12`까지 섞으므로 v1에서는 “같은 주소” 비교로 좁혔다.
 - 응답의 `query_normalized`는 서버가 쓴 정규화 결과다. 확장은 이 값을 캐시 키로 쓸 수 있다.
 
@@ -99,8 +123,19 @@ TypeScript 정의는 `types.ts`, JSON 예시는 `fixtures/`에 있다.
 요청:
 
 ```json
-{ "kind": "vehicle", "query": "12가 3456", "part": "reports", "cursor": null, "page_size": 20, "managers_page_size": 10 }
+{ "kind": "vehicle", "query": "12가 3456", "part": "reports", "cursor": null, "page_size": 20, "managers_page_size": 10,
+  "include_active": false, "status_scope": "completed" }
 ```
+
+- v1.4.0 요청 필드: `include_active`(기본 `false`), `status_scope`(`'completed'|'all'|'active'`, `include_active: true`의
+  기본값은 `'all'`). `cursor` 다음 페이지도 `include_active`와 최종 `status_scope`가 커서에 묶여(`ia`/`sc` 바인딩)
+  다르면 `400 INVALID_CURSOR`다. 구버전 커서(`ia`/`sc` 없음)는 `include_active: false`, `status_scope: 'completed'`로 본다.
+- `SearchResponse`에는 `status_scope`와 `plate_stats`(차량 검색 첫 목록 페이지에만, 아니면 `null`)가 추가된다.
+  `plate_stats = { total_all, completed, in_progress, withdrawn, latest_report_date, recent_7d_count }`.
+- v1.4.0 정렬(`include_active: true`): `coalesce(completed_date, report_date) DESC NULLS LAST` →
+  `(status IN ('processing','supplement','transferred')) DESC` → `report_date DESC NULLS LAST` →
+  `report_number COLLATE "C" DESC NULLS LAST` → 내부 고유 키. `include_active: false`는 v1.3.0 정렬
+  (`completed_date DESC NULLS LAST` → …)을 그대로 유지한다.
 
 | 요청 | 응답 `summary` | 응답 `reports` | 응답 `managers` |
 |---|---|---|---|
@@ -127,7 +162,13 @@ TypeScript 정의는 `types.ts`, JSON 예시는 `fixtures/`에 있다.
 - `summary` = 본인 완료 신고 전체, `recent_summary` = 최근 3일(`completed_date` 기준) 모집단. 둘은 모집단이 다르다.
   답변일이 없는 신고는 `summary`에는 들어가지만(`completed_date_missing`) 최근 목록에는 들어가지 않는다.
   업로드·수신 시각은 답변일로 쓰지 않는다.
-- `recent`: 최근 3일 신고 페이지(정렬은 search와 같음), 커서 페이지에서는 `summary`/`recent_summary`가 null이다.
+- `recent`: 최근 3일 **완료** 신고 페이지(정렬은 v1.3.0 완료 정렬), 커서 페이지에서는 `summary`/`recent_summary`가 null이다.
+- v1.4.0 추가 필드(첫 페이지):
+  - `active_preview`: 미종결(`processing`·`supplement`·`transferred`) 상위 20건(`supplement` 우선 → `report_date DESC` →
+    `report_number DESC` → 내부 키)의 `ReportPage`(`page_size: 20`, `offset: 0`, `next_cursor: null`). 커서 페이지에서는 `null`.
+  - `last_synced_at`: 활성 동의 상태일 때 본인 `parsed`/`facts`의 최신 갱신 시각(UTC ISO 8601 `YYYY-MM-DDTHH:MM:SS.mmmZ`), 없으면 `null`.
+  - `watchlist_count`: 활성 동의 상태일 때 관심 목록(`community_user_watchlist`)의 고유 `report_number` 수, 아니면 `0`.
+  - `duplicate_plate_count`: `status <> 'withdrawn'`이고 정규화 차량번호가 있는 행에서 같은 차량번호가 2건 이상인 고유 차량 수.
 
 ### 3.3 numbers
 
@@ -168,6 +209,13 @@ TypeScript 정의는 `types.ts`, JSON 예시는 `fixtures/`에 있다.
 | `manager_key`, `manager_name` | 같은 이름 | |
 | `violation_law` | `violation_law` | null 가능 |
 | `rating` | `rating` | 1~5, null 가능 |
+| `disposition_kind` | `disposition_kind` | 9종: `fine`, `penalty`, `warning`, `admin_order`, `field_remedy`, `no_punish`, `in_progress`, `withdrawn`, `disposition_unknown` |
+| `disposition_subkind` | `disposition_subkind` | 6종 중 하나 또는 null: `reject_official`, `no_punish_closed`, `pending`, `investigation`, `no_penalty_category`, `unknown` |
+| `inferred_law` | `inferred_law` | 본문에 법규가 없는 긍정 처분 건의 유형 기반 추정 법규(null 가능) |
+| `law_source` | `law_source` | `extracted`/`extracted_statute`/`inferred`/`none` — 실선 법규와 추정 법규를 섞지 않는다 |
+| `fine_estimate_won` | `fine_estimate_won` | 법정 최저 추정 금액(확정 합계에 합산 금지), null 가능 |
+| `is_watched` | 관심 목록 결합 | `report_number`가 관심 목록에 있으면 true |
+| `duplicate_member_count` | 중복 그룹 결합 | 중복 그룹이면 그룹 인원, 아니면 null |
 
 반환하지 않는 것: 신고 제목·본문·처리 답변 원문·사진·첨부·별점 사유·안전신문고 쿠키·원본 payload,
 contributor UUID·dataset_key·source_report_key·grant/receipt/connection ID·payload hash·report_identity.
@@ -176,7 +224,7 @@ contributor UUID·dataset_key·source_report_key·grant/receipt/connection ID·p
 ## 4. 안전신문고 상세 링크
 
 `official_url = "https://www.safetyreport.go.kr/#mypage/mysafereport/" + encodeURIComponent(source_report_id)`.
-근거는 PC `safetyreport` `web/templates/base.html`의 `safetyWebUrl(id)`(같은 origin·경로·인코딩)이다.
+근거는 `safetyreport` `web/templates/base.html`의 `safetyWebUrl(id)`(같은 origin·경로·인코딩)이다.
 `source_report_id`가 `^[0-9A-Za-z_-]{1,40}$`에 맞지 않으면 null이다. `report_number`(SPP-…)를 넣지 않는다.
 요청에서 URL을 받지 않는다. 링크를 열면 안전신문고 로그인이 필요할 수 있으며, 원문 접근 권한은 공식 사이트가 판단한다.
 확장은 이 값을 그대로 쓰되, 열기 전에 `https://www.safetyreport.go.kr/#mypage/mysafereport/`로 시작하는지 다시 확인한다.
@@ -197,8 +245,16 @@ contributor UUID·dataset_key·source_report_key·grant/receipt/connection ID·p
 | `category.*` | 분류별 수(5분류 합 = `total`). 교통위반 전용 요약은 제공하지 않는다 |
 | `completed_date_missing` | 답변일 없는 신고 수 |
 | `report_number_missing` | 신고번호 없는 신고 수(번호 복사에서 빠지는 수. `numbers`의 `without_number`와 같은 범위면 같은 값) |
+| `disposition_6.*` | 완료 신고 6종 처분 상호배타 분포. `fine + penalty + warning + admin_order + field_remedy + no_punish + investigation + unknown = total`. `no_punish_closed`는 `no_punish` 중 `disposition_subkind = no_punish_closed` 부분합(합산 제외). 예기치 않은 값은 `unknown` |
+| `fine_rate` | `disposition_6.fine / total × 100` 소수 1자리, `total = 0`이면 null |
+| `active_counts` | 입력 범위 전체의 상태별 수: `total = in_progress + withdrawn`, `in_progress = processing + supplement + transferred`, `withdrawn` |
+| `disposition.fine === disposition_6.fine === fine_amount.fine_count` | 완료 행에서 항상 같다 |
 
-담당자 행의 `status`·`accept_rate`·`disposition`·`fine_amount`도 같은 정의를 그 담당자 신고에 적용한다.
+담당자 행의 `status`·`accept_rate`·`disposition`·`fine_amount`·`fine_rate`·`disposition_6`도 같은 정의를 그 담당자
+완료 신고에 적용한다. `active_count`는 그 담당자에게 배정된 `processing`·`supplement`·`transferred` 건수다.
+`include_active: true`이면 담당자 그룹에 미종결 신고만 있는 담당자도 포함하며 정렬은
+`total DESC` → `active_count DESC` → 이름 → 기관 키 → 담당자 키다. `include_active: false`이면 완료 행만 그룹화하여
+v1.3.0의 `total_managers`/`unassigned_count`를 그대로 유지한다.
 
 ## 6. 커서와 데이터 버전
 
@@ -243,3 +299,8 @@ contributor UUID·dataset_key·source_report_key·grant/receipt/connection ID·p
 
 - v1 (2026-09-29): 최초 확정.
 - v1 (2026-09-30): `Summary.report_number_missing` 추가(확장 복사 버튼 표시용). main의 offset 초안(`internal_my_reports`)을 대체.
+- v1.4.0 (2026-12-18): 하위호환 확장. `include_active`·`status_scope`, 8종 상태(`processing`=`'처리 중'`), 6종 처분
+  (`DispositionKind`/`DispositionSubkind`), 2계층 법규(`inferred_law`/`law_source`), `plate_stats`, `active_preview`,
+  `last_synced_at`, `watchlist_count`, `duplicate_plate_count`, `fine_rate`, `active_counts`, `disposition_6`, 담당자
+  `fine_rate`/`disposition_6`/`active_count`, `parsed` 우선 + `facts` 보강 하이브리드 원천. 완료 분모 불변, v1.3.0
+  호출 호환. 사용자 문구는 쉬운 한국어로 쓰고(D123) 사용자에게 보이는 글에 내부 용어를 쓰지 않는다(D120).

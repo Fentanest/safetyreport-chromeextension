@@ -15,7 +15,11 @@
         "accepted",
         "partial",
         "rejected",
-        "completed_unknown"
+        "completed_unknown",
+        "processing",
+        "supplement",
+        "transferred",
+        "withdrawn"
       ]
     },
     "Disposition": {
@@ -193,7 +197,10 @@
         "fine_amount",
         "category",
         "completed_date_missing",
-        "report_number_missing"
+        "report_number_missing",
+        "fine_rate",
+        "active_counts",
+        "disposition_6"
       ],
       "properties": {
         "total": {
@@ -227,6 +234,20 @@
         "report_number_missing": {
           "type": "integer",
           "minimum": 0
+        },
+        "fine_rate": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 100
+        },
+        "active_counts": {
+          "$ref": "#/$defs/ActiveCounts"
+        },
+        "disposition_6": {
+          "$ref": "#/$defs/Disposition6Counts"
         }
       }
     },
@@ -256,7 +277,14 @@
         "manager_key",
         "manager_name",
         "violation_law",
-        "rating"
+        "rating",
+        "disposition_kind",
+        "disposition_subkind",
+        "inferred_law",
+        "law_source",
+        "fine_estimate_won",
+        "is_watched",
+        "duplicate_member_count"
       ],
       "properties": {
         "report_number": {
@@ -264,7 +292,7 @@
             "string",
             "null"
           ],
-          "pattern": "^SPP-[0-9]{4,6}-[0-9]{6,8}$"
+          "pattern": "^SPP-(?:[0-9]{4,6}-[0-9]{6,8}|[0-9]{4}-[0-9]{2}[A-Z][0-9]{4})$"
         },
         "source_report_id": {
           "type": "string",
@@ -309,7 +337,11 @@
             "수용",
             "일부 수용",
             "불수용",
-            "결과 미상"
+            "결과 미상",
+            "처리 중",
+            "보완 요청",
+            "이송",
+            "취하"
           ]
         },
         "disposition": {
@@ -394,6 +426,45 @@
           ],
           "minimum": 1,
           "maximum": 5
+        },
+        "disposition_kind": {
+          "$ref": "#/$defs/DispositionKind"
+        },
+        "disposition_subkind": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/DispositionSubkind"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "inferred_law": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "law_source": {
+          "$ref": "#/$defs/LawSource"
+        },
+        "fine_estimate_won": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "is_watched": {
+          "type": "boolean"
+        },
+        "duplicate_member_count": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
         }
       }
     },
@@ -410,7 +481,10 @@
         "status",
         "accept_rate",
         "disposition",
-        "fine_amount"
+        "fine_amount",
+        "fine_rate",
+        "disposition_6",
+        "active_count"
       ],
       "properties": {
         "agency_key": {
@@ -460,6 +534,21 @@
         },
         "fine_amount": {
           "$ref": "#/$defs/FineAmount"
+        },
+        "fine_rate": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 100
+        },
+        "disposition_6": {
+          "$ref": "#/$defs/Disposition6Counts"
+        },
+        "active_count": {
+          "type": "integer",
+          "minimum": 0
         }
       }
     },
@@ -604,6 +693,12 @@
           "type": "integer",
           "minimum": 1,
           "maximum": 50
+        },
+        "include_active": {
+          "type": "boolean"
+        },
+        "status_scope": {
+          "$ref": "#/$defs/StatusScope"
         }
       }
     },
@@ -654,6 +749,12 @@
           "type": "integer",
           "minimum": 1,
           "maximum": 500
+        },
+        "include_active": {
+          "type": "boolean"
+        },
+        "status_scope": {
+          "$ref": "#/$defs/StatusScope"
         }
       }
     },
@@ -670,7 +771,9 @@
         "account",
         "summary",
         "reports",
-        "managers"
+        "managers",
+        "status_scope",
+        "plate_stats"
       ],
       "properties": {
         "contract": {
@@ -723,6 +826,19 @@
               "type": "null"
             }
           ]
+        },
+        "status_scope": {
+          "$ref": "#/$defs/StatusScope"
+        },
+        "plate_stats": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/PlateStats"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       }
     },
@@ -740,7 +856,11 @@
         "account",
         "summary",
         "recent_summary",
-        "recent"
+        "recent",
+        "active_preview",
+        "last_synced_at",
+        "watchlist_count",
+        "duplicate_plate_count"
       ],
       "properties": {
         "contract": {
@@ -791,6 +911,31 @@
         },
         "recent": {
           "$ref": "#/$defs/ReportPage"
+        },
+        "active_preview": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/ReportPage"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "last_synced_at": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "format": "date-time"
+        },
+        "watchlist_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "duplicate_plate_count": {
+          "type": "integer",
+          "minimum": 0
         }
       }
     },
@@ -853,7 +998,7 @@
           "maxItems": 500,
           "items": {
             "type": "string",
-            "pattern": "^SPP-[0-9]{4,6}-[0-9]{6,8}$"
+            "pattern": "^SPP-(?:[0-9]{4,6}-[0-9]{6,8}|[0-9]{4}-[0-9]{2}[A-Z][0-9]{4})$"
           }
         },
         "page_size": {
@@ -930,6 +1075,176 @@
         "request_id": {
           "type": "string",
           "minLength": 1
+        }
+      }
+    },
+    "DispositionKind": {
+      "enum": [
+        "fine",
+        "penalty",
+        "warning",
+        "admin_order",
+        "field_remedy",
+        "no_punish",
+        "in_progress",
+        "withdrawn",
+        "disposition_unknown"
+      ]
+    },
+    "DispositionSubkind": {
+      "enum": [
+        "reject_official",
+        "no_punish_closed",
+        "pending",
+        "investigation",
+        "no_penalty_category",
+        "unknown"
+      ]
+    },
+    "LawSource": {
+      "enum": [
+        "extracted",
+        "extracted_statute",
+        "inferred",
+        "none"
+      ]
+    },
+    "StatusScope": {
+      "enum": [
+        "completed",
+        "all",
+        "active"
+      ]
+    },
+    "ActiveCounts": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "total",
+        "in_progress",
+        "processing",
+        "supplement",
+        "transferred",
+        "withdrawn"
+      ],
+      "properties": {
+        "total": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "in_progress": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "processing": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "supplement": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "transferred": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "withdrawn": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "Disposition6Counts": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "fine",
+        "penalty",
+        "warning",
+        "admin_order",
+        "field_remedy",
+        "no_punish",
+        "no_punish_closed",
+        "investigation",
+        "unknown"
+      ],
+      "properties": {
+        "fine": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "penalty": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "warning": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "admin_order": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "field_remedy": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "no_punish": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "no_punish_closed": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "investigation": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "unknown": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "PlateStats": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "total_all",
+        "completed",
+        "in_progress",
+        "withdrawn",
+        "latest_report_date",
+        "recent_7d_count"
+      ],
+      "properties": {
+        "total_all": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "completed": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "in_progress": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "withdrawn": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "latest_report_date": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+        },
+        "recent_7d_count": {
+          "type": "integer",
+          "minimum": 0
         }
       }
     }

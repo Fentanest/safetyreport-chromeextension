@@ -34,7 +34,14 @@
         "manager_key": null,
         "manager_name": null,
         "violation_law": null,
-        "rating": null
+        "rating": null,
+        "disposition_kind": "disposition_unknown",
+        "disposition_subkind": "unknown",
+        "inferred_law": null,
+        "law_source": "none",
+        "fine_estimate_won": null,
+        "is_watched": false,
+        "duplicate_member_count": null
       },
       {
         "report_number": "SPP-2609-00000011",
@@ -59,7 +66,14 @@
         "manager_key": "m1:example-m1",
         "manager_name": "박담당",
         "violation_law": null,
-        "rating": null
+        "rating": null,
+        "disposition_kind": "no_punish",
+        "disposition_subkind": "reject_official",
+        "inferred_law": null,
+        "law_source": "none",
+        "fine_estimate_won": null,
+        "is_watched": false,
+        "duplicate_member_count": null
       },
       {
         "report_number": "SPP-2609-00000010",
@@ -84,7 +98,14 @@
         "manager_key": "m1:example-m1",
         "manager_name": "박담당",
         "violation_law": null,
-        "rating": null
+        "rating": null,
+        "disposition_kind": "no_punish",
+        "disposition_subkind": "reject_official",
+        "inferred_law": null,
+        "law_source": "none",
+        "fine_estimate_won": null,
+        "is_watched": false,
+        "duplicate_member_count": null
       }
     ],
     "total": 10,
@@ -92,5 +113,7 @@
     "offset": 3,
     "next_cursor": "eyJ2IjoxLCJyIjoic2VhcmNoLnJlcG9ydHMiLCJ1IjoiYjg2YTlhZjkxMDU2MzcyNjg5OTE2Nzc5YjI0ODVkYTAiLCJxIjoiNDQ1MWI4NTg5YjAyOTJmMTU1YzM3NDkxM2U1OWE5NTYiLCJkdiI6ImRhNzQxYjc3MmFhZjhiYmFkYjgyYzNmNjIyNDUyZjAzIiwibyI6NiwibiI6MywiZXgiOjE3OTA2NTE3MDB9.Mqrx57MmObqwBzBsX0Tj6YL5zand_V-zepW6qAINwaQ"
   },
-  "managers": null
+  "managers": null,
+  "status_scope": "completed",
+  "plate_stats": null
 }

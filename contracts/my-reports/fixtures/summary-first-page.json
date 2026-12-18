@@ -40,7 +40,27 @@
       "other": 0
     },
     "completed_date_missing": 1,
-    "report_number_missing": 1
+    "report_number_missing": 1,
+    "fine_rate": 25.0,
+    "active_counts": {
+      "total": 0,
+      "in_progress": 0,
+      "processing": 0,
+      "supplement": 0,
+      "transferred": 0,
+      "withdrawn": 0
+    },
+    "disposition_6": {
+      "fine": 3,
+      "penalty": 1,
+      "warning": 1,
+      "admin_order": 0,
+      "field_remedy": 0,
+      "no_punish": 6,
+      "no_punish_closed": 0,
+      "investigation": 0,
+      "unknown": 1
+    }
   },
   "recent_summary": {
     "total": 3,
@@ -73,7 +93,27 @@
       "other": 0
     },
     "completed_date_missing": 0,
-    "report_number_missing": 0
+    "report_number_missing": 0,
+    "fine_rate": 33.3,
+    "active_counts": {
+      "total": 0,
+      "in_progress": 0,
+      "processing": 0,
+      "supplement": 0,
+      "transferred": 0,
+      "withdrawn": 0
+    },
+    "disposition_6": {
+      "fine": 1,
+      "penalty": 0,
+      "warning": 1,
+      "admin_order": 0,
+      "field_remedy": 0,
+      "no_punish": 1,
+      "no_punish_closed": 0,
+      "investigation": 0,
+      "unknown": 0
+    }
   },
   "recent": {
     "items": [
@@ -100,7 +140,14 @@
         "manager_key": "m1:example-m1",
         "manager_name": "박담당",
         "violation_law": "도로교통법 제32조",
-        "rating": 5
+        "rating": 5,
+        "disposition_kind": "fine",
+        "disposition_subkind": null,
+        "inferred_law": null,
+        "law_source": "extracted",
+        "fine_estimate_won": null,
+        "is_watched": false,
+        "duplicate_member_count": null
       },
       {
         "report_number": "SPP-2609-00000002",
@@ -125,12 +172,29 @@
         "manager_key": "m1:example-m1",
         "manager_name": "박담당",
         "violation_law": null,
-        "rating": null
+        "rating": null,
+        "disposition_kind": "no_punish",
+        "disposition_subkind": "reject_official",
+        "inferred_law": null,
+        "law_source": "none",
+        "fine_estimate_won": null,
+        "is_watched": false,
+        "duplicate_member_count": null
       }
     ],
     "total": 3,
     "page_size": 2,
     "offset": 0,
     "next_cursor": "eyJ2IjoxLCJyIjoic3VtbWFyeS5yZWNlbnQiLCJ1IjoiYjg2YTlhZjkxMDU2MzcyNjg5OTE2Nzc5YjI0ODVkYTAiLCJxIjoiIiwiZHYiOiJkYTc0MWI3NzJhYWY4YmJhZGI4MmMzZjYyMjQ1MmYwMyIsIm8iOjIsIm4iOjIsInJzIjoiMjAyNi0wOS0yNyIsInJlIjoiMjAyNi0wOS0yOSIsImV4IjoxNzkwNjUxNzAwfQ.WIRDFLZxyaT2gXSsV2cRjjGYzVNbrj6if2FyE2vOU0g"
-  }
+  },
+  "active_preview": {
+    "items": [],
+    "total": 0,
+    "page_size": 20,
+    "offset": 0,
+    "next_cursor": null
+  },
+  "last_synced_at": "2026-09-29T02:30:00.000Z",
+  "watchlist_count": 0,
+  "duplicate_plate_count": 1
 }
