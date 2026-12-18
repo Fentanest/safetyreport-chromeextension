@@ -295,7 +295,7 @@ async function generateStorePromos(){
         <span class="feat">차량번호 입력 시 이전 신고 조회</span>
         <span class="feat">위치별 신고·담당자 과태료율</span>
         <span class="feat">최근 답변·처리 중 신고 한눈에</span>
-        <span class="feat">신고번호 일괄 복사·원문 이동</span>
+        <span class="feat">신고번호 복사 · 신고 상세 바로 열기</span>
       </div>
     </div>
     <div class="stage">
