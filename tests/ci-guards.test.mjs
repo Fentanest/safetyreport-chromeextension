@@ -24,7 +24,10 @@ test('zero-skip runner rejects skip, todo, empty and failing fixtures and accept
       pass: { name: 'pass.test.mjs', body: "import test from 'node:test'; import assert from 'node:assert/strict'; test('pass', () => assert.equal(1, 1));\n" },
       nested: null,
       skip: { name: 'skip.test.mjs', body: "import test from 'node:test'; test('skip', { skip: true }, () => {});\n" },
+      skipString: { name: 'skip-string.test.mjs', body: "import test from 'node:test'; test('skip string', { skip: 'reason' }, () => {});\n" },
+      skipMethod: { name: 'skip-method.test.mjs', body: "import test from 'node:test'; test('skip method', t => { t.skip('reason'); });\n" },
       todo: { name: 'todo.test.mjs', body: "import test from 'node:test'; test('todo', { todo: true }, () => {});\n" },
+      todoString: { name: 'todo-string.test.mjs', body: "import test from 'node:test'; test('todo string', { todo: 'reason' }, () => {});\n" },
       empty: { name: 'empty.test.mjs', body: "// no tests in this file\n" },
       fail: { name: 'fail.test.mjs', body: "import test from 'node:test'; import assert from 'node:assert/strict'; test('fail', () => assert.equal(1, 2));\n" },
     };
@@ -50,14 +53,18 @@ test('zero-skip runner rejects skip, todo, empty and failing fixtures and accept
     assert.equal(nested.status, 0, nested.stderr || nested.stdout);
     assert.match(nested.stdout, /files: 1/);
 
-    for (const key of ['skip', 'todo', 'empty', 'fail']) {
+    for (const key of ['skip', 'skipString', 'skipMethod', 'todo', 'todoString', 'empty', 'fail']) {
       const result = run(runner, ['--dir', join(workspace, key)]);
       assert.notEqual(result.status, 0, `${key}: runner must fail\n${result.stdout}\n${result.stderr}`);
     }
-    const skipResult = run(runner, ['--dir', join(workspace, 'skip')]);
-    assert.match(skipResult.stderr, /skipped tests: 1/);
-    const todoResult = run(runner, ['--dir', join(workspace, 'todo')]);
-    assert.match(todoResult.stderr, /todo tests: 1/);
+    for (const key of ['skip', 'skipString', 'skipMethod']) {
+      const skipResult = run(runner, ['--dir', join(workspace, key)]);
+      assert.match(skipResult.stderr, /skipped tests: 1/, key);
+    }
+    for (const key of ['todo', 'todoString']) {
+      const todoResult = run(runner, ['--dir', join(workspace, key)]);
+      assert.match(todoResult.stderr, /todo tests: 1/, key);
+    }
     const emptyResult = run(runner, ['--dir', join(workspace, 'empty')]);
     assert.match(emptyResult.stderr, /no passing test ran in file/);
     const failResult = run(runner, ['--dir', join(workspace, 'fail')]);

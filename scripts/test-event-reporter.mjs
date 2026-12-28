@@ -9,8 +9,8 @@ export default async function* reporter(source) {
       file: data.file,
       nesting: data.nesting,
       detailType: data.details?.type,
-      skip: data.skip === true,
-      todo: data.todo === true,
+      skip: Boolean(data.skip),
+      todo: Boolean(data.todo),
       counts: data.counts,
       message: data.message,
     }) + '\n';

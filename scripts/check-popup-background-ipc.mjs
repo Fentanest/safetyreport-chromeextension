@@ -10,9 +10,9 @@ if (!existsSync(executable)) throw new Error('Set SR_CHROMIUM_PATH to an unpacke
 const extensionDir = resolve('build');
 if (!existsSync(join(extensionDir, 'manifest.json'))) throw new Error('Run npm run build first.');
 const manifest = JSON.parse(await readFile(join(extensionDir, 'manifest.json'), 'utf8'));
-const expectedOrigin = 'https://example.supabase.co';
-assert.ok(manifest.host_permissions?.includes(`${expectedOrigin}/*`),
-  'Build with SR_SUPABASE_URL=https://example.supabase.co and SR_SUPABASE_PUBLISHABLE_KEY=sb_publishable_example_ci_key first.');
+assert.equal(manifest.host_permissions?.length, 1,
+  'Build with SR_SUPABASE_URL and SR_SUPABASE_PUBLISHABLE_KEY first.');
+const expectedOrigin = manifest.host_permissions[0].replace(/\/\*$/, '');
 const authKey = `sb-${new URL(expectedOrigin).hostname.split('.')[0]}-auth-token`;
 const testUserId = '11111111-2222-4333-8444-555555555555';
 const summaryFixture = await readFile(resolve('contracts/my-reports/fixtures/summary-first-page.json'), 'utf8');

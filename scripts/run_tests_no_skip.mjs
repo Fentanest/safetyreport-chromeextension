@@ -1,6 +1,7 @@
 import { spawnSync } from 'node:child_process';
-import { readdir, stat } from 'node:fs/promises';
-import { relative, resolve, sep } from 'node:path';
+import { mkdtemp, readFile, readdir, rm, stat } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const TEST_FILE = /\.test\.(?:mjs|cjs|js|mts|ts)$/;
@@ -81,28 +82,41 @@ async function main() {
 
   const childEnv = { ...process.env };
   delete childEnv.NODE_TEST_CONTEXT;
-  const result = spawnSync(process.execPath, [
-    '--experimental-strip-types',
-    '--no-warnings',
-    '--test',
-    `--test-reporter=${reporterPath}`,
-    ...files,
-  ], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, env: childEnv });
+  const tempDir = await mkdtemp(join(tmpdir(), 'sr-no-skip-'));
+  const eventsFile = join(tempDir, 'events.jsonl');
+  let result;
+  let eventStream = '';
+  try {
+    result = spawnSync(process.execPath, [
+      '--experimental-strip-types',
+      '--no-warnings',
+      '--test',
+      '--test-reporter=spec',
+      '--test-reporter-destination=stdout',
+      `--test-reporter=${reporterPath}`,
+      `--test-reporter-destination=${eventsFile}`,
+      ...files,
+    ], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, env: childEnv });
+    if (result.stdout) process.stdout.write(result.stdout);
+    if (result.stderr) process.stderr.write(result.stderr);
+    try {
+      eventStream = await readFile(eventsFile, 'utf8');
+    } catch {
+      eventStream = '';
+    }
+  } finally {
+    await rm(tempDir, { recursive: true, force: true });
+  }
 
   const events = [];
-  for (const line of (result.stdout || '').split('\n')) {
+  for (const line of eventStream.split('\n')) {
     if (!line.trim()) continue;
-    if (!line.startsWith('{')) {
-      console.log(line);
-      continue;
-    }
     try {
       events.push(JSON.parse(line));
     } catch {
-      console.log(line);
+      // Ignore malformed event lines from the dedicated event file.
     }
   }
-  if (result.stderr) process.stderr.write(result.stderr);
 
   let counts = null;
   const passedByFile = new Map();
