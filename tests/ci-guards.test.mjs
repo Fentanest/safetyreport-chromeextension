@@ -151,6 +151,9 @@ test('check workflow keeps required triggers, pinned actions, map contract check
   assert.match(check, /persist-credentials: false/g);
   assert.match(check, /MAP_REPO_DIR="\$PWD\/tmp-map-contracts" npm run test:contracts-drift/);
   assert.match(check, /rm -rf tmp-map-contracts/);
+  assert.match(check, /sudo apt-get update/);
+  assert.match(check, /sudo apt-get install -y --no-install-recommends fonts-noto-cjk/);
+  assert.match(check, /fc-cache -f/);
   assert.match(check, /npx playwright-core install-deps chromium/);
   assert.match(check, /npx playwright-core install chromium --no-shell/);
   assert.match(check, /CHROME_PATH=\$\{chromium\.executablePath\(\)\}/);
