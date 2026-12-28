@@ -1,0 +1,164 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const root = resolve(fileURLToPath(new URL('..', import.meta.url)));
+const runner = resolve(root, 'scripts/run_tests_no_skip.mjs');
+const drift = resolve(root, 'scripts/check_contracts_drift.mjs');
+const contractsSource = resolve(root, 'contracts/my-reports');
+
+const run = (script, args = [], env = {}) => spawnSync(process.execPath, [script, ...args], {
+  cwd: root,
+  encoding: 'utf8',
+  env: { ...process.env, ...env },
+});
+
+test('zero-skip runner rejects skip, todo, empty and failing fixtures and accepts a passing fixture', async () => {
+  const workspace = await mkdtemp(join(tmpdir(), 'sr-runner-fixture-'));
+  try {
+    const cases = {
+      pass: { name: 'pass.test.mjs', body: "import test from 'node:test'; import assert from 'node:assert/strict'; test('pass', () => assert.equal(1, 1));\n" },
+      nested: null,
+      skip: { name: 'skip.test.mjs', body: "import test from 'node:test'; test('skip', { skip: true }, () => {});\n" },
+      todo: { name: 'todo.test.mjs', body: "import test from 'node:test'; test('todo', { todo: true }, () => {});\n" },
+      empty: { name: 'empty.test.mjs', body: "// no tests in this file\n" },
+      fail: { name: 'fail.test.mjs', body: "import test from 'node:test'; import assert from 'node:assert/strict'; test('fail', () => assert.equal(1, 2));\n" },
+    };
+    for (const [key, entry] of Object.entries(cases)) {
+      if (!entry) continue;
+      const dir = join(workspace, key);
+      await mkdir(dir, { recursive: true });
+      await writeFile(join(dir, entry.name), entry.body);
+    }
+    // Passing fixture with a nested subdirectory proves recursive discovery.
+    const nestedDir = join(workspace, 'nested', 'deep');
+    await mkdir(nestedDir, { recursive: true });
+    await writeFile(join(nestedDir, 'nested.test.mjs'),
+      "import test from 'node:test'; test('nested pass', () => {});\n");
+
+    const passing = run(runner, ['--dir', join(workspace, 'pass')]);
+    assert.equal(passing.status, 0, passing.stderr || passing.stdout);
+    assert.match(passing.stdout, /files: 1/);
+    assert.match(passing.stdout, /pass: 1/);
+    assert.match(passing.stdout, /skipped: 0/);
+
+    const nested = run(runner, ['--dir', join(workspace, 'nested')]);
+    assert.equal(nested.status, 0, nested.stderr || nested.stdout);
+    assert.match(nested.stdout, /files: 1/);
+
+    for (const key of ['skip', 'todo', 'empty', 'fail']) {
+      const result = run(runner, ['--dir', join(workspace, key)]);
+      assert.notEqual(result.status, 0, `${key}: runner must fail\n${result.stdout}\n${result.stderr}`);
+    }
+    const skipResult = run(runner, ['--dir', join(workspace, 'skip')]);
+    assert.match(skipResult.stderr, /skipped tests: 1/);
+    const todoResult = run(runner, ['--dir', join(workspace, 'todo')]);
+    assert.match(todoResult.stderr, /todo tests: 1/);
+    const emptyResult = run(runner, ['--dir', join(workspace, 'empty')]);
+    assert.match(emptyResult.stderr, /no passing test ran in file/);
+    const failResult = run(runner, ['--dir', join(workspace, 'fail')]);
+    assert.match(failResult.stderr, /failed tests: 1/);
+  } finally {
+    await rm(workspace, { recursive: true, force: true });
+  }
+});
+
+async function withDriftFixture(callback) {
+  const workspace = await mkdtemp(join(tmpdir(), 'sr-drift-fixture-'));
+  try {
+    const local = join(workspace, 'local');
+    const mapRepo = join(workspace, 'map');
+    const mapContracts = join(mapRepo, 'contracts', 'my-reports');
+    await mkdir(join(mapRepo, 'contracts'), { recursive: true });
+    await cp(contractsSource, local, { recursive: true });
+    await cp(contractsSource, mapContracts, { recursive: true });
+    await callback({ workspace, local, mapRepo, mapContracts });
+  } finally {
+    await rm(workspace, { recursive: true, force: true });
+  }
+}
+
+test('contracts drift check rejects tampering, missing, extra and manifest mismatch and passes matching copies', async () => {
+  await withDriftFixture(async ({ workspace, local, mapRepo, mapContracts }) => {
+    const valid = run(drift, [], { LOCAL_CONTRACTS_DIR: local, MAP_REPO_DIR: mapRepo });
+    assert.equal(valid.status, 0, valid.stderr || valid.stdout);
+    assert.match(valid.stdout, /Contract drift check passed: files=\d+ manifest_sha256=[0-9a-f]{64}/);
+
+    const fixturePath = join(local, 'fixtures', 'search-empty.json');
+    const original = await readFile(fixturePath);
+    await writeFile(fixturePath, Buffer.concat([original, Buffer.from(' ')]));
+    const tampered = run(drift, [], { LOCAL_CONTRACTS_DIR: local, MAP_REPO_DIR: mapRepo });
+    assert.notEqual(tampered.status, 0, '1-byte fixture tampering must fail');
+    assert.match(tampered.stderr, /hash mismatch for fixtures\/search-empty\.json/);
+    await writeFile(fixturePath, original);
+
+    const typesPath = join(local, 'types.ts');
+    const typesOriginal = await readFile(typesPath);
+    await rm(typesPath);
+    const missing = run(drift, [], { LOCAL_CONTRACTS_DIR: local, MAP_REPO_DIR: mapRepo });
+    assert.notEqual(missing.status, 0, 'missing listed file must fail');
+    assert.match(missing.stderr, /listed file is missing: types\.ts/);
+    await writeFile(typesPath, typesOriginal);
+
+    const extraPath = join(local, 'extra-unlisted.txt');
+    await writeFile(extraPath, 'unlisted\n');
+    const extra = run(drift, [], { LOCAL_CONTRACTS_DIR: local, MAP_REPO_DIR: mapRepo });
+    assert.notEqual(extra.status, 0, 'unlisted extra file must fail');
+    assert.match(extra.stderr, /unlisted file present: extra-unlisted\.txt/);
+    await rm(extraPath);
+
+    const mapManifestPath = join(mapContracts, 'MANIFEST.sha256');
+    const mapManifest = await readFile(mapManifestPath, 'utf8');
+    const changedManifest = mapManifest.replace(/^[0-9a-f]{64}/, '0'.repeat(64));
+    assert.notEqual(changedManifest, mapManifest);
+    await writeFile(mapManifestPath, changedManifest);
+    const mismatch = run(drift, [], { LOCAL_CONTRACTS_DIR: local, MAP_REPO_DIR: mapRepo });
+    assert.notEqual(mismatch.status, 0, 'MANIFEST.sha256 mismatch must fail');
+    assert.match(mismatch.stderr, /MANIFEST\.sha256 differs between local and map/);
+
+    const absent = run(drift, [], { LOCAL_CONTRACTS_DIR: local, MAP_REPO_DIR: join(workspace, 'missing-map-repo') });
+    assert.notEqual(absent.status, 0, 'missing MAP_REPO_DIR must fail instead of skipping');
+    assert.match(absent.stderr, /map MANIFEST\.sha256 is missing/);
+  });
+});
+
+test('check workflow keeps required triggers, pinned actions, map contract checkout and cleanup', async () => {
+  const check = await readFile(resolve(root, '.github/workflows/check.yml'), 'utf8');
+  const build = await readFile(resolve(root, '.github/workflows/build.yml'), 'utf8');
+
+  assert.match(check, /^on:\n  pull_request:\n    branches: \[dev, main\]\n  workflow_dispatch:/m);
+  assert.match(check, /runs-on: ubuntu-24\.04/);
+  assert.match(check, /permissions:\n  contents: read/);
+  assert.match(check, /actions\/checkout@d23441a48e516b6c34aea4fa41551a30e30af803/);
+  assert.match(check, /actions\/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38/);
+  assert.match(check, /repository: Fentanest\/safetyreport-community-map/);
+  assert.match(check, /ref: dev/);
+  assert.match(check, /ssh-key: \$\{\{ secrets\.MAP_READ_DEPLOY_KEY \}\}/);
+  assert.match(check, /path: tmp-map-contracts/);
+  assert.match(check, /sparse-checkout: contracts\/my-reports/);
+  assert.match(check, /fetch-depth: 1/);
+  assert.match(check, /persist-credentials: false/g);
+  assert.match(check, /MAP_REPO_DIR="\$PWD\/tmp-map-contracts" npm run test:contracts-drift/);
+  assert.match(check, /rm -rf tmp-map-contracts/);
+  assert.match(check, /npx playwright-core install-deps chromium/);
+  assert.match(check, /npx playwright-core install chromium --no-shell/);
+  assert.match(check, /CHROME_PATH=\$\{chromium\.executablePath\(\)\}/);
+  assert.match(check, /SR_CHROMIUM_PATH: \$\{\{ env\.CHROME_PATH \}\}/);
+  assert.match(check, /run: npm test/);
+  assert.equal((check.match(/(^|\s)npm test(?=\s|$)/g) || []).length, 1);
+  assert.equal((check.match(/(^|\s)npm run test:contracts(\s|$)/g) || []).length, 0);
+  assert.match(check, /SR_SUPABASE_URL: https:\/\/example\.supabase\.co/);
+  assert.match(check, /SR_SUPABASE_PUBLISHABLE_KEY: sb_publishable_example_ci_key/);
+  assert.match(check, /if: always\(\)/);
+  assert.match(check, /rm -rf tmp-map-contracts build artifacts/);
+  if (check.includes('actions/upload-artifact')) assert.match(check, /retention-days: 1/);
+
+  assert.match(build, /name: Build & Release Chrome extension/);
+  assert.match(build, /runs-on: \[self-hosted, Linux, X64, "235"\]/);
+  assert.match(build, /actions\/upload-artifact@v7/);
+  assert.match(build, /retention-days: 1/);
+});

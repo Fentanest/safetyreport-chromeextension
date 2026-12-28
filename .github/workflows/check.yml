@@ -1,0 +1,93 @@
+name: Check Chrome extension
+
+on:
+  pull_request:
+    branches: [dev, main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out extension
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Check out map contract files
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          repository: Fentanest/safetyreport-community-map
+          ref: dev
+          ssh-key: ${{ secrets.MAP_READ_DEPLOY_KEY }}
+          path: tmp-map-contracts
+          sparse-checkout: contracts/my-reports
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Check contracts drift
+        run: |
+          MAP_REPO_DIR="$PWD/tmp-map-contracts" npm run test:contracts-drift
+          rm -rf tmp-map-contracts
+
+      - name: Install test browser
+        env:
+          PLAYWRIGHT_SKIP_BROWSER_GC: '1'
+        run: |
+          npx playwright-core install-deps chromium
+          npx playwright-core install chromium --no-shell
+          node --input-type=module <<'NODE'
+          import { appendFile } from 'node:fs/promises';
+          import { chromium } from 'playwright-core';
+          await appendFile(process.env.GITHUB_ENV, `CHROME_PATH=${chromium.executablePath()}\n`);
+          NODE
+
+      - name: Run tests
+        run: npm test
+
+      - name: Build configured extension
+        run: npm run build
+        env:
+          SR_SUPABASE_URL: https://example.supabase.co
+          SR_SUPABASE_PUBLISHABLE_KEY: sb_publishable_example_ci_key
+
+      - name: Check action popup
+        run: npm run test:action-popup
+        env:
+          SR_CHROMIUM_PATH: ${{ env.CHROME_PATH }}
+
+      - name: Check popup and background IPC
+        run: npm run test:popup-ipc
+        env:
+          SR_CHROMIUM_PATH: ${{ env.CHROME_PATH }}
+
+      - name: Check backend browser behavior
+        run: npm run test:backend-browser
+        env:
+          SR_CHROMIUM_PATH: ${{ env.CHROME_PATH }}
+
+      - name: Clean up temporary files
+        if: always()
+        run: rm -rf tmp-map-contracts build artifacts

@@ -1,11 +1,13 @@
 {
   "scripts": {
     "build": "node scripts/build.mjs",
-    "test": "node --experimental-strip-types --no-warnings --test tests/*.test.mjs",
+    "test": "node scripts/run_tests_no_skip.mjs",
     "package": "node scripts/package.mjs",
     "test:action-popup": "node scripts/check-action-popup.mjs",
     "test:backend-browser": "node scripts/check-backend-browser.mjs",
-    "test:contracts": "node --experimental-strip-types --no-warnings --test tests/my-reports-client.test.mjs"
+    "test:contracts": "node --experimental-strip-types --no-warnings --test tests/my-reports-client.test.mjs",
+    "test:contracts-drift": "node scripts/check_contracts_drift.mjs",
+    "test:popup-ipc": "node scripts/check-popup-background-ipc.mjs"
   },
   "dependencies": {
     "@supabase/supabase-js": "2.117.1"
