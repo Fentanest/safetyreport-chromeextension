@@ -153,9 +153,17 @@ test('check workflow keeps required triggers, pinned actions, map contract check
   assert.match(check, /rm -rf tmp-map-contracts/);
   assert.match(check, /sudo apt-get update/);
   assert.match(check, /sudo apt-get install -y --no-install-recommends fonts-noto-cjk/);
-  assert.match(check, /fc-cache -f/);
   assert.match(check, /npx playwright-core install-deps chromium/);
+  assert.match(check, /mkdir -p "\$HOME\/\.config\/fontconfig\/conf\.d"/);
+  assert.match(check, /cat > "\$HOME\/\.config\/fontconfig\/conf\.d\/01-noto-cjk-kr\.conf" <<'FONTCONF'/);
+  assert.match(check, /<string>Noto Sans CJK KR<\/string>/);
+  assert.match(check, /fc-cache -f/);
+  assert.match(check, /fc-match "Noto Sans KR" \| grep -q "Noto Sans CJK KR"/);
+  assert.match(check, /fc-match sans-serif \| grep -q "Noto Sans CJK KR"/);
   assert.match(check, /npx playwright-core install chromium --no-shell/);
+  assert.ok(check.indexOf('fonts-noto-cjk') < check.indexOf('01-noto-cjk-kr.conf'));
+  assert.ok(check.indexOf('npx playwright-core install-deps chromium') < check.indexOf('01-noto-cjk-kr.conf'));
+  assert.ok(check.indexOf('npx playwright-core install-deps chromium') < check.indexOf('fc-cache -f'));
   assert.match(check, /CHROME_PATH=\$\{chromium\.executablePath\(\)\}/);
   assert.match(check, /SR_CHROMIUM_PATH: \$\{\{ env\.CHROME_PATH \}\}/);
   assert.match(check, /run: npm test/);

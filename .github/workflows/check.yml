@@ -58,8 +58,25 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends fonts-noto-cjk
-          fc-cache -f
           npx playwright-core install-deps chromium
+          mkdir -p "$HOME/.config/fontconfig/conf.d"
+          cat > "$HOME/.config/fontconfig/conf.d/01-noto-cjk-kr.conf" <<'FONTCONF'
+          <?xml version="1.0"?>
+          <!DOCTYPE fontconfig SYSTEM "urn:fontconfig:fonts.dtd">
+          <fontconfig>
+            <match target="pattern">
+              <test name="family" qual="any"><string>Noto Sans KR</string></test>
+              <edit name="family" mode="prepend" binding="strong"><string>Noto Sans CJK KR</string></edit>
+            </match>
+            <match target="pattern">
+              <test name="family" qual="any"><string>sans-serif</string></test>
+              <edit name="family" mode="prepend" binding="strong"><string>Noto Sans CJK KR</string></edit>
+            </match>
+          </fontconfig>
+          FONTCONF
+          fc-cache -f
+          fc-match "Noto Sans KR" | grep -q "Noto Sans CJK KR"
+          fc-match sans-serif | grep -q "Noto Sans CJK KR"
           npx playwright-core install chromium --no-shell
           node --input-type=module <<'NODE'
           import { appendFile } from 'node:fs/promises';
