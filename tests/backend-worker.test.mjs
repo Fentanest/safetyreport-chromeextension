@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { worker, session, authKey, SUPA } from './worker-harness.mjs';
+import { installSameOriginFetchGuard, loadSameOriginBytes } from '../src/ortRuntime.js';
 const fixture = name => JSON.parse(readFileSync(`contracts/my-reports/fixtures/${name}.json`,'utf8'));
 const deferred = () => { let resolve; const promise = new Promise(r => { resolve = r; }); return { promise, resolve }; };
 test('worker: four-character cloud query reaches server, short-query rejection is explicit, and supported results share flight/cache', async () => {
@@ -257,7 +258,7 @@ test('manifest: official HTTP/HTTPS injection and Shadow DOM resources share the
   });
   assert.equal(manifest.web_accessible_resources.length,2);
   assert.deepEqual(manifest.web_accessible_resources[0],{resources:['ui-tokens.css','ui-components.css'],matches:sites});
-  assert.deepEqual(manifest.web_accessible_resources[1],{resources:['infer.html','infer.js','ort/ort-wasm-simd-threaded.wasm','ort/ort-wasm-simd-threaded.mjs','models/plate_det_r3_int8.onnx','models/plate_rec_hd_r5_int8.onnx'],matches:sites,use_dynamic_url:true});
+  assert.deepEqual(manifest.web_accessible_resources[1],{resources:['infer.html','infer.js','ort/ort-wasm-simd-threaded.wasm','ort/ort-wasm-simd-threaded.mjs','models/plate_det_r3_int8.onnx','models/plate_rec_hd_v6b_int8.onnx','models/moto_rec_v2_int8.onnx','models/moto_config.json'],matches:sites,use_dynamic_url:true});
   assert.equal(manifest.permissions.includes('cookies'),false);
   assert.equal(manifest.permissions.includes('webRequest'),false);
   assert.deepEqual(manifest.permissions,['storage','identity','clipboardWrite']);
@@ -272,4 +273,34 @@ test('static: MAIN world bridge and hidden infer entry use no extension API, sto
       assert.equal(source.includes(forbidden),false,`${file} must not contain ${forbidden}`);
     }
   }
+});
+test('ortRuntime: same-origin fetch guard allows only the packaged model/ORT files and GET', async () => {
+  assert.equal(typeof loadSameOriginBytes, 'function');
+  const origin = 'chrome-extension://selfext';
+  const fakeGlobal = {
+    location: { href: `${origin}/infer.html`, origin, protocol: 'chrome-extension:' },
+    fetch: async (input, init) => ({ ok: true, input, init }),
+  };
+  installSameOriginFetchGuard(fakeGlobal);
+  for (const path of ['models/moto_config.json', 'models/plate_rec_hd_v6b_int8.onnx', 'models/moto_rec_v2_int8.onnx']) {
+    const response = await fakeGlobal.fetch(`${origin}/${path}`);
+    assert.equal(response.ok, true, path);
+  }
+  const blocked = [
+    'models/other.json',
+    'models/sub/a.onnx',
+    'ort/evil.js',
+    'models/../manifest.json',
+  ];
+  for (const path of blocked) {
+    await assert.rejects(
+      () => fakeGlobal.fetch(`${origin}/${path}`),
+      { name: 'TypeError', message: 'EXTERNAL_NETWORK_BLOCKED' },
+      path,
+    );
+  }
+  await assert.rejects(
+    () => fakeGlobal.fetch(`${origin}/models/moto_config.json`, { method: 'POST' }),
+    { name: 'TypeError', message: 'EXTERNAL_NETWORK_BLOCKED' },
+  );
 });

@@ -10,8 +10,15 @@ function blockedError() {
   return new TypeError(BLOCKED);
 }
 
+const ALLOWED_LOCAL_PATH_PATTERNS = [
+  /^\/ort\/[^/]+\.(?:wasm|mjs)$/,
+  /^\/models\/(?:[^/]+\.onnx|moto_config\.json)$/,
+];
+
 function isAllowedPath(pathname) {
-  return typeof pathname === 'string' && ALLOWED_LOCAL_PREFIXES.some(prefix => pathname.startsWith(prefix));
+  return typeof pathname === 'string'
+    && ALLOWED_LOCAL_PREFIXES.some(prefix => pathname.startsWith(prefix))
+    && ALLOWED_LOCAL_PATH_PATTERNS.some(pattern => pattern.test(pathname));
 }
 
 function isSameExtensionLocation(url, location) {
@@ -31,7 +38,7 @@ function isSafeRelativePath(relPath) {
   if (typeof relPath !== 'string') return false;
   if (!/^(?:ort|models)\/[^?#]*$/.test(relPath)) return false;
   if (relPath.includes('..') || relPath.includes('//') || relPath.includes(':') || relPath.includes('\\')) return false;
-  return true;
+  return isAllowedPath(`/${relPath}`);
 }
 
 export function resolveSameOriginUrl(relPath, baseHref) {
@@ -220,6 +227,7 @@ export function createOrtRuntime(options = {}) {
 const defaultRuntime = createOrtRuntime();
 
 export const installGuard = defaultRuntime.installSameOriginFetchGuard;
+export const loadSameOriginBytes = (...args) => defaultRuntime.loadSameOriginBytes(...args);
 export const getOrCreateSession = (...args) => defaultRuntime.getOrCreateSession(...args);
 export const createTensor = (...args) => defaultRuntime.createTensor(...args);
 export const releaseSession = (...args) => defaultRuntime.releaseSession(...args);

@@ -113,7 +113,9 @@ test('release build follows VERSION, includes cloud config, and replaces ZIP wit
         'ort/ort-wasm-simd-threaded.wasm',
         'ort/ort-wasm-simd-threaded.mjs',
         'models/plate_det_r3_int8.onnx',
-        'models/plate_rec_hd_r5_int8.onnx',
+        'models/plate_rec_hd_v6b_int8.onnx',
+        'models/moto_rec_v2_int8.onnx',
+        'models/moto_config.json',
       ],
       matches: sites,
       use_dynamic_url: true,
@@ -126,10 +128,13 @@ test('release build follows VERSION, includes cloud config, and replaces ZIP wit
       'ort/ort-wasm-simd-threaded.wasm',
       'ort/ort-wasm-simd-threaded.mjs',
       'models/plate_det_r3_int8.onnx',
-      'models/plate_rec_hd_r5_int8.onnx',
+      'models/plate_rec_hd_v6b_int8.onnx',
+      'models/moto_rec_v2_int8.onnx',
+      'models/moto_config.json',
     ]) {
       assert.ok(entries.includes(name), `missing ${name}`);
     }
+    assert.equal(entries.includes('models/plate_rec_hd_r5_int8.onnx'), false, 'the removed legacy plate recognizer model must not be packaged');
     for (const name of entries) {
       for (const forbidden of ['jsep', 'webgpu', 'asyncify', 'jspi', '.map']) {
         assert.equal(name.includes(forbidden), false, `forbidden build artifact in ZIP: ${name} (${forbidden})`);
