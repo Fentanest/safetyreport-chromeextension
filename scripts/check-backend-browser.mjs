@@ -21,6 +21,7 @@ await cp(resolve('build'),extension,{recursive:true});await mkdir(artifacts,{rec
 const manifest=JSON.parse(await readFile(join(extension,'manifest.json'),'utf8'));
 assert.equal(manifest.host_permissions?.length,1,'build with SR_SUPABASE_URL and SR_SUPABASE_PUBLISHABLE_KEY first');
 assert.deepEqual(manifest.permissions,['storage','identity','clipboardWrite']);
+assert.equal(manifest.content_security_policy?.extension_pages,"script-src 'self' 'wasm-unsafe-eval'; object-src 'self';");
 assert.equal(manifest.optional_permissions,undefined);assert.equal(manifest.optional_host_permissions,undefined);
 const authKey=`sb-${new URL(manifest.host_permissions[0].replace('/*','')).hostname.split('.')[0]}-auth-token`;
 manifest.host_permissions.push(origin+'/*');

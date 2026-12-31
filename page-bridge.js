@@ -64,14 +64,19 @@
     return value || 'kupload1';
   }
 
+  function countFileList(info) {
+    if (Array.isArray(info)) return info.length;
+    if (!info || typeof info !== 'object') return 0;
+    const newCount = Array.isArray(info.newFile) ? info.newFile.length : 0;
+    const webCount = Array.isArray(info.webFile) ? info.webFile.length : 0;
+    return newCount + webCount;
+  }
+
   function readFileCount() {
     try {
       const api = window.RAONKUPLOAD;
       if (!api || typeof api.GetListInfo !== 'function') return 0;
-      const info = api.GetListInfo('array', readUploadId());
-      if (Array.isArray(info)) return info.length;
-      if (info && typeof info.length === 'number') return info.length;
-      return 0;
+      return countFileList(api.GetListInfo('array', readUploadId()));
     } catch {
       return 0;
     }

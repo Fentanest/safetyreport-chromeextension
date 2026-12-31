@@ -85,6 +85,39 @@ test('release build follows VERSION, includes cloud config, and replaces ZIP wit
     assert.deepEqual(packaged.permissions, ['storage', 'identity', 'clipboardWrite']);
     assert.deepEqual(packaged.host_permissions, ['https://supabase.release-fixture.example/*']);
     assert.equal(packaged.optional_permissions, undefined); assert.equal(packaged.optional_host_permissions, undefined);
+    assert.equal(packaged.minimum_chrome_version, '111');
+    const sites = ['http://www.safetyreport.go.kr/*', 'https://www.safetyreport.go.kr/*', 'http://safetyreport.go.kr/*', 'https://safetyreport.go.kr/*'];
+    assert.equal(packaged.content_security_policy.extension_pages, "script-src 'self' 'wasm-unsafe-eval'; object-src 'self';");
+    assert.deepEqual(packaged.content_scripts[0], {
+      matches: sites,
+      js: ['shared-ui.js', 'autofill-ui.js', 'content.js'],
+      css: ['content.css'],
+      run_at: 'document_idle',
+      all_frames: false,
+    });
+    assert.deepEqual(packaged.content_scripts[1], {
+      matches: sites,
+      js: ['page-bridge.js'],
+      run_at: 'document_idle',
+      world: 'MAIN',
+      all_frames: false,
+    });
+    assert.deepEqual(packaged.web_accessible_resources[0], {
+      resources: ['ui-tokens.css', 'ui-components.css'],
+      matches: sites,
+    });
+    assert.deepEqual(packaged.web_accessible_resources[1], {
+      resources: ['infer.html', 'infer.js'],
+      matches: sites,
+      use_dynamic_url: true,
+    });
+    for (const name of ['autofill-ui.js', 'page-bridge.js', 'infer.html', 'infer.js']) {
+      assert.ok(entries.includes(name), `missing ${name}`);
+    }
+    const inferBundle = await readFile(join(dir, 'build/infer.js'), 'utf8');
+    for (const token of ['chrome.', 'localStorage', 'sessionStorage', 'indexedDB', 'fetch(', 'XMLHttpRequest']) {
+      assert.equal(inferBundle.includes(token), false, `infer.js must not contain ${token}`);
+    }
     // v1.4.0: 4종 공식 아이콘 세트 + 루트 사본이 ZIP에 모두 들어가고 매니페스트에 32px가 등록된다.
     for (const name of ['icon.png', 'icons/icon16.png', 'icons/icon32.png', 'icons/icon48.png', 'icons/icon128.png']) {
       assert.ok(entries.includes(name), `missing ${name}`);

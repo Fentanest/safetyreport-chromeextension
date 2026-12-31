@@ -19,12 +19,14 @@ manifest.version = version;
 manifest.host_permissions = url ? [`${url}/*`] : [];
 // 셀프호스트(PC) 경로가 없으므로 alarms·알림·임의 서버 host 권한을 만들지 않는다(1.3.0).
 manifest.permissions = ['storage', 'identity', 'clipboardWrite'];
+manifest.content_security_policy = { extension_pages: "script-src 'self' 'wasm-unsafe-eval'; object-src 'self';" };
 delete manifest.optional_permissions;
 delete manifest.optional_host_permissions;
 manifest.background = { service_worker: 'background.js', type: 'module' };
 await writeFile(resolve(out, 'manifest.json'), JSON.stringify(manifest, null, 2) + '\n');
 for (const file of ['popup.html','popup.css','popup.js','options.html','options.css','options.js',
-  'content.js','content.css','shared-ui.js','ui-tokens.css','ui-components.css','icon.png']) {
+  'content.js','content.css','shared-ui.js','autofill-ui.js','page-bridge.js','infer.html',
+  'ui-tokens.css','ui-components.css','icon.png']) {
   await copyFile(file, resolve(out, file));
 }
 for (const file of ['icon16.png','icon32.png','icon48.png','icon128.png']) await copyFile(`icons/${file}`, resolve(out, 'icons', file));
@@ -32,4 +34,13 @@ await copyFile('assets/kakao_login_kr_medium.svg', resolve(out, 'assets', 'kakao
 await build({ entryPoints: ['src/background.js'], bundle: true, format: 'esm', platform: 'browser',
   target: 'chrome120', outfile: resolve(out, 'background.js'), legalComments: 'none',
   define: { __SUPABASE_URL__: JSON.stringify(url), __SUPABASE_KEY__: JSON.stringify(key) } });
+await build({
+  entryPoints: ['src/infer.js'],
+  bundle: true,
+  format: 'iife',
+  platform: 'browser',
+  target: 'chrome120',
+  outfile: resolve(out, 'infer.js'),
+  legalComments: 'none',
+});
 console.log(`Extension built: ${out} (${url ? 'configured' : 'unconfigured; set public build variables before release'})`);

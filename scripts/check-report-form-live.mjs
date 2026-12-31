@@ -2,8 +2,9 @@
 // No login, report submission, or production account data. Uses only synthetic 1x1 JPEG files.
 import assert from 'node:assert/strict';
 import { mkdtemp, rm } from 'node:fs/promises';
+import { existsSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { chromium } from 'playwright-core';
 
 const TARGET_URL = 'https://www.safetyreport.go.kr/#safereport/safereport3';
@@ -33,9 +34,33 @@ const REQUIRED_FUNCTIONS = [
   'RAONKUPLOAD_AfterAddAllFile',
 ];
 
+function findChromiumExecutable() {
+  const candidates = [];
+  if (process.env.SR_CHROMIUM_PATH) candidates.push(process.env.SR_CHROMIUM_PATH);
+  if (process.env.CHROME_PATH) candidates.push(process.env.CHROME_PATH);
+  try {
+    const bundled = chromium.executablePath();
+    if (bundled) candidates.push(bundled);
+  } catch {
+    // Fall back to cache discovery below.
+  }
+  const cacheRoot = join(homedir(), '.cache', 'ms-playwright');
+  if (existsSync(cacheRoot)) {
+    const entries = readdirSync(cacheRoot).filter(name => name.startsWith('chromium-')).sort().reverse();
+    for (const entry of entries) {
+      candidates.push(join(cacheRoot, entry, 'chrome-linux64', 'chrome'));
+      candidates.push(join(cacheRoot, entry, 'chrome-linux', 'chrome'));
+    }
+  }
+  for (const candidate of candidates) {
+    if (candidate && existsSync(candidate)) return candidate;
+  }
+  throw new Error('No executable Chromium found. Set SR_CHROMIUM_PATH or CHROME_PATH.');
+}
+
 const profile = await mkdtemp(join(tmpdir(), 'sr-report-form-live-'));
 const context = await chromium.launchPersistentContext(profile, {
-  executablePath: process.env.SR_CHROMIUM_PATH || chromium.executablePath(),
+  executablePath: findChromiumExecutable(),
   headless: true,
   viewport: { width: 1366, height: 900 },
   args: ['--no-sandbox'],
@@ -147,10 +172,15 @@ try {
     };
     wrapperApplied = true;
 
+    const countList = info => {
+      if (Array.isArray(info)) return info.length;
+      if (!info || typeof info !== 'object') return null;
+      return (Array.isArray(info.newFile) ? info.newFile.length : 0)
+        + (Array.isArray(info.webFile) ? info.webFile.length : 0);
+    };
     const listBefore = (() => {
       try {
-        const list = window.RAONKUPLOAD.GetListInfo('array', uploadId);
-        return Array.isArray(list) ? list.length : null;
+        return countList(window.RAONKUPLOAD.GetListInfo('array', uploadId));
       } catch {
         return null;
       }
@@ -229,8 +259,7 @@ try {
 
     const listAfter = (() => {
       try {
-        const list = window.RAONKUPLOAD.GetListInfo('array', uploadId);
-        return Array.isArray(list) ? list.length : null;
+        return countList(window.RAONKUPLOAD.GetListInfo('array', uploadId));
       } catch {
         return null;
       }

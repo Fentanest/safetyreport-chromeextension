@@ -101,7 +101,7 @@ test('migration: a newer recorded version is left alone', async () => {
 });
 test('1.3.0 code has no PC alarm listener, polling, notification or selfhost network path', () => {
   const sources = readdirSync('src').map(name => [name, readFileSync(`src/${name}`, 'utf8')]);
-  assert.deepEqual(sources.map(([name]) => name).sort(), ['background.js', 'migration.js', 'myReportsClient.js']);
+  assert.deepEqual(sources.map(([name]) => name).sort(), ['background.js', 'exifParser.js', 'infer.js', 'inferCore.js', 'migration.js', 'myReportsClient.js']);
   const background = sources.find(([name]) => name === 'background.js')[1];
   for (const pattern of [/alarms/, /notifications\./, /onAlarm/, /X-API-Key/i, /X-SR-/i, /\/crawl\//, /permissions\.request/, /serverUrl/, /apiKey/])
     assert.doesNotMatch(background, pattern, String(pattern));
@@ -131,6 +131,12 @@ test('source manifest: only the minimal permissions remain', () => {
   const manifest = JSON.parse(readFileSync('manifest.json', 'utf8'));
   assert.deepEqual(manifest.permissions, ['storage', 'identity', 'clipboardWrite']);
   for (const key of ['optional_permissions', 'optional_host_permissions', 'host_permissions']) assert.equal(manifest[key], undefined, key);
+  assert.equal(manifest.minimum_chrome_version, '111');
+  const csp = "script-src 'self' 'wasm-unsafe-eval'; object-src 'self';";
+  assert.equal(manifest.content_security_policy.extension_pages, csp);
+  for (const forbidden of ["'unsafe-eval'", 'http:', 'https:', 'blob:', 'data:']) {
+    assert.equal(csp.includes(forbidden), false, forbidden);
+  }
 });
 test('migration: repeated failures increase the attempt count in the trace', async () => {
   let broken = true;

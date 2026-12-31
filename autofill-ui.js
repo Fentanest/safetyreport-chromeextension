@@ -8,6 +8,7 @@
   const HOLDER_ID = 'raonkuploader_holder_kupload1';
   const FRAME_ID = 'raonkuploader_frame_kupload1';
   const BRIDGE_TIMEOUT_MS = 10000;
+  const QUERY_STATE_TIMEOUT_MS = 2500;
   const INFER_TIMEOUT_MS = 15000;
   const NO_API_MESSAGE = '신고 화면 구조가 바뀌어 자동 첨부를 사용할 수 없습니다. 아래 기본 첨부 기능을 이용해 주세요.';
   const ATTACH_ONLY_MESSAGE = '일부 파일은 지원하지 않는 형식이라 첨부만 진행했습니다.';
@@ -80,7 +81,7 @@
     if (pending) pending(data);
   });
 
-  function callBridge(command, payload = {}) {
+  function callBridge(command, payload = {}, timeoutMs = BRIDGE_TIMEOUT_MS) {
     return new Promise(resolve => {
       const requestId = `sr-bridge-${++bridgeSeq}`;
       let timer = null;
@@ -91,12 +92,10 @@
         resolve(value);
       };
       pendingBridge.set(requestId, finish);
-      timer = setTimeout(() => finish({ ok: false, errorCode: 'BRIDGE_TIMEOUT' }), BRIDGE_TIMEOUT_MS);
+      timer = setTimeout(() => finish({ ok: false, errorCode: 'BRIDGE_TIMEOUT' }), timeoutMs);
       window.postMessage({ channel: CHANNEL, dir: 'to-main', requestId, command, ...payload }, location.origin);
     });
   }
-
-  const bridgeIsAlive = () => !!window.__srAutofillBridgeV1Active;
 
   window.addEventListener('message', event => {
     if (!inferFrame || event.source !== inferFrame.contentWindow) return;
@@ -288,7 +287,7 @@
     style.textContent = CARD_STYLES;
     shadowRoot.append(style);
     const shell = document.createElement('div');
-    shell.className = 'sr-ui sr-autofill-card';
+    shell.className = 'sr-ui';
     shell.innerHTML = `
       <section class="sr-autofill-card">
         <header class="sr-autofill-head">
@@ -372,11 +371,7 @@
     await baselinePromise.catch(() => {});
     if (gen !== dropGeneration || !root) return;
 
-    if (!bridgeIsAlive()) {
-      addMessage(ui, '이 화면에서는 사진 첨부 도우미를 사용할 수 없습니다.', 'warn');
-      return;
-    }
-    const queried = await callBridge('QUERY_STATE');
+    const queried = await callBridge('QUERY_STATE', {}, QUERY_STATE_TIMEOUT_MS);
     if (gen !== dropGeneration || !root) return;
     if (!queried || !queried.ok) {
       addMessage(ui, '신고 화면 상태를 확인하지 못했습니다. 잠시 후 다시 시도해 주세요.', 'error');
@@ -575,7 +570,7 @@
       if (id === 'add1' || id === 'C_A_W' || id === 'C_A_E') {
         mountState.userEditedLocation = true;
       }
-    }, true);
+    }, { capture: true, signal });
     document.addEventListener('change', event => {
       if (!event.isTrusted) return;
       const id = event.target && event.target.id;
@@ -585,7 +580,7 @@
       if (id === 'add1' || id === 'C_A_W' || id === 'C_A_E') {
         mountState.userEditedLocation = true;
       }
-    }, true);
+    }, { capture: true, signal });
     document.addEventListener('pointerdown', event => {
       if (!event.isTrusted) return;
       const target = event.target;
@@ -596,8 +591,7 @@
   }
 
   async function captureBaseline(mountState) {
-    if (!bridgeIsAlive()) return;
-    const answer = await callBridge('QUERY_STATE');
+    const answer = await callBridge('QUERY_STATE', {}, QUERY_STATE_TIMEOUT_MS);
     if (state !== mountState || !root) return;
     if (!answer || !answer.ok) return;
     const snapshot = answer.snapshot || {};

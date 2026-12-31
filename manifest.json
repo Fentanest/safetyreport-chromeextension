@@ -3,6 +3,10 @@
   "name": "나만의 안전신문고",
   "version": "1.4.1",
   "description": "클라우드에 공유한 내 신고를 안전신문고 화면에서 조회",
+  "minimum_chrome_version": "111",
+  "content_security_policy": {
+    "extension_pages": "script-src 'self' 'wasm-unsafe-eval'; object-src 'self';"
+  },
   "permissions": [
     "storage",
     "identity",
@@ -35,12 +39,28 @@
       ],
       "js": [
         "shared-ui.js",
+        "autofill-ui.js",
         "content.js"
       ],
       "css": [
         "content.css"
       ],
-      "run_at": "document_idle"
+      "run_at": "document_idle",
+      "all_frames": false
+    },
+    {
+      "matches": [
+        "http://www.safetyreport.go.kr/*",
+        "https://www.safetyreport.go.kr/*",
+        "http://safetyreport.go.kr/*",
+        "https://safetyreport.go.kr/*"
+      ],
+      "js": [
+        "page-bridge.js"
+      ],
+      "run_at": "document_idle",
+      "world": "MAIN",
+      "all_frames": false
     }
   ],
   "web_accessible_resources": [
@@ -55,6 +75,19 @@
         "http://safetyreport.go.kr/*",
         "https://safetyreport.go.kr/*"
       ]
+    },
+    {
+      "resources": [
+        "infer.html",
+        "infer.js"
+      ],
+      "matches": [
+        "http://www.safetyreport.go.kr/*",
+        "https://www.safetyreport.go.kr/*",
+        "http://safetyreport.go.kr/*",
+        "https://safetyreport.go.kr/*"
+      ],
+      "use_dynamic_url": true
     }
   ],
   "icons": {

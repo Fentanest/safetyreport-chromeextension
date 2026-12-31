@@ -114,7 +114,7 @@ window.$$ = {
   alertDevelDtmChanged() { window.__alertDevelDtmChangedCalls += 1; }
 };
 window.RAONKUPLOAD.GetListInfo = function (type) {
-  return window.__uploadedFiles.slice();
+  return { newFile: window.__uploadedFiles.slice(), webFile: [] };
 };
 window.RAONKUPLOAD_AfterAddFile = function () { window.__afterAddFileCalls += 1; };
 window.RAONKUPLOAD_AfterAddAllFile = function () { window.__afterAddAllFileCalls += 1; };
@@ -345,6 +345,8 @@ test('static security: bridge has no extension or storage or network access, and
   }
   assert.doesNotMatch(bridge, /setTimeout\([^]*?,\s*150\s*\)/, 'no arbitrary 150ms completion timer');
   const ui = readFileSync('autofill-ui.js', 'utf8');
+  assert.equal(ui.includes('__srAutofillBridgeV1Active'), false, 'ISOLATED world cannot read MAIN world window flags');
+  assert.ok((ui.match(/\{ capture: true, signal \}/g) || []).length >= 3, 'document listeners share the mount abort signal');
   const privacy = readFileSync('docs/extension-privacy.md', 'utf8');
   for (const [name, text] of [['autofill-ui.js', ui], ['docs/extension-privacy.md', privacy]]) {
     assert.doesNotMatch(text, /PC|EXIF|OSD|WASM|셀프호스팅|셀프호스트/, name);
@@ -385,10 +387,14 @@ test('bridge injects original files, waits for delayed FileReader completion, th
       return {
         nextId: host.nextElementSibling?.id || '',
         hasShadow: !!host.shadowRoot,
+        shellClass: host.shadowRoot.querySelector('.sr-ui')?.className || '',
+        cardCount: host.shadowRoot.querySelectorAll('.sr-autofill-card').length,
       };
     });
     assert.equal(placement.nextId, 'raonkuploader_holder_kupload1');
     assert.equal(placement.hasShadow, true);
+    assert.equal(placement.shellClass, 'sr-ui');
+    assert.equal(placement.cardCount, 1);
     await page.evaluate(() => {
       window.__mockConfig.readerDelayMs = 250;
       window.__mockConfig.writeDatetimeOnLoad = true;
@@ -443,6 +449,20 @@ test('bridge injects original files, waits for delayed FileReader completion, th
       assert.deepEqual(file.bytes, specs[index].bytes);
     });
     assert.deepEqual(injected.clicks, [{ lat: 37.5665, lon: 126.9780 }]);
+    const queried = await page.evaluate(() => new Promise(resolve => {
+      const requestId = 'manual-state';
+      const onMessage = event => {
+        const data = event.data;
+        if (data && data.channel === 'sr-autofill-bridge-v1' && data.dir === 'from-main' && data.requestId === requestId) {
+          window.removeEventListener('message', onMessage);
+          resolve(data);
+        }
+      };
+      window.addEventListener('message', onMessage);
+      window.postMessage({ channel: 'sr-autofill-bridge-v1', dir: 'to-main', requestId, command: 'QUERY_STATE' }, location.origin);
+    }));
+    assert.equal(queried.ok, true);
+    assert.equal(queried.snapshot.raonkFileCount, 2);
   } finally {
     await page.close();
   }

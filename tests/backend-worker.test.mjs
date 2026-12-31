@@ -248,9 +248,28 @@ test('manifest: official HTTP/HTTPS injection and Shadow DOM resources share the
   const manifest=JSON.parse(readFileSync('manifest.json','utf8'));
   // The real site serves identical content with and without "www" (no redirect either way).
   const sites=['http://www.safetyreport.go.kr/*','https://www.safetyreport.go.kr/*','http://safetyreport.go.kr/*','https://safetyreport.go.kr/*'];
-  assert.deepEqual(manifest.content_scripts[0].matches,sites);
-  assert.deepEqual(manifest.web_accessible_resources[0].matches,sites);
-  assert.equal(manifest.content_scripts[0].all_frames ?? false,false);
+  assert.equal(manifest.content_scripts.length,2);
+  assert.deepEqual(manifest.content_scripts[0],{
+    matches:sites,js:['shared-ui.js','autofill-ui.js','content.js'],css:['content.css'],run_at:'document_idle',all_frames:false,
+  });
+  assert.deepEqual(manifest.content_scripts[1],{
+    matches:sites,js:['page-bridge.js'],run_at:'document_idle',world:'MAIN',all_frames:false,
+  });
+  assert.equal(manifest.web_accessible_resources.length,2);
+  assert.deepEqual(manifest.web_accessible_resources[0],{resources:['ui-tokens.css','ui-components.css'],matches:sites});
+  assert.deepEqual(manifest.web_accessible_resources[1],{resources:['infer.html','infer.js'],matches:sites,use_dynamic_url:true});
   assert.equal(manifest.permissions.includes('cookies'),false);
   assert.equal(manifest.permissions.includes('webRequest'),false);
+  assert.deepEqual(manifest.permissions,['storage','identity','clipboardWrite']);
+  const csp="script-src 'self' 'wasm-unsafe-eval'; object-src 'self';";
+  assert.equal(manifest.content_security_policy.extension_pages,csp);
+  for(const forbidden of ["'unsafe-eval'",'http:','https:','blob:','data:'])assert.equal(csp.includes(forbidden),false,forbidden);
+});
+test('static: MAIN world bridge and hidden infer entry use no extension API, storage, cookies or network calls',()=>{
+  for(const file of ['page-bridge.js','src/infer.js']){
+    const source=readFileSync(file,'utf8');
+    for(const forbidden of ['chrome.','localStorage','sessionStorage','indexedDB','document.cookie','fetch(','XMLHttpRequest']){
+      assert.equal(source.includes(forbidden),false,`${file} must not contain ${forbidden}`);
+    }
+  }
 });
