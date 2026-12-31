@@ -13,6 +13,8 @@
   const NO_API_MESSAGE = '신고 화면 구조가 바뀌어 자동 첨부를 사용할 수 없습니다. 아래 기본 첨부 기능을 이용해 주세요.';
   const ATTACH_ONLY_MESSAGE = '일부 파일은 지원하지 않는 형식이라 첨부만 진행했습니다.';
   const NO_VEHICLE_MESSAGE = '차량번호 없음이 선택되어 있어 입력하지 않았습니다';
+  const PLATE_SEARCH_MESSAGE = '차량번호 찾는 중...';
+  const PLATE_GUIDE_MESSAGE = '차량번호 후보를 누르면 입력됩니다.';
 
   let theme = 'system';
   let host = null;
@@ -30,6 +32,7 @@
   let inferReadyResolve = null;
   let inferReadyDone = false;
   let inferSeq = 0;
+  let activePlateRequest = null;
   const pendingInfer = new Map();
 
   function createEmptyState() {
@@ -112,9 +115,15 @@
     if (data.type === 'SR_INFER_RESULT') {
       const pending = pendingInfer.get(data.requestId);
       if (!pending) return;
-      pendingInfer.delete(data.requestId);
-      if (data.ok) pending.resolve(data.result);
-      else pending.reject(new Error(data.errorCode || 'ANALYZE_FAILED'));
+      if (data.generation !== undefined && data.generation !== pending.generation) return;
+      pending.onResult(data);
+      return;
+    }
+    if (data.type === 'SR_INFER_PLATES_RESULT') {
+      const pending = pendingInfer.get(data.requestId);
+      if (!pending) return;
+      if (data.generation !== undefined && data.generation !== pending.generation) return;
+      pending.onPlates(data);
     }
   });
 
@@ -149,41 +158,128 @@
     }
   }
 
-  async function analyzeViaInferFrame(files) {
+  function cancelPendingInfer() {
+    for (const pending of Array.from(pendingInfer.values())) {
+      try {
+        pending.cancel();
+      } catch {
+        // Ignore already-settled inference requests.
+      }
+    }
+    pendingInfer.clear();
+  }
+
+  function normalizePlatePayload(payload) {
+    if (Array.isArray(payload)) return { ok: true, plateCandidates: payload };
+    if (!payload || typeof payload !== 'object') return { ok: false, plateCandidates: [] };
+    return {
+      ok: payload.ok !== false,
+      plateCandidates: Array.isArray(payload.plateCandidates) ? payload.plateCandidates : [],
+    };
+  }
+
+  async function analyzeViaInferFrame(files, generation) {
     const frame = ensureInferFrame();
     const expectedOrigin = 'chrome-extension://' + chrome.runtime.id;
     await waitForInferReady();
     const requestId = `sr-infer-${++inferSeq}`;
-    return new Promise((resolve, reject) => {
+    let resolvePlates;
+    const platesPromise = new Promise(resolve => {
+      resolvePlates = resolve;
+    });
+    let platesDone = false;
+    let stage1Done = false;
+    let resolveStage1;
+    let rejectStage1;
+    const finishPlates = payload => {
+      if (platesDone) return;
+      platesDone = true;
+      resolvePlates(payload);
+      if (stage1Done) pendingInfer.delete(requestId);
+    };
+    const stage1Promise = new Promise((resolve, reject) => {
+      resolveStage1 = resolve;
+      rejectStage1 = reject;
       const timer = setTimeout(() => {
+        if (stage1Done) return;
+        stage1Done = true;
         pendingInfer.delete(requestId);
+        finishPlates({ ok: false, plateCandidates: [] });
         reject(new Error('ANALYZE_TIMEOUT'));
       }, INFER_TIMEOUT_MS);
       pendingInfer.set(requestId, {
-        resolve: result => {
+        generation,
+        onResult: data => {
+          if (stage1Done) return;
+          stage1Done = true;
           clearTimeout(timer);
-          resolve(result);
+          if (!data.ok) {
+            finishPlates({ ok: false, plateCandidates: [] });
+            reject(new Error(data.errorCode || 'ANALYZE_FAILED'));
+            return;
+          }
+          const platesPending = data.platesPending === true;
+          resolve({ result: data.result, platesPending, requestId, generation });
+          if (!platesPending) finishPlates({ ok: true, plateCandidates: [] });
+          else if (platesDone) pendingInfer.delete(requestId);
         },
-        reject: error => {
+        onPlates: data => {
+          finishPlates({
+            ok: data.ok !== false,
+            plateCandidates: Array.isArray(data.plateCandidates) ? data.plateCandidates : [],
+          });
+        },
+        cancel: () => {
           clearTimeout(timer);
-          reject(error);
+          if (!stage1Done) {
+            stage1Done = true;
+            rejectStage1(new Error('ANALYZE_CANCELLED'));
+          }
+          finishPlates({ ok: false, plateCandidates: [] });
+          pendingInfer.delete(requestId);
         },
       });
-      frame.contentWindow.postMessage({ type: 'SR_INFER_ANALYZE', requestId, files }, expectedOrigin);
+      frame.contentWindow.postMessage({ type: 'SR_INFER_ANALYZE', requestId, generation, files }, expectedOrigin);
     });
+    const stage1 = await stage1Promise;
+    return { ...stage1, platesPromise };
   }
 
-  async function analyzeFiles(files) {
+  async function analyzeFiles(files, generation) {
     if (typeof window.__srAutofillAnalyzeOverride === 'function') {
-      const override = await window.__srAutofillAnalyzeOverride(files);
+      const override = await window.__srAutofillAnalyzeOverride(files, generation);
       if (override && typeof override === 'object' && 'ok' in override && 'result' in override) {
         if (!override.ok) throw new Error(override.errorCode || 'ANALYZE_FAILED');
-        return override.result;
+        const platesPending = override.platesPending === true;
+        let platesPromise;
+        if (override.platesPromise && typeof override.platesPromise.then === 'function') {
+          platesPromise = Promise.resolve(override.platesPromise)
+            .then(normalizePlatePayload)
+            .catch(() => ({ ok: false, plateCandidates: [] }));
+        } else {
+          platesPromise = Promise.resolve(normalizePlatePayload({
+            ok: true,
+            plateCandidates: Array.isArray(override.plateCandidates) ? override.plateCandidates : [],
+          }));
+        }
+        return {
+          result: override.result,
+          platesPending,
+          requestId: override.requestId ?? null,
+          generation,
+          platesPromise,
+        };
       }
       if (!override) throw new Error('ANALYZE_EMPTY');
-      return override;
+      return {
+        result: override,
+        platesPending: false,
+        requestId: null,
+        generation,
+        platesPromise: Promise.resolve({ ok: true, plateCandidates: [] }),
+      };
     }
-    return analyzeViaInferFrame(files);
+    return analyzeViaInferFrame(files, generation);
   }
 
   const CARD_STYLES = `
@@ -290,7 +386,7 @@
       <section class="sr-autofill-card">
         <header class="sr-autofill-head">
           <div class="sr-autofill-heading">사진 빠르게 첨부하기</div>
-          <p class="sr-autofill-caption">사진을 끌어다 놓으면 촬영 시각과 사진에 저장된 위치를 찾아 신고서에 채워 줍니다.</p>
+          <p class="sr-autofill-caption">사진을 끌어다 놓으면 촬영 시각과 위치, 차량번호 후보를 찾아 신고서 작성을 도와줍니다.</p>
         </header>
         <div class="sr-autofill-drop" data-role="dropzone" tabindex="0" role="button" aria-label="사진을 끌어다 놓는 곳">
           <p class="sr-autofill-drop-title">여기에 사진을 끌어다 놓으세요</p>
@@ -352,6 +448,72 @@
     return button;
   }
 
+  function showPlateStatus(ui, active) {
+    if (active.statusEl && active.statusEl.isConnected) return active.statusEl;
+    const item = document.createElement('p');
+    item.className = 'sr-autofill-message sr-autofill-message--info';
+    item.setAttribute('role', 'status');
+    item.setAttribute('data-role', 'plate-status');
+    item.textContent = PLATE_SEARCH_MESSAGE;
+    ui.messages.append(item);
+    ui.messages.hidden = false;
+    active.statusEl = item;
+    return item;
+  }
+
+  function removePlateStatus(active) {
+    if (!active || !active.statusEl) return;
+    const item = active.statusEl;
+    active.statusEl = null;
+    const parent = item.parentNode;
+    if (parent) {
+      item.remove();
+      if (!parent.childElementCount) parent.hidden = true;
+    }
+  }
+
+  function renderPlateCandidates(ui, candidates, active, generation) {
+    if (!Array.isArray(candidates) || !candidates.length) return;
+    if (!root || mounted !== ui || generation !== dropGeneration || activePlateRequest !== active) return;
+    let added = false;
+    for (const candidate of candidates) {
+      if (active.plateCount >= 4) break;
+      if (!candidate || typeof candidate.plate !== 'string' || !candidate.plate.trim()) continue;
+      const plate = candidate.plate.trim();
+      if (active.platesSeen.has(plate)) continue;
+      let percent = null;
+      const rawPercent = Number(candidate.percent);
+      if (candidate.percent !== undefined && candidate.percent !== null && candidate.percent !== '' && Number.isFinite(rawPercent)) {
+        percent = Math.round(rawPercent);
+      } else {
+        const rawConfidence = Number(candidate.confidence);
+        if (candidate.confidence !== undefined && candidate.confidence !== null && candidate.confidence !== '' && Number.isFinite(rawConfidence)) {
+          percent = Math.round(rawConfidence <= 1 ? rawConfidence * 100 : rawConfidence);
+        }
+      }
+      const label = percent === null ? plate : `${plate} · ${percent}%`;
+      active.platesSeen.add(plate);
+      active.plateCount += 1;
+      addChip(ui, label, async () => {
+        if (generation !== dropGeneration || !root) return;
+        const applied = await callBridge('APPLY_VEHICLE', { plate });
+        if (generation !== dropGeneration || !root) return;
+        if (applied && applied.ok) {
+          addMessage(ui, `차량번호를 입력했습니다: ${plate}`, 'ok');
+        } else if (applied && applied.errorCode === 'NO_VEHICLE_CHECKED') {
+          addMessage(ui, NO_VEHICLE_MESSAGE, 'warn');
+        } else {
+          addMessage(ui, '차량번호를 입력하지 못했습니다. 직접 입력해 주세요.', 'warn');
+        }
+      });
+      added = true;
+    }
+    if (added && !active.plateGuideShown) {
+      active.plateGuideShown = true;
+      addMessage(ui, PLATE_GUIDE_MESSAGE, 'info');
+    }
+  }
+
   async function applyDatetimeViaBridge(dt) {
     if (!dt || typeof dt.dateDots !== 'string' || typeof dt.hh !== 'string' || typeof dt.mm !== 'string') {
       return { ok: false, errorCode: 'INVALID_DATETIME' };
@@ -363,6 +525,8 @@
     const files = Array.from(fileList || []);
     if (!files.length || !mounted || !root) return;
     const gen = ++dropGeneration;
+    activePlateRequest = null;
+    cancelPendingInfer();
     const ui = mounted;
     clearUi(ui);
 
@@ -384,13 +548,38 @@
 
     let analysis;
     try {
-      analysis = await analyzeFiles(files);
+      analysis = await analyzeFiles(files, gen);
     } catch {
       if (gen !== dropGeneration || !root) return;
       addMessage(ui, '사진 정보를 읽지 못했습니다. 사진을 다시 골라 주세요.', 'error');
       return;
     }
     if (gen !== dropGeneration || !root) return;
+
+    const result = (analysis && analysis.result) || {};
+    const platesPending = !!(analysis && analysis.platesPending === true);
+    const active = {
+      generation: gen,
+      requestId: analysis && analysis.requestId ? analysis.requestId : null,
+      statusEl: null,
+      plateCount: 0,
+      platesSeen: new Set(),
+      plateGuideShown: false,
+    };
+    activePlateRequest = active;
+    if (platesPending) showPlateStatus(ui, active);
+    if (platesPending && analysis && analysis.platesPromise) {
+      Promise.resolve(analysis.platesPromise).then(payload => {
+        if (gen !== dropGeneration || !root || mounted !== ui || activePlateRequest !== active) return;
+        removePlateStatus(active);
+        const normalized = normalizePlatePayload(payload);
+        if (!normalized.ok) return;
+        renderPlateCandidates(ui, normalized.plateCandidates, active, gen);
+      }).catch(() => {
+        if (gen !== dropGeneration || !root || mounted !== ui || activePlateRequest !== active) return;
+        removePlateStatus(active);
+      });
+    }
 
     const working = addMessage(ui, '사진을 신고서에 첨부하는 중…', 'info');
     const injected = await callBridge('INJECT_FILES', { files });
@@ -401,7 +590,6 @@
     }
     replaceWorkingMessage(working, `사진 ${injected.injectedCount}장을 첨부했습니다.`, 'ok');
 
-    const result = analysis || {};
     const hasDatetimeFields = !!features.hasDate && !!features.hasHH && !!features.hasMM;
     const dateTime = result.datetime || null;
     if (dateTime && hasDatetimeFields) {
@@ -500,27 +688,7 @@
       });
     });
 
-    const plates = Array.isArray(result.plateCandidates) ? result.plateCandidates : [];
-    plates.forEach(candidate => {
-      if (!candidate || typeof candidate.plate !== 'string' || !candidate.plate.trim()) return;
-      const rawConfidence = Number(candidate.confidence);
-      const percent = Number.isFinite(rawConfidence)
-        ? Math.round(rawConfidence <= 1 ? rawConfidence * 100 : rawConfidence)
-        : null;
-      const label = percent === null ? candidate.plate : `${candidate.plate} · ${percent}%`;
-      addChip(ui, label, async () => {
-        if (gen !== dropGeneration || !root) return;
-        const applied = await callBridge('APPLY_VEHICLE', { plate: candidate.plate });
-        if (gen !== dropGeneration || !root) return;
-        if (applied && applied.ok) {
-          addMessage(ui, `차량번호를 입력했습니다: ${candidate.plate}`, 'ok');
-        } else if (applied && applied.errorCode === 'NO_VEHICLE_CHECKED') {
-          addMessage(ui, NO_VEHICLE_MESSAGE, 'warn');
-        } else {
-          addMessage(ui, '차량번호를 입력하지 못했습니다. 직접 입력해 주세요.', 'warn');
-        }
-      });
-    });
+    renderPlateCandidates(ui, Array.isArray(result.plateCandidates) ? result.plateCandidates : [], active, gen);
 
     if (Array.isArray(result.attachOnlyFiles) && result.attachOnlyFiles.length > 0) {
       addMessage(ui, ATTACH_ONLY_MESSAGE, 'info');
@@ -604,6 +772,8 @@
 
   function unmount(removeHost) {
     dropGeneration += 1;
+    activePlateRequest = null;
+    cancelPendingInfer();
     if (state.abort) {
       try {
         state.abort.abort();

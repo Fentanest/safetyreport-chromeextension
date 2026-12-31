@@ -55,7 +55,7 @@ test('release build follows VERSION, includes cloud config, and replaces ZIP wit
   });
   try {
     const files = (await readdir('.')).filter(name => /\.(json|js|css|html|png)$/.test(name));
-    for (const path of [...files, 'src', 'scripts', 'icons', 'assets', 'contracts']) {
+    for (const path of [...files, 'src', 'scripts', 'icons', 'assets', 'contracts', 'models']) {
       await cp(path, join(dir, path), { recursive: true });
     }
     await symlink(resolve('node_modules'), join(dir, 'node_modules'), 'dir');
@@ -107,16 +107,41 @@ test('release build follows VERSION, includes cloud config, and replaces ZIP wit
       matches: sites,
     });
     assert.deepEqual(packaged.web_accessible_resources[1], {
-      resources: ['infer.html', 'infer.js'],
+      resources: [
+        'infer.html',
+        'infer.js',
+        'ort/ort-wasm-simd-threaded.wasm',
+        'ort/ort-wasm-simd-threaded.mjs',
+        'models/plate_det_r3_int8.onnx',
+        'models/plate_rec_hd_r5_int8.onnx',
+      ],
       matches: sites,
       use_dynamic_url: true,
     });
-    for (const name of ['autofill-ui.js', 'page-bridge.js', 'infer.html', 'infer.js']) {
+    for (const name of [
+      'autofill-ui.js',
+      'page-bridge.js',
+      'infer.html',
+      'infer.js',
+      'ort/ort-wasm-simd-threaded.wasm',
+      'ort/ort-wasm-simd-threaded.mjs',
+      'models/plate_det_r3_int8.onnx',
+      'models/plate_rec_hd_r5_int8.onnx',
+    ]) {
       assert.ok(entries.includes(name), `missing ${name}`);
     }
+    for (const name of entries) {
+      for (const forbidden of ['jsep', 'webgpu', 'asyncify', 'jspi', '.map']) {
+        assert.equal(name.includes(forbidden), false, `forbidden build artifact in ZIP: ${name} (${forbidden})`);
+      }
+    }
     const inferBundle = await readFile(join(dir, 'build/infer.js'), 'utf8');
-    for (const token of ['chrome.', 'localStorage', 'sessionStorage', 'indexedDB', 'fetch(', 'XMLHttpRequest']) {
+    for (const token of ['chrome.', 'localStorage', 'sessionStorage', 'indexedDB', 'document.cookie', 'XMLHttpRequest']) {
       assert.equal(inferBundle.includes(token), false, `infer.js must not contain ${token}`);
+    }
+    if (inferBundle.includes('fetch(')) {
+      assert.ok(inferBundle.includes('EXTERNAL_NETWORK_BLOCKED'), 'infer.js fetch must keep the external network block guard');
+      assert.ok(inferBundle.includes('chrome-extension:'), 'infer.js fetch must keep the extension-origin guard');
     }
     // v1.4.0: 4종 공식 아이콘 세트 + 루트 사본이 ZIP에 모두 들어가고 매니페스트에 32px가 등록된다.
     for (const name of ['icon.png', 'icons/icon16.png', 'icons/icon32.png', 'icons/icon48.png', 'icons/icon128.png']) {
