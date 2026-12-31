@@ -14,6 +14,8 @@ const out = resolve('build');
 await rm(out, { recursive: true, force: true });
 await mkdir(resolve(out, 'icons'), { recursive: true });
 await mkdir(resolve(out, 'assets'), { recursive: true });
+await mkdir(resolve(out, 'ort'), { recursive: true });
+await mkdir(resolve(out, 'models'), { recursive: true });
 const manifest = JSON.parse(await readFile('manifest.json', 'utf8'));
 manifest.version = version;
 manifest.host_permissions = url ? [`${url}/*`] : [];
@@ -31,6 +33,13 @@ for (const file of ['popup.html','popup.css','popup.js','options.html','options.
 }
 for (const file of ['icon16.png','icon32.png','icon48.png','icon128.png']) await copyFile(`icons/${file}`, resolve(out, 'icons', file));
 await copyFile('assets/kakao_login_kr_medium.svg', resolve(out, 'assets', 'kakao_login_kr_medium.svg'));
+// ORT 웹 런타임은 스레드 SIMD 두 파일만 복사한다(WebGPU·jsep·asyncify·jspi·map 금지).
+for (const file of ['ort-wasm-simd-threaded.wasm', 'ort-wasm-simd-threaded.mjs']) {
+  await copyFile(resolve('node_modules', 'onnxruntime-web', 'dist', file), resolve(out, 'ort', file));
+}
+for (const file of ['plate_det_r3_int8.onnx', 'plate_rec_hd_r5_int8.onnx']) {
+  await copyFile(resolve('models', file), resolve(out, 'models', file));
+}
 await build({ entryPoints: ['src/background.js'], bundle: true, format: 'esm', platform: 'browser',
   target: 'chrome120', outfile: resolve(out, 'background.js'), legalComments: 'none',
   define: { __SUPABASE_URL__: JSON.stringify(url), __SUPABASE_KEY__: JSON.stringify(key) } });
@@ -42,5 +51,6 @@ await build({
   target: 'chrome120',
   outfile: resolve(out, 'infer.js'),
   legalComments: 'none',
+  conditions: ['onnxruntime-web-use-extern-wasm'],
 });
 console.log(`Extension built: ${out} (${url ? 'configured' : 'unconfigured; set public build variables before release'})`);

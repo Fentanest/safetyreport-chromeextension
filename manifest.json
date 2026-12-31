@@ -79,7 +79,11 @@
     {
       "resources": [
         "infer.html",
-        "infer.js"
+        "infer.js",
+        "ort/ort-wasm-simd-threaded.wasm",
+        "ort/ort-wasm-simd-threaded.mjs",
+        "models/plate_det_r3_int8.onnx",
+        "models/plate_rec_hd_r5_int8.onnx"
       ],
       "matches": [
         "http://www.safetyreport.go.kr/*",

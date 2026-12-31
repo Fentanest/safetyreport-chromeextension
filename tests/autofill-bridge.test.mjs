@@ -803,3 +803,258 @@ test('cut and plate candidate chips apply their values and attach-only notice is
     await page.close();
   }
 });
+
+async function installStreamingAnalyze(page, options = {}) {
+  await page.evaluate(opts => {
+    window.__mockConfig.readerDelayMs = 0;
+    window.__mockConfig.writeDatetimeOnLoad = false;
+    window.__mockConfig.siteLocation = null;
+    window.__plateResolve = null;
+    window.__plateMode = opts.mode || 'deferred';
+    let calls = 0;
+    window.__srAutofillAnalyzeOverride = async () => {
+      calls += 1;
+      const stageResult = {
+        schemaVersion: 1,
+        files: [],
+        datetime: { dateDots: '2026. 12. 20.', hh: '10', mm: '30' },
+        location: { lat: 37.5665, lon: 126.9780 },
+        plateCandidates: [],
+        cutCandidates: [],
+        attachOnlyFiles: [],
+      };
+      const platesPromise = new Promise(resolve => { window.__plateResolve = resolve; });
+      if (opts.secondDrop && calls >= 2) {
+        return {
+          schemaVersion: 1,
+          files: [],
+          datetime: { dateDots: '2026. 02. 02.', hh: '02', mm: '02' },
+          location: null,
+          plateCandidates: [],
+          cutCandidates: [],
+          attachOnlyFiles: [],
+        };
+      }
+      return { ok: true, result: stageResult, platesPending: true, platesPromise };
+    };
+  }, options);
+}
+
+test('streaming stage 1: applies datetime and location immediately while plate search stays pending without touching VHRNO', async () => {
+  const page = await openMock();
+  try {
+    await loadBridgeAndUi(page);
+    await waitForCard(page);
+    await installStreamingAnalyze(page);
+    await selectFiles(page, [makeSpecs()[0]]);
+    await waitForCardText(page, '촬영 시각 적용됨: 2026. 12. 20. 10:30');
+    await waitForCardText(page, '사진에 저장된 위치 적용됨');
+    await waitForCardText(page, '차량번호 찾는 중...');
+    const state = await page.evaluate(() => {
+      const shadowRoot = document.getElementById('sr-autofill-card-host').shadowRoot;
+      const status = shadowRoot.querySelector('[data-role="plate-status"]');
+      const form = {
+        develDate: document.getElementById('DEVEL_DATE').value,
+        develHH: document.getElementById('DEVEL_TIME_HH').value,
+        develMM: document.getElementById('DEVEL_TIME_MM').value,
+        vhrno: document.getElementById('VHRNO').value,
+      };
+      return {
+        statusText: status ? status.textContent : null,
+        form,
+        injected: window.__injectedFiles.length,
+        clicks: window.__clickOnePlaceCalls,
+      };
+    });
+    assert.equal(state.statusText, '차량번호 찾는 중...');
+    assert.equal(state.form.develDate, '2026. 12. 20.');
+    assert.equal(state.form.develHH, '10');
+    assert.equal(state.form.develMM, '30');
+    assert.equal(state.form.vhrno, '');
+    assert.equal(state.injected, 1);
+    assert.deepEqual(state.clicks, [{ lat: 37.5665, lon: 126.9780 }]);
+  } finally {
+    await page.close();
+  }
+});
+
+test('streaming stage 2: replaces pending status with clickable percent chip and fills VHRNO only after click', async () => {
+  const page = await openMock();
+  try {
+    await loadBridgeAndUi(page);
+    await waitForCard(page);
+    await installStreamingAnalyze(page);
+    await page.evaluate(() => {
+      window.__vhrEvents = [];
+      const input = document.getElementById('VHRNO');
+      input.addEventListener('input', () => window.__vhrEvents.push('input'));
+      input.addEventListener('change', () => window.__vhrEvents.push('change'));
+    });
+    await selectFiles(page, [makeSpecs()[0]]);
+    await waitForCardText(page, '차량번호 찾는 중...');
+    await page.evaluate(() => {
+      window.__plateResolve({
+        ok: true,
+        plateCandidates: [{
+          plate: '123가4568',
+          confidence: 0.96,
+          percent: 96,
+          matchedPhotos: 1,
+          detScore: 0.9,
+          is2Line: false,
+          fileIndices: [0],
+        }],
+      });
+    });
+    await waitForCardText(page, '123가4568 · 96%');
+    await waitForCardText(page, '차량번호 후보를 누르면 입력됩니다.');
+    const beforeClick = await page.evaluate(() => {
+      const shadowRoot = document.getElementById('sr-autofill-card-host').shadowRoot;
+      return {
+        status: shadowRoot.querySelector('[data-role="plate-status"]'),
+        text: shadowRoot.textContent,
+        vhrno: document.getElementById('VHRNO').value,
+      };
+    });
+    assert.equal(beforeClick.status, null);
+    assert.equal(beforeClick.text.includes('차량번호 찾는 중...'), false);
+    assert.equal(beforeClick.vhrno, '');
+    await clickCardButton(page, '123가4568 · 96%');
+    await waitForCardText(page, '차량번호를 입력했습니다: 123가4568');
+    await page.waitForFunction(() => document.getElementById('VHRNO').value === '123가4568');
+    const afterClick = await page.evaluate(() => ({
+      vhrno: document.getElementById('VHRNO').value,
+      events: window.__vhrEvents,
+    }));
+    assert.equal(afterClick.vhrno, '123가4568');
+    assert.ok(afterClick.events.includes('input'));
+    assert.ok(afterClick.events.includes('change'));
+  } finally {
+    await page.close();
+  }
+});
+
+test('stale plate result from an earlier drop is discarded after a new photo is dropped', async () => {
+  const page = await openMock();
+  try {
+    await loadBridgeAndUi(page);
+    await waitForCard(page);
+    await installStreamingAnalyze(page, { secondDrop: true });
+    const specs = makeSpecs();
+    await selectFiles(page, [{ ...specs[0], name: 'first.jpg' }]);
+    await waitForCardText(page, '차량번호 찾는 중...');
+    const firstResolve = await page.evaluate(() => typeof window.__plateResolve === 'function');
+    assert.equal(firstResolve, true);
+    await selectFiles(page, [{ ...specs[1], name: 'second.jpg' }]);
+    await waitForCardText(page, '촬영 시각 적용됨: 2026. 02. 02. 02:02');
+    await page.evaluate(() => {
+      window.__plateResolve({
+        ok: true,
+        plateCandidates: [{ plate: '11가1111', percent: 90 }],
+      });
+    });
+    await page.waitForTimeout(300);
+    const state = await page.evaluate(() => {
+      const shadowRoot = document.getElementById('sr-autofill-card-host').shadowRoot;
+      return {
+        text: shadowRoot.textContent,
+        vhrno: document.getElementById('VHRNO').value,
+        injectedNames: window.__injectedFiles.map(file => file.name),
+        develDate: document.getElementById('DEVEL_DATE').value,
+      };
+    });
+    assert.equal(state.text.includes('11가1111'), false);
+    assert.equal(state.text.includes('차량번호 찾는 중...'), false);
+    assert.equal(state.vhrno, '');
+    assert.deepEqual(state.injectedNames, ['first.jpg', 'second.jpg']);
+    assert.equal(state.develDate, '2026. 02. 02.');
+  } finally {
+    await page.close();
+  }
+});
+
+test('plate chip click keeps VHRNO empty and warns when no-vehicle checkbox is checked', async () => {
+  const page = await openMock();
+  try {
+    await loadBridgeAndUi(page);
+    await waitForCard(page);
+    await installStreamingAnalyze(page);
+    await page.locator('#chkNoVhrNo').check();
+    await selectFiles(page, [makeSpecs()[0]]);
+    await waitForCardText(page, '차량번호 찾는 중...');
+    await page.evaluate(() => {
+      window.__plateResolve({
+        ok: true,
+        plateCandidates: [{ plate: '123가4568', confidence: 0.96 }],
+      });
+    });
+    await waitForCardText(page, '123가4568 · 96%');
+    await clickCardButton(page, '123가4568 · 96%');
+    await waitForCardText(page, NO_VEHICLE_MESSAGE);
+    const state = await page.evaluate(() => ({
+      vhrno: document.getElementById('VHRNO').value,
+      checked: document.getElementById('chkNoVhrNo').checked,
+    }));
+    assert.equal(state.vhrno, '');
+    assert.equal(state.checked, true);
+  } finally {
+    await page.close();
+  }
+});
+
+test('empty or failed stage 2 removes only the searching status and keeps earlier results', async () => {
+  for (const payload of [
+    { ok: true, plateCandidates: [] },
+    { ok: false, plateCandidates: [] },
+  ]) {
+    const page = await openMock();
+    try {
+      await loadBridgeAndUi(page);
+      await waitForCard(page);
+      await installStreamingAnalyze(page);
+      await selectFiles(page, [makeSpecs()[0]]);
+      await waitForCardText(page, '촬영 시각 적용됨: 2026. 12. 20. 10:30');
+      await waitForCardText(page, '사진에 저장된 위치 적용됨');
+      await waitForCardText(page, '차량번호 찾는 중...');
+      await page.evaluate(value => { window.__plateResolve(value); }, payload);
+      await page.waitForFunction(() => {
+        const shadowRoot = document.getElementById('sr-autofill-card-host').shadowRoot;
+        return !shadowRoot.querySelector('[data-role="plate-status"]');
+      }, null, { timeout: 3000 });
+      const state = await page.evaluate(() => {
+        const shadowRoot = document.getElementById('sr-autofill-card-host').shadowRoot;
+        return {
+          text: shadowRoot.textContent,
+          buttons: Array.from(shadowRoot.querySelectorAll('[data-role="chips"] button')).map(button => button.textContent),
+          vhrno: document.getElementById('VHRNO').value,
+        };
+      });
+      assert.equal(state.text.includes('차량번호 찾는 중...'), false);
+      assert.equal(state.text.includes('촬영 시각 적용됨: 2026. 12. 20. 10:30'), true);
+      assert.equal(state.text.includes('사진에 저장된 위치 적용됨'), true);
+      assert.equal(state.text.includes('사진을 자동으로 첨부하지 못했습니다'), false);
+      assert.deepEqual(state.buttons, []);
+      assert.equal(state.vhrno, '');
+    } finally {
+      await page.close();
+    }
+  }
+});
+
+test('card UI wording avoids banned technical terms', async () => {
+  const ui = readFileSync('autofill-ui.js', 'utf8');
+  for (const token of ['EXIF', 'OSD', 'ONNX', 'WASM', 'OCR', 'PC']) {
+    assert.equal(ui.includes(token), false, `autofill-ui.js must not contain ${token}`);
+  }
+  const page = await openMock();
+  try {
+    await loadBridgeAndUi(page);
+    await waitForCard(page);
+    const text = await cardText(page);
+    for (const token of ['EXIF', 'OSD', 'ONNX', 'WASM', 'OCR', 'PC']) {
+      assert.equal(text.includes(token), false, `card text must not contain ${token}`);
+    }
+  } finally {
+    await page.close();
+  }
+});

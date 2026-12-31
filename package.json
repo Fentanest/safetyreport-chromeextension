@@ -10,7 +10,8 @@
     "test:popup-ipc": "node scripts/check-popup-background-ipc.mjs"
   },
   "dependencies": {
-    "@supabase/supabase-js": "2.117.1"
+    "@supabase/supabase-js": "2.117.1",
+    "onnxruntime-web": "1.31.1"
   },
   "devDependencies": {
     "esbuild": "0.28.2",
