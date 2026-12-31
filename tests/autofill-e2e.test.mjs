@@ -285,6 +285,17 @@ async function closedShadowText(cdp, hostId) {
   return result.result.value || '';
 }
 
+async function waitForShadowTextGone(page, cdp, hostId, unexpected, timeout = 10000) {
+  const deadline = Date.now() + timeout;
+  let last = '';
+  while (Date.now() < deadline) {
+    last = await closedShadowText(cdp, hostId);
+    if (!last.includes(unexpected)) return last;
+    await page.waitForTimeout(50);
+  }
+  throw new Error(`shadow text still present: ${unexpected}; got: ${last}`);
+}
+
 async function waitForShadowText(page, cdp, hostId, expected, timeout = 8000) {
   const deadline = Date.now() + timeout;
   let last = '';
@@ -627,7 +638,9 @@ test('real ORT WASM full stack: external requests zero, stage 1 immediate, real 
       'ort/ort-wasm-simd-threaded.wasm',
       'ort/ort-wasm-simd-threaded.mjs',
       'models/plate_det_r3_int8.onnx',
-      'models/plate_rec_hd_r5_int8.onnx',
+      'models/plate_rec_hd_v6b_int8.onnx',
+      'models/moto_rec_v2_int8.onnx',
+      'models/moto_config.json',
     ]) {
       assert.ok(existsSync(join(extensionDir, name)), `unpacked build missing ${name}`);
     }
@@ -780,11 +793,257 @@ test('real ORT WASM full stack: external requests zero, stage 1 immediate, real 
       }
       assert.ok(requests.some(url => url.startsWith(`chrome-extension://${extId}/ort/ort-wasm-simd-threaded`)), 'real ORT wasm/mjs must load');
       assert.ok(requests.some(url => url.startsWith(`chrome-extension://${extId}/models/plate_det_r3_int8.onnx`)), 'real detector model must load');
-      assert.ok(requests.some(url => url.startsWith(`chrome-extension://${extId}/models/plate_rec_hd_r5_int8.onnx`)), 'real recognizer model must load');
+      assert.ok(requests.some(url => url.startsWith(`chrome-extension://${extId}/models/plate_rec_hd_v6b_int8.onnx`)), 'real v6b recognizer model must load');
+      assert.equal(requests.some(url => url.includes('/models/moto_rec_v2_int8.onnx')), false, 'two-wheel recognizer model must not load for one-line car plate');
       assert.deepEqual(errors, [], `page errors: ${JSON.stringify(errors)}`);
     } finally {
       await cdp.detach();
       await page.close();
+    }
+  } finally {
+    if (context) await context.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+const MOTO_SCENE_SCRIPT = async (spec) => {
+  await document.fonts.ready;
+  const canvas = document.createElement('canvas');
+  canvas.width = 1280;
+  canvas.height = 720;
+  const ctx = canvas.getContext('2d');
+  const rounded = (x, y, w, h, r) => {
+    ctx.beginPath();
+    ctx.moveTo(x + r, y);
+    ctx.lineTo(x + w - r, y);
+    ctx.quadraticCurveTo(x + w, y, x + w, y + r);
+    ctx.lineTo(x + w, y + h - r);
+    ctx.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
+    ctx.lineTo(x + r, y + h);
+    ctx.quadraticCurveTo(x, y + h, x, y + h - r);
+    ctx.lineTo(x, y + r);
+    ctx.quadraticCurveTo(x, y, x + r, y);
+    ctx.closePath();
+  };
+  const bg = ctx.createLinearGradient(0, 0, 0, 720);
+  bg.addColorStop(0, '#4a4f55');
+  bg.addColorStop(0.55, '#33373c');
+  bg.addColorStop(1, '#1b1e22');
+  ctx.fillStyle = bg;
+  ctx.fillRect(0, 0, 1280, 720);
+  ctx.fillStyle = '#23272c';
+  rounded(330, 150, 620, 440, 90);
+  ctx.fill();
+  ctx.fillStyle = '#16191d';
+  rounded(400, 190, 480, 150, 50);
+  ctx.fill();
+  ctx.fillStyle = '#8f1b20';
+  rounded(540, 168, 200, 42, 16);
+  ctx.fill();
+  const { x, y, w, h, r = 18, border = 8 } = spec.plate;
+  ctx.fillStyle = 'rgba(0, 0, 0, 0.45)';
+  rounded(x - 4, y + 6, w + 8, h + 4, r);
+  ctx.fill();
+  ctx.fillStyle = '#f7f7f3';
+  rounded(x, y, w, h, r);
+  ctx.fill();
+  ctx.lineWidth = border;
+  ctx.strokeStyle = spec.borderColor || '#111111';
+  rounded(x + border / 2, y + border / 2, w - border, h - border, r - border / 2);
+  ctx.stroke();
+  ctx.fillStyle = spec.textColor || '#0a0a0a';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.font = `800 ${spec.topSize || 72}px "Noto Sans CJK KR", "Noto Sans KR", sans-serif`;
+  ctx.fillText(spec.top, x + w / 2, y + h * 0.29);
+  ctx.font = `800 ${spec.bottomSize || 80}px "Noto Sans CJK KR", "Noto Sans KR", sans-serif`;
+  ctx.fillText(spec.bottom, x + w / 2, y + h * 0.71);
+  return canvas.toDataURL('image/jpeg', 0.95).split(',')[1];
+};
+
+test('real ORT WASM full stack: two-wheel new 1너84040 and old 서울강남바1234 plates use moto_rec_v2 config and click-only apply', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'sr-moto-e2e-'));
+  let context = null;
+  try {
+    for (const name of await readdir(root)) {
+      if (['node_modules', '.git', 'build', 'artifacts'].includes(name)) continue;
+      await cp(join(root, name), join(dir, name), { recursive: true });
+    }
+    await symlink(join(root, 'node_modules'), join(dir, 'node_modules'), 'dir');
+    execFileSync(process.execPath, ['scripts/build.mjs'], {
+      cwd: dir,
+      env: {
+        ...process.env,
+        SR_SUPABASE_URL: 'https://example.supabase.co',
+        SR_SUPABASE_PUBLISHABLE_KEY: 'sb_publishable_example_ci_key',
+      },
+      stdio: 'pipe',
+    });
+    const extensionDir = join(dir, 'build');
+    for (const name of [
+      'manifest.json',
+      'infer.html',
+      'infer.js',
+      'ort/ort-wasm-simd-threaded.wasm',
+      'ort/ort-wasm-simd-threaded.mjs',
+      'models/plate_det_r3_int8.onnx',
+      'models/moto_rec_v2_int8.onnx',
+      'models/moto_config.json',
+    ]) {
+      assert.ok(existsSync(join(extensionDir, name)), `unpacked build missing ${name}`);
+    }
+
+    const scenarios = [
+      {
+        name: '2026 new two-wheel plate',
+        plate: '1너84040',
+        params: {
+          top: '1너8',
+          bottom: '4040',
+          plate: { x: 480, y: 272, w: 320, h: 175 },
+        },
+      },
+      {
+        name: 'old two-line sigungu two-wheel plate',
+        plate: '서울강남바1234',
+        params: {
+          top: '서울 강남',
+          bottom: '바 1234',
+          borderColor: '#1d4e89',
+          textColor: '#1d4e89',
+          topSize: 50,
+          bottomSize: 68,
+          plate: { x: 480, y: 272, w: 320, h: 175 },
+        },
+      },
+    ];
+
+    for (let index = 0; index < scenarios.length; index++) {
+      const scenario = scenarios[index];
+      const profileDir = await mkdtemp(join(dir, `profile-${index}-`));
+      context = await chromium.launchPersistentContext(profileDir, {
+        executablePath: findChromiumExecutable(),
+        headless: true,
+        viewport: { width: 1280, height: 1400 },
+        args: ['--no-sandbox', `--disable-extensions-except=${extensionDir}`, `--load-extension=${extensionDir}`],
+      });
+      const registered = context.waitForEvent('serviceworker');
+      registered.catch(() => {});
+      if (!context.serviceWorkers()[0]) await Promise.race([registered, new Promise(resolve => setTimeout(resolve, 3000))]);
+
+      const generatorPage = await context.newPage();
+      let canvasJpegBase64 = '';
+      try {
+        await generatorPage.goto('about:blank');
+        canvasJpegBase64 = await generatorPage.evaluate(`(${MOTO_SCENE_SCRIPT})(${JSON.stringify(scenario.params)})`);
+      } finally {
+        await generatorPage.close();
+      }
+      assert.ok(canvasJpegBase64 && canvasJpegBase64.length > 1000, `${scenario.name}: canvas JPEG must not be empty`);
+      const canvasJpeg = Buffer.from(canvasJpegBase64, 'base64');
+      const exifTemplate = makeCameraJpegBytes();
+      const app1Segment = exifTemplate.subarray(2, exifTemplate.length - 2);
+      assert.equal(app1Segment[0], 0xFF);
+      assert.equal(app1Segment[1], 0xE1);
+      const sceneJpeg = Buffer.concat([canvasJpeg.subarray(0, 2), app1Segment, canvasJpeg.subarray(2)]);
+      const photoPath = join(dir, `moto-scene-${index}.jpg`);
+      const lastModifiedDate = new Date(2020, 0, 2, 3, 4, 5);
+      await writeFile(photoPath, sceneJpeg);
+      await utimes(photoPath, lastModifiedDate, lastModifiedDate);
+
+      const requests = [];
+      context.on('request', request => requests.push(request.url()));
+      await context.route('https://www.safetyreport.go.kr/**', route => {
+        if (route.request().resourceType() === 'document') {
+          return route.fulfill({ status: 200, contentType: 'text/html; charset=utf-8', body: MOCK_HTML });
+        }
+        return route.fulfill({ status: 204, body: '' });
+      });
+
+      const page = await context.newPage();
+      const errors = [];
+      page.on('pageerror', error => errors.push(`pageerror: ${error.message}`));
+      page.on('console', message => {
+        if (message.type() === 'error') errors.push(`console: ${message.text()}`);
+      });
+      const cdp = await context.newCDPSession(page);
+      try {
+        await page.goto('https://www.safetyreport.go.kr/#safereport/safereport3', { waitUntil: 'domcontentloaded' });
+        await page.waitForSelector('#sr-autofill-card-host', { state: 'attached', timeout: 10000 });
+        await page.waitForFunction(() => window.__srAutofillBridgeV1Active === true, null, { timeout: 5000 });
+        await page.evaluate(() => {
+          window.__vhrnoEvents = { input: 0, change: 0 };
+          const input = document.getElementById('VHRNO');
+          input.addEventListener('input', () => { window.__vhrnoEvents.input += 1; });
+          input.addEventListener('change', () => { window.__vhrnoEvents.change += 1; });
+        });
+
+        const inputNode = await findClosedShadowInput(cdp, 'sr-autofill-card-host');
+        await cdp.send('DOM.setFileInputFiles', { files: [photoPath], nodeId: inputNode.nodeId });
+        const remoteInput = await cdp.send('DOM.resolveNode', { nodeId: inputNode.nodeId });
+        await cdp.send('Runtime.callFunctionOn', {
+          objectId: remoteInput.object.objectId,
+          functionDeclaration: 'function(){ if (this.files && this.files.length) this.dispatchEvent(new Event("change", { bubbles: true })); }',
+          returnByValue: true,
+        });
+
+        await waitForShadowText(page, cdp, 'sr-autofill-card-host', '촬영 시각 적용됨: 2026. 11. 15. 08:35', 15000);
+        await waitForShadowText(page, cdp, 'sr-autofill-card-host', '사진에 저장된 위치 적용됨', 15000);
+        assert.equal(await page.locator('#VHRNO').inputValue(), '', `${scenario.name}: plate must stay empty before chip is shown`);
+
+        await waitForShadowText(page, cdp, 'sr-autofill-card-host', `${scenario.plate} · `, 90000);
+        await waitForShadowTextGone(page, cdp, 'sr-autofill-card-host', '차량번호 찾는 중...', 10000);
+        const cardAfterPlates = await closedShadowText(cdp, 'sr-autofill-card-host');
+        const chipMatch = cardAfterPlates.match(new RegExp(`${scenario.plate} · (\\d+)%`));
+        assert.ok(chipMatch, `${scenario.name}: plate chip label missing: ${cardAfterPlates}`);
+        const percent = Number(chipMatch[1]);
+        assert.ok(Number.isInteger(percent) && percent >= 1 && percent <= 100, `${scenario.name}: percent=${chipMatch[1]}`);
+        assert.equal(cardAfterPlates.includes('차량번호 찾는 중...'), false, `${scenario.name}: searching text must disappear`);
+        assert.equal(await page.locator('#VHRNO').inputValue(), '', `${scenario.name}: plate must never be auto-filled before click`);
+
+        const chipLabel = `${scenario.plate} · ${percent}%`;
+        await clickClosedShadowButton(cdp, 'sr-autofill-card-host', chipLabel);
+        await waitForShadowText(page, cdp, 'sr-autofill-card-host', `차량번호를 입력했습니다: ${scenario.plate}`, 10000);
+        await page.waitForFunction(plate => document.getElementById('VHRNO').value === plate, scenario.plate, { timeout: 5000 });
+        const afterClick = await page.evaluate(() => ({
+          vhrno: document.getElementById('VHRNO').value,
+          events: window.__vhrnoEvents,
+        }));
+        assert.equal(afterClick.vhrno, scenario.plate, `${scenario.name}: clicked plate value`);
+        assert.ok(afterClick.events.input >= 1, `${scenario.name}: input events=${afterClick.events.input}`);
+        assert.ok(afterClick.events.change >= 1, `${scenario.name}: change events=${afterClick.events.change}`);
+
+        const iframeSrc = await page.evaluate(() => Array.from(document.querySelectorAll('iframe'))
+          .map(frame => frame.src)
+          .find(src => src.startsWith('chrome-extension://') && src.includes('infer.html')) || '');
+        assert.ok(iframeSrc, `${scenario.name}: hidden infer iframe must exist`);
+        const serviceWorkerUrl = context.serviceWorkers()
+          .map(worker => worker.url())
+          .find(url => /^chrome-extension:\/\/[a-p]{32}\//.test(url)) || '';
+        const extensionHosts = requests
+          .map(url => url.match(/^chrome-extension:\/\/([^/]+)\//)?.[1])
+          .filter(Boolean);
+        const extId = serviceWorkerUrl
+          ? new URL(serviceWorkerUrl).host
+          : extensionHosts.find(host => /^[a-p]{32}$/.test(host)) || '';
+        assert.match(extId, /^[a-p]{32}$/, `${scenario.name}: extension id unavailable: ${extId}`);
+        const externalHttp = requests.filter(url => /^https?:\/\//.test(url) && !url.startsWith('https://www.safetyreport.go.kr/'));
+        assert.deepEqual(externalHttp, [], `${scenario.name}: external HTTP requests must be zero: ${JSON.stringify(externalHttp)}`);
+        for (const url of requests) {
+          if (url.startsWith('https://www.safetyreport.go.kr/')) continue;
+          assert.ok(url.startsWith(`chrome-extension://${extId}/`), `${scenario.name}: unexpected request: ${url} (extId=${extId}, iframeSrc=${iframeSrc})`);
+        }
+        assert.ok(requests.some(url => url.startsWith(`chrome-extension://${extId}/ort/ort-wasm-simd-threaded`)), `${scenario.name}: real ORT wasm/mjs must load`);
+        assert.ok(requests.some(url => url.startsWith(`chrome-extension://${extId}/models/plate_det_r3_int8.onnx`)), `${scenario.name}: real detector model must load`);
+        assert.ok(requests.some(url => url.startsWith(`chrome-extension://${extId}/models/moto_config.json`)), `${scenario.name}: real moto config must load`);
+        assert.ok(requests.some(url => url.startsWith(`chrome-extension://${extId}/models/moto_rec_v2_int8.onnx`)), `${scenario.name}: real moto recognizer model must load`);
+        assert.deepEqual(errors, [], `${scenario.name}: page errors: ${JSON.stringify(errors)}`);
+      } finally {
+        await cdp.detach();
+        await page.close();
+        await context.close();
+        context = null;
+      }
     }
   } finally {
     if (context) await context.close();
