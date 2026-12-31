@@ -1,5 +1,9 @@
 // 숨김 화면에서 사진 정보만 분석해 돌려주는 진입점입니다.
 import { analyzeFiles } from './inferCore.js';
+import { installSameOriginFetchGuard } from './ortRuntime.js';
+import { detectAndRecognizePlates } from './platePipeline.js';
+
+installSameOriginFetchGuard();
 
 const ALLOWED_ORIGIN = /^https?:\/\/(?:www\.)?safetyreport\.go\.kr$/;
 
@@ -13,6 +17,7 @@ const MINIMAL_MODULE = new Uint8Array([
 ]);
 
 let cachedWasmReady = null;
+let latestAnalyzeSeq = 0;
 
 async function verifyWasmSupport() {
   if (cachedWasmReady !== null) return cachedWasmReady;
@@ -39,11 +44,54 @@ window.addEventListener('message', async event => {
 
   if (data?.type === 'SR_INFER_ANALYZE') {
     if (!Array.isArray(data.files)) return;
+    const requestId = data.requestId;
+    const generation = data.generation ?? null;
+    const seq = ++latestAnalyzeSeq;
     try {
       const result = await analyzeFiles(data.files);
-      source.postMessage({ type: 'SR_INFER_RESULT', requestId: data.requestId, ok: true, result }, event.origin);
+      const hasLikelyImages = result.files.some(file => file.supported !== false);
+      source.postMessage({
+        type: 'SR_INFER_RESULT',
+        requestId,
+        generation,
+        ok: true,
+        platesPending: hasLikelyImages,
+        result,
+      }, event.origin);
+
+      if (hasLikelyImages) {
+        void detectAndRecognizePlates(data.files, {
+          shouldAbort: () => seq !== latestAnalyzeSeq,
+        }).then(plateCandidates => {
+          if (seq !== latestAnalyzeSeq) return;
+          source.postMessage({
+            type: 'SR_INFER_PLATES_RESULT',
+            requestId,
+            generation,
+            ok: true,
+            plateCandidates,
+          }, event.origin);
+        }).catch(() => {
+          if (seq !== latestAnalyzeSeq) return;
+          source.postMessage({
+            type: 'SR_INFER_PLATES_RESULT',
+            requestId,
+            generation,
+            ok: false,
+            errorCode: 'PLATE_INFER_FAILED',
+            plateCandidates: [],
+          }, event.origin);
+        });
+      }
     } catch {
-      source.postMessage({ type: 'SR_INFER_RESULT', requestId: data.requestId, ok: false, errorCode: 'ANALYZE_FAILED' }, event.origin);
+      source.postMessage({
+        type: 'SR_INFER_RESULT',
+        requestId,
+        generation,
+        ok: false,
+        errorCode: 'ANALYZE_FAILED',
+        platesPending: false,
+      }, event.origin);
     }
   }
 });
