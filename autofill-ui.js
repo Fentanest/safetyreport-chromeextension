@@ -36,6 +36,7 @@
     return {
       initialDatetime: null,
       lastKnownDatetime: null,
+      initialLocation: null,
       appliedLocation: null,
       userEditedDatetime: false,
       userEditedLocation: false,
@@ -244,10 +245,6 @@
     return 2 * radius * Math.asin(Math.min(1, Math.sqrt(a)));
   }
 
-  function hasLocationValue(loc) {
-    return (loc.add1 && loc.add1.trim() !== '') || loc.lat !== null || loc.lon !== null;
-  }
-
   function computeUserFlags(snapshot) {
     const currentDatetime = datetimeSnapshot(snapshot);
     let userEditedDatetime = state.userEditedDatetime;
@@ -257,16 +254,17 @@
     const currentLocation = locationSnapshot(snapshot);
     let userEditedLocation = state.userEditedLocation;
     if (!userEditedLocation) {
-      if (!hasLocationValue(currentLocation)) {
-        userEditedLocation = false;
-      } else if (!state.appliedLocation) {
-        userEditedLocation = true;
-      } else if (currentLocation.lat !== null && currentLocation.lon !== null) {
-        if (haversineMeters(currentLocation.lat, currentLocation.lon, state.appliedLocation.lat, state.appliedLocation.lon) > 100) {
+      if (currentLocation.lat !== null && currentLocation.lon !== null) {
+        if (!state.appliedLocation
+          || haversineMeters(currentLocation.lat, currentLocation.lon, state.appliedLocation.lat, state.appliedLocation.lon) > 100) {
           userEditedLocation = true;
         }
       } else {
-        userEditedLocation = true;
+        const currentAdd1 = currentLocation.add1.trim();
+        const initialAdd1 = (state.initialLocation?.add1 || '').trim();
+        if (currentAdd1 !== '' && currentAdd1 !== initialAdd1) {
+          userEditedLocation = true;
+        }
       }
     }
     return { userEditedDatetime, userEditedLocation };
@@ -597,7 +595,9 @@
     const snapshot = answer.snapshot || {};
     mountState.initialDatetime = datetimeSnapshot(snapshot);
     mountState.lastKnownDatetime = datetimeSnapshot(snapshot);
-    if (hasLocationValue(locationSnapshot(snapshot))) {
+    const initialLocation = locationSnapshot(snapshot);
+    mountState.initialLocation = initialLocation;
+    if (initialLocation.lat !== null && initialLocation.lon !== null) {
       mountState.userEditedLocation = true;
     }
   }

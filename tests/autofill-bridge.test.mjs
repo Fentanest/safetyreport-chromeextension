@@ -556,6 +556,60 @@ test('user specified location is protected and moves only after the location pro
   }
 });
 
+test('site default address without coordinates allows automatic location, but a user changed address is protected', async () => {
+  const defaultAddress = '서울특별시 종로구 사직로 161';
+  const page = await openMock();
+  try {
+    await page.evaluate(value => {
+      document.getElementById('add1').value = value;
+    }, defaultAddress);
+    await loadBridgeAndUi(page);
+    await waitForCard(page);
+    await page.evaluate(() => {
+      window.__mockConfig.readerDelayMs = 0;
+      window.__mockConfig.writeDatetimeOnLoad = false;
+      window.__mockConfig.siteLocation = null;
+    });
+    await setAnalyzeResult(page, sampleAnalysis({
+      location: { lat: 37.5665, lon: 126.9780, source: 'exif' },
+    }));
+    await selectFiles(page, [makeSpecs()[0]]);
+    await waitForCardText(page, '사진에 저장된 위치 적용됨');
+    const applied = await page.evaluate(() => ({
+      clicks: window.__clickOnePlaceCalls,
+      add1: document.getElementById('add1').value,
+    }));
+    assert.deepEqual(applied.clicks, [{ lat: 37.5665, lon: 126.9780 }]);
+    assert.notEqual(applied.add1, defaultAddress);
+  } finally {
+    await page.close();
+  }
+
+  const protectedPage = await openMock();
+  try {
+    await protectedPage.evaluate(value => {
+      document.getElementById('add1').value = value;
+    }, defaultAddress);
+    await loadBridgeAndUi(protectedPage);
+    await waitForCard(protectedPage);
+    await protectedPage.evaluate(() => {
+      window.__mockConfig.readerDelayMs = 0;
+      window.__mockConfig.writeDatetimeOnLoad = false;
+      window.__mockConfig.siteLocation = null;
+    });
+    await protectedPage.locator('#add1').fill('서울특별시 마포구 사용자가 바꾼 주소');
+    await setAnalyzeResult(protectedPage, sampleAnalysis({
+      location: { lat: 37.5665, lon: 126.9780, source: 'exif' },
+    }));
+    await selectFiles(protectedPage, [makeSpecs()[0]]);
+    await waitForCardText(protectedPage, '사진에 저장된 위치로 이동');
+    assert.equal(await protectedPage.evaluate(() => window.__clickOnePlaceCalls.length), 0);
+    assert.equal(await protectedPage.locator('#add1').inputValue(), '서울특별시 마포구 사용자가 바꾼 주소');
+  } finally {
+    await protectedPage.close();
+  }
+});
+
 test('no-vehicle checkbox rejects direct APPLY_VEHICLE and plate chips without changing the vehicle field', async () => {
   const page = await openMock();
   try {
