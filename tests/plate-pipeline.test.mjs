@@ -1,0 +1,769 @@
+// ORT 런타임 보안·캐시, 원본 해상도 4-corner 번호판 파이프라인, 숨김 화면 2단계 스트리밍 검증입니다.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import ortRuntime, {
+  ALLOWED_LOCAL_PREFIXES,
+  createOrtRuntime,
+  installSameOriginFetchGuard,
+  resolveSameOriginUrl,
+} from '../src/ortRuntime.js';
+import {
+  DET_CONF_TH,
+  DET_INPUT_SIZE,
+  DET_IOU_TH,
+  DET_MAX_DETECTIONS,
+  DET_PAD_RGB,
+  DET_STRIDES,
+  KEYPOINT_EXPAND_FACTOR,
+  ONE_LINE_SIZE,
+  PLATE_CHARSET,
+  PLATE_DET_MODEL_PATH,
+  PLATE_REC_MODEL_PATH,
+  REC_HEIGHT,
+  REC_WIDTH,
+  TWO_LINE_BOTTOM_Y,
+  TWO_LINE_TOP_Y,
+  TWO_LINE_WARP_SIZE,
+  aggregatePlateCandidates,
+  buildLetterboxFromRgba,
+  ctcGreedyDecode,
+  decodePlateDetections,
+  detectAndRecognizePlates,
+  detectPlatesInBitmap,
+  normalizeKoreanPlate,
+  rgbaToRecTensor,
+  stitchTwoLineRgba,
+  warpPlateCropRgba,
+} from '../src/platePipeline.js';
+
+const SELF_BASE = 'chrome-extension://selfext/infer.html';
+const SELF_ORIGIN = 'chrome-extension://selfext';
+const sigmoidInv = p => Math.log(p / (1 - p));
+
+function makeMockOrt({ detResponses = [], recResponses = [], onSessionCreate } = {}) {
+  const calls = { create: [], detRuns: [], recRuns: [], released: 0 };
+  const detQueue = [...detResponses];
+  const recQueue = [...recResponses];
+  class Tensor {
+    constructor(type, data, dims) {
+      this.type = type;
+      this.data = data;
+      this.dims = dims;
+    }
+  }
+  const ortImpl = {
+    env: { wasm: {} },
+    Tensor,
+    InferenceSession: {
+      create: async (bytes, options) => {
+        calls.create.push({ bytes, options });
+        onSessionCreate?.(bytes, options);
+        return {
+          run: async feeds => {
+            const tensor = feeds.images ?? feeds.input ?? Object.values(feeds)[0];
+            if (feeds.images) calls.detRuns.push(tensor);
+            else calls.recRuns.push(tensor);
+            return feeds.images ? detQueue.shift() : recQueue.shift();
+          },
+          release: async () => { calls.released++; },
+        };
+      },
+    },
+  };
+  return { ortImpl, calls };
+}
+
+function makeTestRuntime(mockOrt, loadBytes = async () => new Uint8Array([1, 2, 3])) {
+  return createOrtRuntime({
+    ortImpl: mockOrt.ortImpl,
+    loadBytes,
+    baseHref: SELF_BASE,
+  });
+}
+
+function anchorIndexFor(stride, gx, gy) {
+  const grid = DET_INPUT_SIZE / stride;
+  let offset = 0;
+  for (const s of DET_STRIDES) {
+    if (s === stride) return offset + gy * grid + gx;
+    offset += (DET_INPUT_SIZE / s) ** 2;
+  }
+  throw new Error(`unknown stride ${stride}`);
+}
+
+// 지정한 letterbox 좌표에 단일 앵커를 배치한 [1, 8400, 15] 디코더 출력을 만든다.
+function makeDetOutput(specs, { totalAnchors = 8400 } = {}) {
+  const out = new Float32Array(totalAnchors * 15);
+  out.fill(-8); // obj=cls=0.0003 -> score < 0.30
+  for (const spec of specs) {
+    const stride = spec.stride ?? 8;
+    const gx = spec.gx ?? 0;
+    const gy = spec.gy ?? 0;
+    const base = anchorIndexFor(stride, gx, gy) * 15;
+    const obj = spec.obj ?? 0.95;
+    const is2Line = Boolean(spec.is2Line);
+    const cls0 = is2Line ? 0.02 : 0.95;
+    const cls1 = is2Line ? 0.95 : 0.02;
+    const cx = spec.cx ?? 320;
+    const cy = spec.cy ?? 320;
+    const w = spec.w ?? 100;
+    const h = spec.h ?? 30;
+    out[base] = cx / stride - gx;
+    out[base + 1] = cy / stride - gy;
+    out[base + 2] = Math.log(w / stride);
+    out[base + 3] = Math.log(h / stride);
+    out[base + 4] = sigmoidInv(obj);
+    out[base + 5] = sigmoidInv(cls0);
+    out[base + 6] = sigmoidInv(cls1);
+    const kps = spec.keypoints ?? [
+      { x: cx - w / 2, y: cy - h / 2 },
+      { x: cx + w / 2, y: cy - h / 2 },
+      { x: cx + w / 2, y: cy + h / 2 },
+      { x: cx - w / 2, y: cy + h / 2 },
+    ];
+    for (let k = 0; k < 4; k++) {
+      out[base + 7 + k * 2] = kps[k].x / stride - gx;
+      out[base + 8 + k * 2] = kps[k].y / stride - gy;
+    }
+  }
+  return { detections: out };
+}
+
+function makeRecLogits(text, { peak = 12, repeat = 2 } = {}) {
+  const steps = Math.max(8, text.length * (repeat + 1) + 2);
+  const classes = PLATE_CHARSET.length + 1;
+  const logits = new Float32Array(steps * classes);
+  [...text].forEach((ch, index) => {
+    const id = PLATE_CHARSET.indexOf(ch) + 1;
+    assert.ok(id >= 1, `charset missing ${ch}`);
+    for (let r = 0; r < repeat; r++) {
+      const t = 1 + index * (repeat + 1) + r;
+      if (t < steps) logits[t * classes + id] = peak;
+    }
+  });
+  return { logits };
+}
+
+function solidRgba(width, height, rgba = [120, 180, 220, 255]) {
+  const out = new Uint8ClampedArray(width * height * 4);
+  for (let i = 0; i < width * height; i++) out.set(rgba, i * 4);
+  return out;
+}
+
+function makeFakeBitmap(width, height, rgba = solidRgba(width, height)) {
+  return {
+    width,
+    height,
+    rgba,
+    closed: false,
+    close() { this.closed = true; },
+  };
+}
+
+function readFakeBitmapRgba(bitmap, sx, sy, sw, sh) {
+  const x = Math.max(0, Math.min(bitmap.width - 1, Math.round(sx)));
+  const y = Math.max(0, Math.min(bitmap.height - 1, Math.round(sy)));
+  const width = Math.max(1, Math.min(bitmap.width - x, Math.round(sw)));
+  const height = Math.max(1, Math.min(bitmap.height - y, Math.round(sh)));
+  const out = new Uint8ClampedArray(width * height * 4);
+  for (let row = 0; row < height; row++) {
+    const from = ((y + row) * bitmap.width + x) * 4;
+    out.set(bitmap.rgba.subarray(from, from + width * 4), row * width * 4);
+  }
+  return out;
+}
+
+test('ORT WASM 설정·단일스레드·wasmPaths·세션 캐시와 Ext-1b 플러그인 세션 해제', async () => {
+  const loaded = [];
+  const mock = makeMockOrt();
+  const runtime = makeTestRuntime(mock, async url => {
+    loaded.push(url);
+    return new Uint8Array([9, 9, 9]);
+  });
+
+  const first = await runtime.getOrCreateSession(PLATE_DET_MODEL_PATH);
+  const cached = await runtime.getOrCreateSession(PLATE_DET_MODEL_PATH);
+  assert.equal(first, cached);
+  assert.equal(mock.calls.create.length, 1);
+  assert.deepEqual(mock.calls.create[0].options, { executionProviders: ['wasm'] });
+  assert.equal(loaded.length, 1);
+  assert.equal(loaded[0], `${SELF_ORIGIN}/models/plate_det_r3_int8.onnx`);
+
+  assert.equal(mock.ortImpl.env.wasm.numThreads, 1);
+  assert.equal(mock.ortImpl.env.wasm.simd, true);
+  assert.equal(mock.ortImpl.env.wasm.proxy, false);
+  assert.deepEqual(mock.ortImpl.env.wasm.wasmPaths, {
+    wasm: `${SELF_ORIGIN}/ort/ort-wasm-simd-threaded.wasm`,
+    mjs: `${SELF_ORIGIN}/ort/ort-wasm-simd-threaded.mjs`,
+  });
+  assert.deepEqual(ALLOWED_LOCAL_PREFIXES, ['/ort/', '/models/']);
+
+  const osd = await runtime.getOrCreateSession('models/osd_det_v1_int8.onnx');
+  assert.equal(mock.calls.create.length, 2);
+  assert.deepEqual(loaded[1], `${SELF_ORIGIN}/models/osd_det_v1_int8.onnx`);
+  assert.equal(runtime.getRuntimeStatus().sessionCount, 2);
+  assert.equal(await runtime.releaseSession('models/osd_det_v1_int8.onnx'), true);
+  assert.equal(mock.calls.released, 1);
+  assert.equal(runtime.getRuntimeStatus().sessionCount, 1);
+  await runtime.disposeAllSessions();
+  assert.equal(mock.calls.released, 2);
+  assert.equal(runtime.getRuntimeStatus().sessionCount, 0);
+  const tensor = runtime.createTensor('float32', new Float32Array([1, 2]), [1, 2]);
+  assert.equal(tensor.dims[1], 2);
+  void osd;
+});
+
+test('같은 origin의 /ort/·/models/ GET만 통과하고 나머지는 EXTERNAL_NETWORK_BLOCKED', async () => {
+  const fakeGlobal = {
+    location: { href: `${SELF_BASE}`, origin: SELF_ORIGIN, protocol: 'chrome-extension:' },
+    fetch: async (input, init) => ({ ok: true, input, init }),
+  };
+  const guarded = installSameOriginFetchGuard(fakeGlobal);
+  assert.equal(installSameOriginFetchGuard(fakeGlobal), guarded, '가드는 멱등해야 한다');
+
+  const allowed = [
+    `${SELF_ORIGIN}/ort/ort-wasm-simd-threaded.wasm`,
+    `${SELF_ORIGIN}/models/plate_det_r3_int8.onnx`,
+    'ort/ort-wasm-simd-threaded.mjs',
+  ];
+  for (const url of allowed) {
+    const response = await fakeGlobal.fetch(url);
+    assert.equal(response.ok, true, url);
+  }
+
+  const blocked = [
+    'https://example.com/ort/a.wasm',
+    'http://localhost/models/a.onnx',
+    'chrome-extension://other-ext/models/plate_det_r3_int8.onnx',
+    `${SELF_ORIGIN}/manifest.json`,
+    `${SELF_ORIGIN}/infer.js`,
+    'data:application/octet-stream;base64,AAAA',
+    'ws://example.com/ort/a.wasm',
+    `${SELF_ORIGIN}/ort/../models/a.onnx`,
+  ];
+  for (const url of blocked) {
+    await assert.rejects(() => fakeGlobal.fetch(url), { name: 'TypeError', message: 'EXTERNAL_NETWORK_BLOCKED' }, url);
+  }
+  await assert.rejects(
+    () => fakeGlobal.fetch(`${SELF_ORIGIN}/models/a.onnx`, { method: 'POST' }),
+    { name: 'TypeError', message: 'EXTERNAL_NETWORK_BLOCKED' },
+  );
+  await assert.rejects(
+    () => fakeGlobal.fetch({ url: `${SELF_ORIGIN}/models/a.onnx`, method: 'POST' }),
+    { name: 'TypeError', message: 'EXTERNAL_NETWORK_BLOCKED' },
+  );
+  assert.equal(resolveSameOriginUrl('models/plate_det_r3_int8.onnx', SELF_BASE), `${SELF_ORIGIN}/models/plate_det_r3_int8.onnx`);
+  assert.throws(() => resolveSameOriginUrl('../manifest.json', SELF_BASE), { message: 'EXTERNAL_NETWORK_BLOCKED' });
+  assert.throws(() => resolveSameOriginUrl('models//a.onnx', SELF_BASE), { message: 'EXTERNAL_NETWORK_BLOCKED' });
+  assert.throws(() => resolveSameOriginUrl('https://evil.test/models/a.onnx', SELF_BASE), { message: 'EXTERNAL_NETWORK_BLOCKED' });
+});
+
+test('4K 레터박스 전처리는 패딩 RGB 114, 비율 스케일, NCHW RGB/255.0을 따른다', () => {
+  const width = 3840;
+  const height = 2160;
+  const rgba = solidRgba(width, height, [255, 0, 128, 255]);
+  const lb = buildLetterboxFromRgba(rgba, width, height);
+  const scale = 640 / width;
+  const resizedW = Math.round(width * scale);
+  const resizedH = Math.round(height * scale);
+  const padX = Math.floor((640 - resizedW) / 2);
+  const padY = Math.floor((640 - resizedH) / 2);
+  assert.deepEqual(lb.dims, [1, 3, 640, 640]);
+  assert.equal(lb.tensor.length, 3 * 640 * 640);
+  assert.ok(Math.abs(lb.scale - 0.16666666666666666) < 1e-9);
+  assert.equal(lb.padX, padX);
+  assert.equal(lb.padY, padY);
+  assert.equal(lb.sourceWidth, width);
+  assert.equal(lb.sourceHeight, height);
+  assert.deepEqual(DET_PAD_RGB, [114, 114, 114]);
+
+  const area = 640 * 640;
+  const padSample = 0 * 640 + 0;
+  assert.ok(Math.abs(lb.tensor[padSample] - 114 / 255) < 1e-6);
+  assert.ok(Math.abs(lb.tensor[area + padSample] - 114 / 255) < 1e-6);
+  assert.ok(Math.abs(lb.tensor[2 * area + padSample] - 114 / 255) < 1e-6);
+  const center = padY * 640 + padX + Math.floor(resizedW / 2);
+  assert.ok(Math.abs(lb.tensor[center] - 1.0) < 1e-6);
+  assert.equal(lb.tensor[area + center], 0);
+  assert.ok(Math.abs(lb.tensor[2 * area + center] - 128 / 255) < 1e-6);
+
+  // 원본 좌표 역변환: letterbox (padX + x*scale, padY + y*scale) -> (x, y)
+  const letterboxX = padX + 1920 * lb.scale;
+  const letterboxY = padY + 1080 * lb.scale;
+  assert.ok(Math.abs((letterboxX - lb.padX) / lb.scale - 1920) < 1e-6);
+  assert.ok(Math.abs((letterboxY - lb.padY) / lb.scale - 1080) < 1e-6);
+});
+
+test('YOLOX stride 8/16/32 그리드 디코딩, conf 0.30, IoU NMS 0.45, 클래스·종횡비 폴백', () => {
+  assert.deepEqual(DET_STRIDES, [8, 16, 32]);
+  assert.equal(DET_CONF_TH, 0.30);
+  assert.equal(DET_IOU_TH, 0.45);
+  assert.equal(DET_MAX_DETECTIONS, 6);
+  const letterbox = { scale: 1, padX: 0, padY: 0, sourceWidth: 640, sourceHeight: 640 };
+  const output = makeDetOutput([
+    { stride: 8, gx: 10, gy: 10, cx: 84, cy: 84, w: 64, h: 20, is2Line: false, obj: 0.90 },
+    { stride: 16, gx: 10, gy: 10, cx: 168, cy: 168, w: 80, h: 50, is2Line: false, obj: 0.88 },
+    { stride: 32, gx: 10, gy: 10, cx: 336, cy: 336, w: 100, h: 60, is2Line: true, obj: 0.80 },
+    { stride: 8, gx: 30, gy: 30, cx: 244, cy: 244, w: 60, h: 18, is2Line: false, obj: 0.20 },
+  ]);
+  const detections = decodePlateDetections(output.detections, letterbox);
+  assert.equal(detections.length, 3);
+  assert.equal(detections[0].classId, 0);
+  assert.equal(detections[0].is2Line, false);
+  assert.ok(Math.abs(detections[0].left - (84 - 32)) < 1e-3);
+  assert.ok(Math.abs(detections[0].right - (84 + 32)) < 1e-3);
+  assert.equal(detections[1].is2Line, true, 'boxH/boxW=0.625 >= 0.38 종횡비 폴백');
+  assert.equal(detections[1].classId, 0);
+  assert.equal(detections[2].classId, 1, '2줄 클래스');
+  assert.equal(detections[2].is2Line, true);
+  assert.equal(detections[2].keypoints.length, 4);
+
+  // 동일 위치 중복 박스는 IoU NMS로 1건만 남는다.
+  const overlap = makeDetOutput([
+    { stride: 8, gx: 10, gy: 10, cx: 84, cy: 84, w: 64, h: 20, obj: 0.95 },
+    { stride: 8, gx: 10, gy: 10, cx: 86, cy: 84, w: 64, h: 20, obj: 0.80 },
+  ]);
+  assert.equal(decodePlateDetections(overlap.detections, letterbox).length, 1);
+});
+
+test('4K 조건부 2패스: 0건/낮은 점수일 때 중앙 ROI 재탐지·오프셋 복원, 2560 미만은 미실행', async () => {
+  const width = 3840;
+  const height = 2160;
+  const roiX = Math.floor(width * 0.20);
+  const roiY = Math.floor(height * 0.25);
+  const roiW = Math.floor(width * 0.60);
+  const roiH = Math.floor(height * 0.60);
+  const roiScale = 640 / roiW;
+  const roiPadY = Math.floor((640 - Math.round(roiH * roiScale)) / 2);
+  const roiPlateX = 320;
+  const roiPlateLetterY = roiPadY + 100;
+  const roiOutput = makeDetOutput([{
+    stride: 8, gx: 0, gy: 0,
+    cx: roiPlateX, cy: roiPlateLetterY, w: 100, h: 30,
+    keypoints: [
+      { x: roiPlateX - 50, y: roiPlateLetterY - 15 },
+      { x: roiPlateX + 50, y: roiPlateLetterY - 15 },
+      { x: roiPlateX + 50, y: roiPlateLetterY + 15 },
+      { x: roiPlateX - 50, y: roiPlateLetterY + 15 },
+    ],
+  }]);
+
+  const mock = makeMockOrt({ detResponses: [makeDetOutput([]), roiOutput] });
+  const runtime = makeTestRuntime(mock);
+  const bitmap = makeFakeBitmap(width, height);
+  const first = await detectPlatesInBitmap(bitmap, { ortRuntime: runtime, readBitmapRgba: readFakeBitmapRgba });
+  assert.equal(first.usedSecondPass, true);
+  assert.deepEqual(first.roi, { x: roiX, y: roiY, width: roiW, height: roiH });
+  assert.equal(mock.calls.detRuns.length, 2);
+  assert.equal(first.detections.length, 1);
+  const sourceY = (roiPlateLetterY - roiPadY) / roiScale + roiY;
+  assert.ok(Math.abs(first.detections[0].left - (roiX + (roiPlateX - 50) / roiScale)) < 1e-3);
+  assert.ok(Math.abs(first.detections[0].top - (sourceY - 15 / roiScale)) < 1e-3);
+
+  // width < 2560 이면 2패스 미실행
+  const smallMock = makeMockOrt({ detResponses: [makeDetOutput([]), roiOutput] });
+  const smallResult = await detectPlatesInBitmap(makeFakeBitmap(1920, 1080), {
+    ortRuntime: makeTestRuntime(smallMock),
+    readBitmapRgba: readFakeBitmapRgba,
+  });
+  assert.equal(smallResult.usedSecondPass, false);
+  assert.equal(smallMock.calls.detRuns.length, 1);
+  assert.equal(smallResult.detections.length, 0);
+});
+
+test('4-corner 1.07 확장 + 호모그래피 원근 보정(반시계 정규화) + 퇴화 사각형 bbox 폴백', () => {
+  assert.equal(KEYPOINT_EXPAND_FACTOR, 1.07);
+  assert.deepEqual(ONE_LINE_SIZE, [320, 64]);
+  assert.deepEqual(TWO_LINE_WARP_SIZE, [240, 120]);
+  const w = 400;
+  const h = 200;
+  const rgba = solidRgba(w, h, [200, 100, 50, 255]);
+  const quad = [
+    { x: 80, y: 50 },
+    { x: 320, y: 60 },
+    { x: 310, y: 150 },
+    { x: 90, y: 140 },
+  ];
+  const warped = warpPlateCropRgba(rgba, w, h, {
+    left: 80, top: 50, right: 320, bottom: 150,
+    is2Line: false, keypoints: quad,
+  });
+  assert.equal(warped.usedKeypoints, true);
+  assert.equal(warped.width, 320);
+  assert.equal(warped.height, 64);
+  assert.deepEqual([...warped.rgba.subarray(0, 4)], [200, 100, 50, 255]);
+
+  // 반시계 입력도 같은 방향으로 정규화되어 동일한 결과를 낸다.
+  const reversed = warpPlateCropRgba(rgba, w, h, {
+    left: 80, top: 50, right: 320, bottom: 150,
+    is2Line: false, keypoints: [quad[0], quad[3], quad[2], quad[1]],
+  });
+  assert.equal(reversed.usedKeypoints, true);
+  assert.deepEqual([...reversed.rgba.subarray(0, 4)], [200, 100, 50, 255]);
+
+  // 퇴화(모든 점이 동일)하면 bbox 크롭 bilinear 리사이즈로 폴백한다.
+  const degenerate = warpPlateCropRgba(rgba, w, h, {
+    left: 100, top: 40, right: 300, bottom: 160,
+    is2Line: false,
+    keypoints: [quad[0], quad[0], quad[0], quad[0]],
+  });
+  assert.equal(degenerate.usedKeypoints, false);
+  assert.equal(degenerate.width, 320);
+  assert.equal(degenerate.height, 64);
+  assert.deepEqual([...degenerate.rgba.subarray(0, 4)], [200, 100, 50, 255]);
+});
+
+test('2줄 번호판 스티칭: 상단 0..0.46h 좌측 160x64, 하단 0.42h..h 우측 160x64, (RGB/127.5)-1.0', () => {
+  assert.deepEqual(TWO_LINE_TOP_Y, [0.0, 0.46]);
+  assert.deepEqual(TWO_LINE_BOTTOM_Y, [0.42, 1.0]);
+  const w = 240;
+  const h = 120;
+  const rgba = new Uint8ClampedArray(w * h * 4);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const at = (y * w + x) * 4;
+      rgba[at] = x < w / 2 ? 255 : 0;
+      rgba[at + 1] = y < 55 ? 255 : 0;
+      rgba[at + 2] = 128;
+      rgba[at + 3] = 255;
+    }
+  }
+  const stitched = stitchTwoLineRgba(rgba, w, h);
+  assert.equal(stitched.width, REC_WIDTH);
+  assert.equal(stitched.height, REC_HEIGHT);
+  const leftTop = (10 * 320 + 20) * 4;
+  const rightTop = (10 * 320 + 300) * 4;
+  const leftBottom = (50 * 320 + 20) * 4;
+  const rightBottom = (50 * 320 + 300) * 4;
+  assert.equal(stitched.rgba[leftTop], 255, '상단은 좌측 160px에 배치');
+  assert.equal(stitched.rgba[rightTop], 0);
+  assert.equal(stitched.rgba[leftBottom], 255, '상단 y 0..0.46h(0..55)의 초록 성분');
+  assert.equal(stitched.rgba[rightBottom], 0, '우측은 하단 y 0.42h..h(50..120)');
+
+  const tensor = rgbaToRecTensor(stitched.rgba, stitched.width, stitched.height);
+  assert.equal(tensor.length, 3 * REC_HEIGHT * REC_WIDTH);
+  const plane = REC_HEIGHT * REC_WIDTH;
+  assert.ok(Math.abs(tensor[leftTop / 4] - (255 / 127.5 - 1)) < 1e-5);
+  assert.ok(Math.abs(tensor[plane + leftTop / 4] - (255 / 127.5 - 1)) < 1e-5);
+  assert.ok(Math.abs(tensor[2 * plane + leftTop / 4] - (128 / 127.5 - 1)) < 1e-5);
+});
+
+test('73자 charset과 PP-OCRv4 HD CTC greedy 디코딩(blank 제거·연속 병합·신뢰도)', () => {
+  assert.equal(PLATE_CHARSET.length, 73);
+  assert.equal(new Set(PLATE_CHARSET).size, 73);
+  assert.equal(PLATE_CHARSET[0], '0');
+  assert.equal(PLATE_CHARSET[72], '제');
+  const plate = '12가3456';
+  const { logits } = makeRecLogits(plate);
+  const decoded = ctcGreedyDecode(logits);
+  assert.equal(decoded.text, plate);
+  assert.ok(decoded.meanConf > 0.99);
+  assert.ok(decoded.minConf > 0.99);
+  assert.equal(ctcGreedyDecode(new Float32Array(80 * 74)).text, '');
+  assert.equal(ctcGreedyDecode(new Float32Array(80 * 74)).meanConf, 0);
+});
+
+test('한국 번호판 정규식과 다중 사진 중복 제거·가중 투표·정렬·최대 4개', () => {
+  for (const valid of ['12가3456', '123가4567', '서울12가3456', '경기123아4567', '서울123호7890', '제주12배3456']) {
+    assert.equal(normalizeKoreanPlate(valid), valid, valid);
+  }
+  for (const invalid of ['12가345', '12가34567', '서울1234가4567', '12A3456', '12가345a', '서울12가345', '']) {
+    assert.equal(normalizeKoreanPlate(invalid), null, invalid);
+  }
+  const observations = [
+    { plate: '12가3456', meanConf: 0.90, minConf: 0.80, detScore: 0.9, fileIndex: 0, centerWeight: 1.0 },
+    { plate: '12가3456', meanConf: 0.50, minConf: 0.40, detScore: 0.5, fileIndex: 0, centerWeight: 0.25 },
+    { plate: '12가3456', meanConf: 0.80, minConf: 0.70, detScore: 0.8, fileIndex: 1, centerWeight: 0.5 },
+    { plate: '34나5678', meanConf: 0.99, minConf: 0.95, detScore: 0.95, fileIndex: 0, centerWeight: 1.0 },
+    { plate: '34나5678', meanConf: 0.99, minConf: 0.95, detScore: 0.95, fileIndex: 1, centerWeight: 1.0 },
+    { plate: '34나5678', meanConf: 0.99, minConf: 0.95, detScore: 0.95, fileIndex: 2, centerWeight: 1.0 },
+    { plate: '56다7890', meanConf: 0.70, minConf: 0.60, detScore: 0.7, fileIndex: 2, centerWeight: 1.0 },
+    { plate: '78라9012', meanConf: 0.70, minConf: 0.60, detScore: 0.7, fileIndex: 3, centerWeight: 1.0 },
+    { plate: '90마1234', meanConf: 0.70, minConf: 0.60, detScore: 0.7, fileIndex: 4, centerWeight: 1.0 },
+    { plate: '11가1111', meanConf: 0.70, minConf: 0.60, detScore: 0.7, fileIndex: 5, centerWeight: 1.0 },
+    { plate: 'bad', meanConf: 1, detScore: 1, fileIndex: 6 },
+  ];
+  const ranked = aggregatePlateCandidates(observations);
+  assert.equal(ranked.length, 4);
+  assert.equal(ranked[0].plate, '34나5678');
+  assert.equal(ranked[0].matchedPhotos, 3);
+  assert.equal(ranked[0].confidence, 0.99);
+  assert.equal(ranked[0].percent, 99);
+  assert.deepEqual(ranked[0].fileIndices, [0, 1, 2]);
+  assert.equal(ranked[1].plate, '12가3456');
+  assert.equal(ranked[1].matchedPhotos, 2, '같은 사진의 중복 박스는 1표만 집계');
+  assert.deepEqual(ranked[1].fileIndices, [0, 1]);
+  assert.ok(Math.abs(ranked[1].confidence - (0.90 * 0.9 + 0.80 * 0.4) / (0.9 + 0.4)) < 0.0001);
+  assert.equal(ranked[1].minConfidence, 0.7);
+  assert.equal(ranked[1].detScore, 0.9);
+  assert.ok(ranked.slice(2).every(c => c.matchedPhotos === 1));
+  assert.deepEqual(ranked.slice(2).map(c => c.plate), ['11가1111', '56다7890'], '동점은 번호판 사전순');
+});
+
+test('전체 파이프라인: 1줄·2줄·다중 사진, 중단, 디코딩 불가 파일 스킵, bitmap.close 보장', async () => {
+  const plate1 = '12가3456';
+  const plate2 = '서울34나5678';
+  const detOneLine = makeDetOutput([{
+    stride: 8, gx: 0, gy: 0, cx: 320, cy: 320, w: 200, h: 60,
+  }]);
+  const detTwoLine = makeDetOutput([{
+    stride: 16, gx: 0, gy: 0, cx: 320, cy: 320, w: 160, h: 100, is2Line: true,
+  }]);
+  const mock = makeMockOrt({
+    detResponses: [detOneLine, detTwoLine],
+    recResponses: [makeRecLogits(plate2), makeRecLogits(plate2)],
+  });
+  const runtime = makeTestRuntime(mock);
+  const bitmaps = [];
+  const decodeImage = async file => {
+    if (file.unsupported) throw new Error('decode failed');
+    const bitmap = makeFakeBitmap(1000, 700);
+    bitmaps.push(bitmap);
+    return bitmap;
+  };
+  const files = [{ name: 'a.jpg' }, { name: 'clip.mp4', unsupported: true }, { name: 'b.jpg' }];
+  const result = await detectAndRecognizePlates(files, {
+    ortRuntime: runtime,
+    decodeImage,
+    readBitmapRgba: readFakeBitmapRgba,
+  });
+  assert.equal(bitmaps.length, 2);
+  assert.ok(bitmaps.every(b => b.closed), '모든 ImageBitmap은 finally에서 닫혀야 한다');
+  assert.equal(result.length, 1);
+  assert.equal(result[0].plate, plate2, '2장 모두에서 나온 번호판이 우선');
+  assert.equal(result[0].matchedPhotos, 2);
+  assert.deepEqual(result[0].fileIndices, [0, 2]);
+  assert.equal(mock.calls.recRuns.length, 2, '1줄·2줄 크롭 모두 인식');
+  assert.ok(mock.calls.recRuns.every(tensor => tensor.dims[1] === 3 && tensor.dims[2] === 64 && tensor.dims[3] === 320));
+  assert.equal(mock.calls.create.length, 2, 'det·rec 세션 각 1회');
+  assert.deepEqual(mock.calls.create.map(c => c.options), [
+    { executionProviders: ['wasm'] },
+    { executionProviders: ['wasm'] },
+  ]);
+
+  const oneLineMock = makeMockOrt({
+    detResponses: [detOneLine],
+    recResponses: [makeRecLogits(plate1)],
+  });
+  const oneLineResult = await detectAndRecognizePlates([{ name: 'one.jpg' }], {
+    ortRuntime: makeTestRuntime(oneLineMock),
+    decodeImage,
+    readBitmapRgba: readFakeBitmapRgba,
+  });
+  assert.equal(oneLineResult.length, 1);
+  assert.equal(oneLineResult[0].plate, plate1);
+  assert.equal(oneLineResult[0].is2Line, false);
+  assert.equal(oneLineResult[0].matchedPhotos, 1);
+
+  // shouldAbort가 참이면 다음 단계로 진입하지 않고 []를 반환한다.
+  const beforeAbort = bitmaps.length;
+  assert.deepEqual(await detectAndRecognizePlates(files, {
+    ortRuntime: makeTestRuntime(makeMockOrt({ detResponses: [detOneLine, detTwoLine] })),
+    decodeImage,
+    readBitmapRgba: readFakeBitmapRgba,
+    shouldAbort: () => true,
+  }), []);
+  assert.equal(bitmaps.length, beforeAbort, '시작 전 중단 시 새 디코딩을 시작하지 않는다');
+  assert.deepEqual(await detectAndRecognizePlates(files, {
+    decodeImage,
+    shouldAbort: () => bitmaps.length >= beforeAbort + 1,
+  }), []);
+  assert.equal(bitmaps.length, beforeAbort + 1, '파일 중간 중단 시 다음 파일을 디코딩하지 않는다');
+});
+
+test('infer.js 2단계 스트리밍: 1단계 즉시 응답 후 generation 최신 요청만 결과 푸시', async () => {
+  const saved = {
+    window: globalThis.window,
+    document: globalThis.document,
+    location: globalThis.location,
+    fetch: globalThis.fetch,
+    createImageBitmap: globalThis.createImageBitmap,
+    ortGetSession: ortRuntime.getOrCreateSession,
+    ortCreateTensor: ortRuntime.createTensor,
+  };
+  const messages = [];
+  const listeners = [];
+  const source = { postMessage: (payload, origin) => messages.push({ payload, origin }) };
+  globalThis.location = { href: SELF_BASE, origin: SELF_ORIGIN, protocol: 'chrome-extension:' };
+  globalThis.window = {
+    addEventListener: (type, fn) => { if (type === 'message') listeners.push(fn); },
+    parent: { postMessage: () => {} },
+  };
+  let drawn = null;
+  globalThis.document = {
+    referrer: '',
+    createElement: () => ({
+      width: 0,
+      height: 0,
+      getContext: () => ({
+        drawImage: (bitmap, sx, sy, width, height) => { drawn = { bitmap, sx, sy, width, height }; },
+        getImageData: () => ({
+          data: readFakeBitmapRgba(drawn.bitmap, drawn.sx, drawn.sy, drawn.width, drawn.height),
+        }),
+      }),
+    }),
+  };
+
+  const mock = makeMockOrt({
+    detResponses: [makeDetOutput([{ stride: 8, gx: 0, gy: 0, cx: 320, cy: 320, w: 200, h: 60 }])],
+    recResponses: [makeRecLogits('12가3456')],
+  });
+  const runtime = makeTestRuntime(mock);
+  ortRuntime.getOrCreateSession = (...args) => runtime.getOrCreateSession(...args);
+  ortRuntime.createTensor = (...args) => runtime.createTensor(...args);
+  globalThis.createImageBitmap = async () => makeFakeBitmap(1000, 700);
+
+  try {
+    await import('../src/infer.js?stream=1');
+    const emit = data => Promise.all(listeners.map(fn => fn({
+      origin: 'https://safetyreport.go.kr',
+      source,
+      data,
+    })));
+    await emit({ type: 'SR_INFER_PING', requestId: 'ping' });
+    const pong = messages.find(m => m.payload.type === 'SR_INFER_PONG');
+    assert.equal(pong.payload.ok, true);
+    assert.equal(pong.payload.wasmReady, true);
+
+    const platesDone = new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('SR_INFER_PLATES_RESULT timeout')), 3000);
+      source.postMessage = (payload, origin) => {
+        messages.push({ payload, origin });
+        if (payload.type === 'SR_INFER_PLATES_RESULT') { clearTimeout(timer); resolve(); }
+      };
+    });
+    const jpegBytes = new Uint8Array([0xFF, 0xD8, 0xFF, 0xD9]);
+    await emit({
+      type: 'SR_INFER_ANALYZE',
+      requestId: 'req-1',
+      generation: 1,
+      files: [{
+        name: 'a.jpg',
+        type: 'image/jpeg',
+        arrayBuffer: async () => jpegBytes.buffer,
+      }],
+    });
+    const first = messages.find(m => m.payload.type === 'SR_INFER_RESULT');
+    assert.ok(first, '1단계 응답은 2단계 완료를 기다리지 않는다');
+    assert.equal(first.payload.requestId, 'req-1');
+    assert.equal(first.payload.generation, 1);
+    assert.equal(first.payload.platesPending, true);
+    await platesDone;
+    const second = messages.find(m => m.payload.type === 'SR_INFER_PLATES_RESULT');
+    assert.equal(second.payload.ok, true);
+    assert.equal(second.payload.plateCandidates[0].plate, '12가3456');
+    assert.equal(second.origin, 'https://safetyreport.go.kr');
+  } finally {
+    globalThis.window = saved.window;
+    globalThis.document = saved.document;
+    globalThis.location = saved.location;
+    globalThis.fetch = saved.fetch;
+    globalThis.createImageBitmap = saved.createImageBitmap;
+    ortRuntime.getOrCreateSession = saved.ortGetSession;
+    ortRuntime.createTensor = saved.ortCreateTensor;
+  }
+});
+
+test('infer.js 새 분석 요청은 이전 세대 번호판 결과를 푸시하지 않는다', async () => {
+  const saved = {
+    window: globalThis.window,
+    document: globalThis.document,
+    location: globalThis.location,
+    fetch: globalThis.fetch,
+    createImageBitmap: globalThis.createImageBitmap,
+    ortGetSession: ortRuntime.getOrCreateSession,
+    ortCreateTensor: ortRuntime.createTensor,
+  };
+  const messages = [];
+  const listeners = [];
+  const source = { postMessage: (payload, origin) => messages.push({ payload, origin }) };
+  let gateResolve = null;
+  const gate = new Promise(resolve => { gateResolve = resolve; });
+  globalThis.location = { href: SELF_BASE, origin: SELF_ORIGIN, protocol: 'chrome-extension:' };
+  globalThis.createImageBitmap = async () => makeFakeBitmap(1000, 700);
+  let drawn = null;
+  globalThis.document = {
+    referrer: '',
+    createElement: () => ({
+      width: 0, height: 0,
+      getContext: () => ({
+        drawImage: (bitmap, sx, sy, width, height) => { drawn = { bitmap, sx, sy, width, height }; },
+        getImageData: () => ({
+          data: readFakeBitmapRgba(drawn.bitmap, drawn.sx, drawn.sy, drawn.width, drawn.height),
+        }),
+      }),
+    }),
+  };
+  globalThis.window = {
+    addEventListener: (type, fn) => { if (type === 'message') listeners.push(fn); },
+    parent: { postMessage: () => {} },
+  };
+
+  const det = makeDetOutput([{ stride: 8, gx: 0, gy: 0, cx: 320, cy: 320, w: 200, h: 60 }]);
+  let slow = false;
+  const mock = makeMockOrt({
+    detResponses: [det, det],
+    recResponses: [makeRecLogits('12가3456')],
+  });
+  const runtime = makeTestRuntime(mock);
+  ortRuntime.getOrCreateSession = async path => {
+    const session = await runtime.getOrCreateSession(path);
+    if (!slow || path !== PLATE_DET_MODEL_PATH) return session;
+    return { run: async feeds => { await gate; return session.run(feeds); } };
+  };
+  ortRuntime.createTensor = (...args) => runtime.createTensor(...args);
+
+  try {
+    await import('../src/infer.js?stream=cancel');
+    const emit = data => Promise.all(listeners.map(fn => fn({
+      origin: 'https://safetyreport.go.kr',
+      source,
+      data,
+    })));
+    const jpegBytes = new Uint8Array([0xFF, 0xD8, 0xFF, 0xD9]);
+    const file = { name: 'a.jpg', type: 'image/jpeg', arrayBuffer: async () => jpegBytes.buffer };
+    const doneGen3 = new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('generation 3 timeout')), 3000);
+      source.postMessage = (payload, origin) => {
+        messages.push({ payload, origin });
+        if (payload.type === 'SR_INFER_PLATES_RESULT' && payload.generation === 3) {
+          clearTimeout(timer);
+          resolve();
+        }
+      };
+    });
+
+    slow = true;
+    await emit({ type: 'SR_INFER_ANALYZE', requestId: 'r2', generation: 2, files: [file] });
+    slow = false;
+    await emit({ type: 'SR_INFER_ANALYZE', requestId: 'r3', generation: 3, files: [file] });
+    await doneGen3;
+    gateResolve();
+    await new Promise(resolve => setImmediate(resolve));
+    const platesResults = messages.filter(m => m.payload.type === 'SR_INFER_PLATES_RESULT');
+    assert.equal(platesResults.length, 1, '취소된 세대 2의 결과는 푸시되지 않는다');
+    assert.equal(platesResults[0].payload.generation, 3);
+    assert.equal(platesResults[0].payload.plateCandidates[0].plate, '12가3456');
+  } finally {
+    globalThis.window = saved.window;
+    globalThis.document = saved.document;
+    globalThis.location = saved.location;
+    globalThis.fetch = saved.fetch;
+    globalThis.createImageBitmap = saved.createImageBitmap;
+    ortRuntime.getOrCreateSession = saved.ortGetSession;
+    ortRuntime.createTensor = saved.ortCreateTensor;
+  }
+});
+
+test('정적 보안 검사: 금지 토큰 0건', () => {
+  const forbidden = ['chrome.', 'localStorage', 'sessionStorage', 'indexedDB', 'document.cookie', 'fetch(', 'XMLHttpRequest'];
+  for (const path of ['src/infer.js', 'src/platePipeline.js']) {
+    const source = readFileSync(path, 'utf8');
+    for (const token of forbidden) assert.equal(source.includes(token), false, `${path}: ${token}`);
+  }
+  const ortSource = readFileSync('src/ortRuntime.js', 'utf8');
+  for (const token of forbidden.filter(t => t !== 'fetch(')) {
+    assert.equal(ortSource.includes(token), false, `src/ortRuntime.js: ${token}`);
+  }
+});
