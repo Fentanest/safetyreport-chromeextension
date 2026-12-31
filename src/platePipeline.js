@@ -218,18 +218,21 @@ export function decodePlateDetections(detections, letterbox, options = {}) {
         const score = obj * (classId === 1 ? cls1 : cls0);
         if (!Number.isFinite(score) || score < confTh) continue;
 
-        const cx = (detections[base] + gx) * stride;
-        const cy = (detections[base + 1] + gy) * stride;
-        const w = Math.exp(clamp(detections[base + 2], -10, 10)) * stride;
-        const h = Math.exp(clamp(detections[base + 3], -10, 10)) * stride;
-        if (!Number.isFinite(w) || !Number.isFinite(h) || w <= 0 || h <= 0) continue;
+        // 플레이트 탐지 모델의 detections 출력은 이미 그리드·stride 복원과 exp를 끝낸
+        // 입력(letterbox) 픽셀 좌표 [cx, cy, w, h, ...4 keypoints]를 담는다.
+        const cx = detections[base];
+        const cy = detections[base + 1];
+        const w = detections[base + 2];
+        const h = detections[base + 3];
+        if (!Number.isFinite(cx) || !Number.isFinite(cy)
+          || !Number.isFinite(w) || !Number.isFinite(h) || w <= 0 || h <= 0) continue;
 
         const leftInput = cx - w / 2;
         const topInput = cy - h / 2;
         const keypoints = [];
         for (let k = 0; k < 4; k++) {
-          const kx = (detections[base + 7 + k * 2] + gx) * stride;
-          const ky = (detections[base + 8 + k * 2] + gy) * stride;
+          const kx = detections[base + 7 + k * 2];
+          const ky = detections[base + 8 + k * 2];
           keypoints.push({ x: toSourceX(kx), y: toSourceY(ky) });
         }
         const left = toSourceX(leftInput);

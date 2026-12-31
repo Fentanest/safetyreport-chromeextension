@@ -109,10 +109,11 @@ function makeDetOutput(specs, { totalAnchors = 8400 } = {}) {
     const cy = spec.cy ?? 320;
     const w = spec.w ?? 100;
     const h = spec.h ?? 30;
-    out[base] = cx / stride - gx;
-    out[base + 1] = cy / stride - gy;
-    out[base + 2] = Math.log(w / stride);
-    out[base + 3] = Math.log(h / stride);
+    // 실제 ONNX 탐지 모델은 그리드·stride 복원과 exp를 이미 끝낸 letterbox 픽셀 좌표를 출력한다.
+    out[base] = cx;
+    out[base + 1] = cy;
+    out[base + 2] = w;
+    out[base + 3] = h;
     out[base + 4] = sigmoidInv(obj);
     out[base + 5] = sigmoidInv(cls0);
     out[base + 6] = sigmoidInv(cls1);
@@ -123,8 +124,8 @@ function makeDetOutput(specs, { totalAnchors = 8400 } = {}) {
       { x: cx - w / 2, y: cy + h / 2 },
     ];
     for (let k = 0; k < 4; k++) {
-      out[base + 7 + k * 2] = kps[k].x / stride - gx;
-      out[base + 8 + k * 2] = kps[k].y / stride - gy;
+      out[base + 7 + k * 2] = kps[k].x;
+      out[base + 8 + k * 2] = kps[k].y;
     }
   }
   return { detections: out };

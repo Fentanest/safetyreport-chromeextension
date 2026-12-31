@@ -10,6 +10,7 @@
   const BRIDGE_TIMEOUT_MS = 10000;
   const QUERY_STATE_TIMEOUT_MS = 2500;
   const INFER_TIMEOUT_MS = 15000;
+  const PLATE_INFER_TIMEOUT_MS = 45000;
   const NO_API_MESSAGE = '신고 화면 구조가 바뀌어 자동 첨부를 사용할 수 없습니다. 아래 기본 첨부 기능을 이용해 주세요.';
   const ATTACH_ONLY_MESSAGE = '일부 파일은 지원하지 않는 형식이라 첨부만 진행했습니다.';
   const NO_VEHICLE_MESSAGE = '차량번호 없음이 선택되어 있어 입력하지 않았습니다';
@@ -189,11 +190,16 @@
     });
     let platesDone = false;
     let stage1Done = false;
+    let plateTimer = null;
     let resolveStage1;
     let rejectStage1;
     const finishPlates = payload => {
       if (platesDone) return;
       platesDone = true;
+      if (plateTimer) {
+        clearTimeout(plateTimer);
+        plateTimer = null;
+      }
       resolvePlates(payload);
       if (stage1Done) pendingInfer.delete(requestId);
     };
@@ -222,6 +228,12 @@
           resolve({ result: data.result, platesPending, requestId, generation });
           if (!platesPending) finishPlates({ ok: true, plateCandidates: [] });
           else if (platesDone) pendingInfer.delete(requestId);
+          else {
+            plateTimer = setTimeout(() => {
+              pendingInfer.delete(requestId);
+              finishPlates({ ok: false, plateCandidates: [] });
+            }, PLATE_INFER_TIMEOUT_MS);
+          }
         },
         onPlates: data => {
           finishPlates({
@@ -231,6 +243,10 @@
         },
         cancel: () => {
           clearTimeout(timer);
+          if (plateTimer) {
+            clearTimeout(plateTimer);
+            plateTimer = null;
+          }
           if (!stage1Done) {
             stage1Done = true;
             rejectStage1(new Error('ANALYZE_CANCELLED'));
@@ -585,6 +601,8 @@
     const injected = await callBridge('INJECT_FILES', { files });
     if (gen !== dropGeneration || !root) return;
     if (!injected || !injected.ok) {
+      activePlateRequest = null;
+      removePlateStatus(active);
       replaceWorkingMessage(working, '사진을 자동으로 첨부하지 못했습니다. 아래 기본 첨부 기능을 이용해 주세요.', 'error');
       return;
     }
