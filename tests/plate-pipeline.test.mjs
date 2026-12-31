@@ -36,15 +36,17 @@ import {
   stitchTwoLineRgba,
   warpPlateCropRgba,
 } from '../src/platePipeline.js';
+import { MOTO_KEYPOINT_EXPAND_FACTOR, MOTO_REC_MODEL_PATH } from '../src/motoPipeline.js';
 
 const SELF_BASE = 'chrome-extension://selfext/infer.html';
 const SELF_ORIGIN = 'chrome-extension://selfext';
 const sigmoidInv = p => Math.log(p / (1 - p));
 
-function makeMockOrt({ detResponses = [], recResponses = [], onSessionCreate } = {}) {
-  const calls = { create: [], detRuns: [], recRuns: [], released: 0 };
+function makeMockOrt({ detResponses = [], recResponses = [], motoRecResponses = [], onSessionCreate } = {}) {
+  const calls = { create: [], detRuns: [], recRuns: [], motoRecRuns: [], released: 0 };
   const detQueue = [...detResponses];
   const recQueue = [...recResponses];
+  const motoQueue = [...motoRecResponses];
   class Tensor {
     constructor(type, data, dims) {
       this.type = type;
@@ -62,9 +64,16 @@ function makeMockOrt({ detResponses = [], recResponses = [], onSessionCreate } =
         return {
           run: async feeds => {
             const tensor = feeds.images ?? feeds.input ?? Object.values(feeds)[0];
-            if (feeds.images) calls.detRuns.push(tensor);
-            else calls.recRuns.push(tensor);
-            return feeds.images ? detQueue.shift() : recQueue.shift();
+            if (feeds.images) {
+              calls.detRuns.push(tensor);
+              return detQueue.shift();
+            }
+            if (tensor.dims?.[2] === 96 && tensor.dims?.[3] === 192) {
+              calls.motoRecRuns.push(tensor);
+              return motoQueue.shift();
+            }
+            calls.recRuns.push(tensor);
+            return recQueue.shift();
           },
           release: async () => { calls.released++; },
         };
@@ -74,7 +83,13 @@ function makeMockOrt({ detResponses = [], recResponses = [], onSessionCreate } =
   return { ortImpl, calls };
 }
 
-function makeTestRuntime(mockOrt, loadBytes = async () => new Uint8Array([1, 2, 3])) {
+const motoConfigBytes = new Uint8Array(readFileSync('models/moto_config.json'));
+const motoCharset = JSON.parse(new TextDecoder().decode(motoConfigBytes)).chars;
+const defaultLoadBytes = async url => (
+  String(url).endsWith('/models/moto_config.json') ? motoConfigBytes : new Uint8Array([1, 2, 3])
+);
+
+function makeTestRuntime(mockOrt, loadBytes = defaultLoadBytes) {
   return createOrtRuntime({
     ortImpl: mockOrt.ortImpl,
     loadBytes,
@@ -138,6 +153,20 @@ function makeRecLogits(text, { peak = 12, repeat = 2 } = {}) {
   [...text].forEach((ch, index) => {
     const id = PLATE_CHARSET.indexOf(ch) + 1;
     assert.ok(id >= 1, `charset missing ${ch}`);
+    for (let r = 0; r < repeat; r++) {
+      const t = 1 + index * (repeat + 1) + r;
+      if (t < steps) logits[t * classes + id] = peak;
+    }
+  });
+  return { logits };
+}
+
+function makeMotoRecLogits(text, { peak = 12, repeat = 2, steps = 96 } = {}) {
+  const classes = motoCharset.length + 1;
+  const logits = new Float32Array(steps * classes);
+  [...text].forEach((ch, index) => {
+    const id = motoCharset.indexOf(ch) + 1;
+    assert.ok(id >= 1, `moto charset missing ${ch}`);
     for (let r = 0; r < repeat; r++) {
       const t = 1 + index * (repeat + 1) + r;
       if (t < steps) logits[t * classes + id] = peak;
@@ -226,7 +255,9 @@ test('같은 origin의 /ort/·/models/ GET만 통과하고 나머지는 EXTERNAL
   const allowed = [
     `${SELF_ORIGIN}/ort/ort-wasm-simd-threaded.wasm`,
     `${SELF_ORIGIN}/models/plate_det_r3_int8.onnx`,
+    `${SELF_ORIGIN}/models/moto_config.json`,
     'ort/ort-wasm-simd-threaded.mjs',
+    'models/moto_config.json',
   ];
   for (const url of allowed) {
     const response = await fakeGlobal.fetch(url);
@@ -255,6 +286,8 @@ test('같은 origin의 /ort/·/models/ GET만 통과하고 나머지는 EXTERNAL
     { name: 'TypeError', message: 'EXTERNAL_NETWORK_BLOCKED' },
   );
   assert.equal(resolveSameOriginUrl('models/plate_det_r3_int8.onnx', SELF_BASE), `${SELF_ORIGIN}/models/plate_det_r3_int8.onnx`);
+  assert.equal(resolveSameOriginUrl('models/moto_config.json', SELF_BASE), `${SELF_ORIGIN}/models/moto_config.json`);
+  assert.equal(resolveSameOriginUrl(MOTO_REC_MODEL_PATH, SELF_BASE), `${SELF_ORIGIN}/models/moto_rec_v2_int8.onnx`);
   assert.throws(() => resolveSameOriginUrl('../manifest.json', SELF_BASE), { message: 'EXTERNAL_NETWORK_BLOCKED' });
   assert.throws(() => resolveSameOriginUrl('models//a.onnx', SELF_BASE), { message: 'EXTERNAL_NETWORK_BLOCKED' });
   assert.throws(() => resolveSameOriginUrl('https://evil.test/models/a.onnx', SELF_BASE), { message: 'EXTERNAL_NETWORK_BLOCKED' });
@@ -451,6 +484,9 @@ test('2줄 번호판 스티칭: 상단 0..0.46h 좌측 160x64, 하단 0.42h..h �
 });
 
 test('73자 charset과 PP-OCRv4 HD CTC greedy 디코딩(blank 제거·연속 병합·신뢰도)', () => {
+  assert.equal(PLATE_REC_MODEL_PATH, 'models/plate_rec_hd_v6b_int8.onnx');
+  assert.equal(MOTO_REC_MODEL_PATH, 'models/moto_rec_v2_int8.onnx');
+  assert.equal(MOTO_KEYPOINT_EXPAND_FACTOR, 1.09);
   assert.equal(PLATE_CHARSET.length, 73);
   assert.equal(new Set(PLATE_CHARSET).size, 73);
   assert.equal(PLATE_CHARSET[0], '0');
@@ -463,6 +499,16 @@ test('73자 charset과 PP-OCRv4 HD CTC greedy 디코딩(blank 제거·연속 병
   assert.ok(decoded.minConf > 0.99);
   assert.equal(ctcGreedyDecode(new Float32Array(80 * 74)).text, '');
   assert.equal(ctcGreedyDecode(new Float32Array(80 * 74)).meanConf, 0);
+
+  // 선택 blankIndex: 마지막 클래스를 blank로 쓰는 2자 charset에서도 동일하게 디코딩한다.
+  const customCharset = ['가', '나', '다'];
+  const customBlankIndex = 3;
+  const customLogits = new Float32Array(4 * 4);
+  customLogits[0 * 4 + 3] = 10;
+  customLogits[1 * 4 + 1] = 10;
+  customLogits[2 * 4 + 2] = 12;
+  customLogits[3 * 4 + 3] = 10;
+  assert.equal(ctcGreedyDecode(customLogits, customCharset, customBlankIndex).text, '가나');
 });
 
 test('한국 번호판 정규식과 다중 사진 중복 제거·가중 투표·정렬·최대 4개', () => {
@@ -511,11 +557,16 @@ test('전체 파이프라인: 1줄·2줄·다중 사진, 중단, 디코딩 불�
   const detTwoLine = makeDetOutput([{
     stride: 16, gx: 0, gy: 0, cx: 320, cy: 320, w: 160, h: 100, is2Line: true,
   }]);
+  const loaded = [];
   const mock = makeMockOrt({
     detResponses: [detOneLine, detTwoLine],
     recResponses: [makeRecLogits(plate2), makeRecLogits(plate2)],
+    motoRecResponses: [makeMotoRecLogits('1라87720', { peak: 2 })],
   });
-  const runtime = makeTestRuntime(mock);
+  const runtime = makeTestRuntime(mock, async url => {
+    loaded.push(url);
+    return defaultLoadBytes(url);
+  });
   const bitmaps = [];
   const decodeImage = async file => {
     if (file.unsupported) throw new Error('decode failed');
@@ -537,18 +588,23 @@ test('전체 파이프라인: 1줄·2줄·다중 사진, 중단, 디코딩 불�
   assert.deepEqual(result[0].fileIndices, [0, 2]);
   assert.equal(mock.calls.recRuns.length, 2, '1줄·2줄 크롭 모두 인식');
   assert.ok(mock.calls.recRuns.every(tensor => tensor.dims[1] === 3 && tensor.dims[2] === 64 && tensor.dims[3] === 320));
-  assert.equal(mock.calls.create.length, 2, 'det·rec 세션 각 1회');
-  assert.deepEqual(mock.calls.create.map(c => c.options), [
-    { executionProviders: ['wasm'] },
-    { executionProviders: ['wasm'] },
-  ]);
+  assert.equal(mock.calls.motoRecRuns.length, 1, '2줄(classId 1) 탐지에서만 이륜차 인식 실행');
+  assert.ok(mock.calls.motoRecRuns.every(tensor => tensor.dims[1] === 3 && tensor.dims[2] === 96 && tensor.dims[3] === 192));
+  assert.equal(mock.calls.create.length, 3, 'det·자동차 rec·이륜차 rec 세션 각 1회');
+  assert.ok(mock.calls.create.every(c => c.options.executionProviders[0] === 'wasm'));
+  assert.ok(loaded.includes(`${SELF_ORIGIN}/models/moto_config.json`));
+  assert.ok(loaded.includes(`${SELF_ORIGIN}/models/moto_rec_v2_int8.onnx`));
 
+  const oneLineLoaded = [];
   const oneLineMock = makeMockOrt({
     detResponses: [detOneLine],
     recResponses: [makeRecLogits(plate1)],
   });
   const oneLineResult = await detectAndRecognizePlates([{ name: 'one.jpg' }], {
-    ortRuntime: makeTestRuntime(oneLineMock),
+    ortRuntime: makeTestRuntime(oneLineMock, async url => {
+      oneLineLoaded.push(url);
+      return defaultLoadBytes(url);
+    }),
     decodeImage,
     readBitmapRgba: readFakeBitmapRgba,
   });
@@ -556,6 +612,8 @@ test('전체 파이프라인: 1줄·2줄·다중 사진, 중단, 디코딩 불�
   assert.equal(oneLineResult[0].plate, plate1);
   assert.equal(oneLineResult[0].is2Line, false);
   assert.equal(oneLineResult[0].matchedPhotos, 1);
+  assert.equal(oneLineMock.calls.motoRecRuns.length, 0, '1줄 승용차는 이륜차 인식을 실행하지 않는다');
+  assert.equal(oneLineLoaded.some(url => url.includes('moto_')), false, '1줄 승용차는 이륜차 모델·설정을 로드하지 않는다');
 
   // shouldAbort가 참이면 다음 단계로 진입하지 않고 []를 반환한다.
   const beforeAbort = bitmaps.length;
@@ -759,7 +817,7 @@ test('infer.js 새 분석 요청은 이전 세대 번호판 결과를 푸시하�
 
 test('정적 보안 검사: 금지 토큰 0건', () => {
   const forbidden = ['chrome.', 'localStorage', 'sessionStorage', 'indexedDB', 'document.cookie', 'fetch(', 'XMLHttpRequest'];
-  for (const path of ['src/infer.js', 'src/platePipeline.js']) {
+  for (const path of ['src/infer.js', 'src/platePipeline.js', 'src/motoPipeline.js']) {
     const source = readFileSync(path, 'utf8');
     for (const token of forbidden) assert.equal(source.includes(token), false, `${path}: ${token}`);
   }

@@ -1,9 +1,20 @@
 // 원본 해상도 4-corner 번호판 탐지·보정·2줄 스티칭·CTC 인식·가중 투표 파이프라인입니다.
 // plate_decoder_core.dart / plate_cropper.dart / plate_ocr.py 수학과 동일합니다.
 import ortRuntime from './ortRuntime.js';
+import {
+  MOTO_KEYPOINT_EXPAND_FACTOR,
+  MOTO_NEW_PLATE_REGEX,
+  MOTO_REC_MODEL_PATH,
+  MOTO_OLD_PLATE_REGEX,
+  loadMotoConfig,
+  normalizeMotoPlate,
+  recognizeMotoCrop,
+  selectBestPlateCandidate,
+  shouldRunMotoRecognition,
+} from './motoPipeline.js';
 
 export const PLATE_DET_MODEL_PATH = 'models/plate_det_r3_int8.onnx';
-export const PLATE_REC_MODEL_PATH = 'models/plate_rec_hd_r5_int8.onnx';
+export const PLATE_REC_MODEL_PATH = 'models/plate_rec_hd_v6b_int8.onnx';
 
 export const DET_INPUT_SIZE = 640;
 export const DET_STRIDES = [8, 16, 32];
@@ -444,8 +455,8 @@ function cropRectAndResize(src, srcW, srcH, rect, dstW, dstH) {
 
 export function warpPlateCropRgba(sourceRgba, srcW, srcH, detection, options = {}) {
   const is2Line = Boolean(options.is2Line ?? detection.is2Line);
-  const outW = is2Line ? TWO_LINE_WARP_SIZE[0] : ONE_LINE_SIZE[0];
-  const outH = is2Line ? TWO_LINE_WARP_SIZE[1] : ONE_LINE_SIZE[1];
+  const outW = options.outWidth ?? (is2Line ? TWO_LINE_WARP_SIZE[0] : ONE_LINE_SIZE[0]);
+  const outH = options.outHeight ?? (is2Line ? TWO_LINE_WARP_SIZE[1] : ONE_LINE_SIZE[1]);
   const quad = expandQuad(detection.keypoints, options.expandFactor ?? KEYPOINT_EXPAND_FACTOR);
   const usable = quad && isUsableQuad(quad, srcW, srcH);
 
@@ -520,7 +531,7 @@ export function rgbaToRecTensor(rgba, width = REC_WIDTH, height = REC_HEIGHT) {
   return tensor;
 }
 
-export function ctcGreedyDecode(logits, charset = PLATE_CHARSET) {
+export function ctcGreedyDecode(logits, charset = PLATE_CHARSET, blankIndex = CTC_BLANK_INDEX) {
   const values = logits && typeof logits === 'object' && 'data' in logits ? logits.data : logits;
   if (!values || values.length === 0) return { text: '', meanConf: 0, minConf: 0 };
   const classes = charset.length + 1;
@@ -547,10 +558,10 @@ export function ctcGreedyDecode(logits, charset = PLATE_CHARSET) {
   }
   const chars = [];
   const probs = [];
-  let prev = 0;
+  let prev = blankIndex;
   for (let t = 0; t < totalSteps; t++) {
     const idx = predIds[t];
-    if (idx !== CTC_BLANK_INDEX && idx !== prev && idx >= 1 && idx <= charset.length) {
+    if (idx !== blankIndex && idx !== prev && idx >= 1 && idx <= charset.length) {
       chars.push(charset[idx - 1]);
       probs.push(predProbs[t]);
       prev = idx;
@@ -590,7 +601,18 @@ export function aggregatePlateCandidates(observations, options = {}) {
   const maxCandidates = options.maxCandidates ?? 4;
   const bestPerPhoto = new Map();
   for (const raw of Array.isArray(observations) ? observations : []) {
-    const plate = normalizeKoreanPlate(raw.plate ?? raw.text);
+    const rawPlate = raw.plate ?? raw.text;
+    const trimmed = typeof rawPlate === 'string' ? rawPlate.trim() : '';
+    let plate = null;
+    if (raw.plateType === 'moto') {
+      plate = options.sigunguDict
+        ? normalizeMotoPlate(rawPlate, options.sigunguDict)
+        : (MOTO_NEW_PLATE_REGEX.test(trimmed) || MOTO_OLD_PLATE_REGEX.test(trimmed) ? trimmed : null);
+    } else {
+      plate = normalizeKoreanPlate(rawPlate);
+      if (!plate && options.sigunguDict) plate = normalizeMotoPlate(rawPlate, options.sigunguDict);
+      else if (!plate && MOTO_NEW_PLATE_REGEX.test(trimmed)) plate = trimmed;
+    }
     if (!plate) continue;
     const detScore = Number.isFinite(raw.detScore) ? clamp(raw.detScore, 0, 1) : 0;
     const meanConf = Number.isFinite(raw.meanConf) ? clamp(raw.meanConf, 0, 1) : 0;
@@ -667,6 +689,8 @@ export async function detectAndRecognizePlates(files, options = {}) {
 
   const observations = [];
   let recSession = null;
+  let motoSession = null;
+  let motoConfig = null;
 
   for (let fileIndex = 0; fileIndex < files.length; fileIndex++) {
     if (shouldAbort()) return [];
@@ -690,7 +714,12 @@ export async function detectAndRecognizePlates(files, options = {}) {
       });
       for (const detection of detectionSet.detections) {
         if (shouldAbort()) return [];
-        const expanded = expandQuad(detection.keypoints, options.expandFactor ?? KEYPOINT_EXPAND_FACTOR);
+        const runMoto = shouldRunMotoRecognition(detection);
+        const carExpandFactor = options.expandFactor ?? KEYPOINT_EXPAND_FACTOR;
+        const regionExpandFactor = runMoto
+          ? Math.max(carExpandFactor, MOTO_KEYPOINT_EXPAND_FACTOR)
+          : carExpandFactor;
+        const expanded = expandQuad(detection.keypoints, regionExpandFactor);
         let subX = 0;
         let subY = 0;
         let subW = bitmap.width;
@@ -713,9 +742,11 @@ export async function detectAndRecognizePlates(files, options = {}) {
         subH = clamp(Math.ceil(maxY) - subY, 1, bitmap.height - subY);
         const regionRgba = readBitmapRgba(bitmap, subX, subY, subW, subH);
         const shiftedDetection = shiftDetection(detection, -subX, -subY);
+
+        let carCandidate = null;
         let warped = warpPlateCropRgba(regionRgba, subW, subH, shiftedDetection, {
           is2Line: detection.is2Line,
-          expandFactor: options.expandFactor ?? KEYPOINT_EXPAND_FACTOR,
+          expandFactor: carExpandFactor,
         });
         if (detection.is2Line) warped = stitchTwoLineRgba(warped.rgba, warped.width, warped.height);
         const recTensorValue = rgbaToRecTensor(warped.rgba, warped.width, warped.height);
@@ -723,14 +754,41 @@ export async function detectAndRecognizePlates(files, options = {}) {
         if (!recSession) recSession = await runtime.getOrCreateSession(PLATE_REC_MODEL_PATH);
         const decoded = await runRecognition(recSession, runtime, recTensor, shouldAbort);
         if (!decoded) return [];
-        const plate = normalizeKoreanPlate(decoded.text);
-        if (!plate) continue;
+        const carPlate = normalizeKoreanPlate(decoded.text);
+        if (carPlate) {
+          carCandidate = {
+            plate: carPlate,
+            meanConf: decoded.meanConf,
+            minConf: decoded.minConf,
+            detScore: detection.score,
+            is2Line: detection.is2Line,
+            plateType: 'car',
+          };
+        }
+
+        let motoCandidate = null;
+        if (runMoto) {
+          if (!motoConfig) motoConfig = await loadMotoConfig(runtime);
+          if (!motoSession) motoSession = await runtime.getOrCreateSession(MOTO_REC_MODEL_PATH);
+          motoCandidate = await recognizeMotoCrop(regionRgba, subW, subH, shiftedDetection, {
+            warpPlateCropRgba,
+            ctcGreedyDecode,
+            runtime,
+            motoSession,
+            config: motoConfig,
+            shouldAbort,
+          });
+        }
+        if (shouldAbort()) return [];
+        const chosen = selectBestPlateCandidate(carCandidate, motoCandidate);
+        if (!chosen) continue;
         observations.push({
-          plate,
-          meanConf: decoded.meanConf,
-          minConf: decoded.minConf,
+          plate: chosen.plate,
+          meanConf: chosen.meanConf,
+          minConf: chosen.minConf,
           detScore: detection.score,
           is2Line: detection.is2Line,
+          plateType: chosen.plateType,
           fileIndex,
           imageWidth: bitmap.width,
           imageHeight: bitmap.height,
@@ -743,5 +801,5 @@ export async function detectAndRecognizePlates(files, options = {}) {
     }
   }
   if (shouldAbort()) return [];
-  return aggregatePlateCandidates(observations);
+  return aggregatePlateCandidates(observations, { sigunguDict: motoConfig?.sigungu_dict });
 }
