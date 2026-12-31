@@ -1,2 +1,3 @@
 .sr-extension-host { position: fixed !important; z-index: 2147483646 !important; box-sizing: border-box !important; display: block; min-width: 0; max-width: calc(100vw - 24px); max-height: calc(100vh - 24px); color-scheme: light dark; }
 .sr-extension-host[hidden] { display: none !important; }
+.sr-autofill-host { display: block; position: static; width: 100%; margin: 0 0 10px 0; box-sizing: border-box; color-scheme: light dark; }

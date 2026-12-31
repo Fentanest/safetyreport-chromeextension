@@ -365,10 +365,11 @@
   document.addEventListener('pointerdown',event=>{
     const path=event.composedPath();
     // Outside-click dismissal belongs to the vehicle panel only, regardless of map DOM.
+    const autofillHost=document.getElementById('sr-autofill-card-host');
     const insideTracked=['vehicle','address'].some(kind => {
       const s=states[kind];
       return (s.node && path.includes(s.node)) || (panels[kind] && path.includes(panels[kind].host));
-    });
+    }) || (autofillHost && path.includes(autofillHost));
     if(insideTracked)return;
     if(states.vehicle.open)hide('vehicle',true);
   },true);

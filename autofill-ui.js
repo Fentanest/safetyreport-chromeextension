@@ -1,0 +1,667 @@
+'use strict';
+(() => {
+  if (window.__srAutofillUiLoaded) return;
+  window.__srAutofillUiLoaded = true;
+
+  const CHANNEL = 'sr-autofill-bridge-v1';
+  const HOST_ID = 'sr-autofill-card-host';
+  const HOLDER_ID = 'raonkuploader_holder_kupload1';
+  const FRAME_ID = 'raonkuploader_frame_kupload1';
+  const BRIDGE_TIMEOUT_MS = 10000;
+  const INFER_TIMEOUT_MS = 15000;
+  const NO_API_MESSAGE = '신고 화면 구조가 바뀌어 자동 첨부를 사용할 수 없습니다. 아래 기본 첨부 기능을 이용해 주세요.';
+  const ATTACH_ONLY_MESSAGE = '일부 파일은 지원하지 않는 형식이라 첨부만 진행했습니다.';
+  const NO_VEHICLE_MESSAGE = '차량번호 없음이 선택되어 있어 입력하지 않았습니다';
+
+  let theme = 'system';
+  let host = null;
+  let root = null;
+  let mountedHolder = null;
+  let mounted = null;
+  let dropGeneration = 0;
+  let bridgeSeq = 0;
+  let baselinePromise = Promise.resolve();
+  let state = createEmptyState();
+  const pendingBridge = new Map();
+
+  let inferFrame = null;
+  let inferReady = null;
+  let inferReadyResolve = null;
+  let inferReadyDone = false;
+  let inferSeq = 0;
+  const pendingInfer = new Map();
+
+  function createEmptyState() {
+    return {
+      initialDatetime: null,
+      lastKnownDatetime: null,
+      appliedLocation: null,
+      userEditedDatetime: false,
+      userEditedLocation: false,
+      abort: null,
+    };
+  }
+
+  const themeValue = () => theme === 'system'
+    ? (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light')
+    : theme;
+  const applyTheme = () => {
+    if (host) host.dataset.srTheme = themeValue();
+  };
+
+  try {
+    if (typeof chrome !== 'undefined' && chrome.storage?.sync) {
+      chrome.storage.sync.get('theme', values => {
+        theme = values && values.theme ? values.theme : 'system';
+        applyTheme();
+      });
+      chrome.storage.onChanged.addListener((changes, area) => {
+        if (area === 'sync' && changes.theme) {
+          theme = changes.theme.newValue || 'system';
+          applyTheme();
+        }
+      });
+    }
+  } catch {
+    // Storage access is unavailable in some isolated harnesses; system theme still works.
+  }
+  try {
+    matchMedia('(prefers-color-scheme: dark)').addEventListener('change', applyTheme);
+  } catch {
+    // Older media query implementations do not support change listeners.
+  }
+
+  window.addEventListener('message', event => {
+    if (event.source !== window) return;
+    if (event.origin !== location.origin) return;
+    const data = event.data;
+    if (!data || data.channel !== CHANNEL || data.dir !== 'from-main') return;
+    const pending = pendingBridge.get(data.requestId);
+    if (pending) pending(data);
+  });
+
+  function callBridge(command, payload = {}) {
+    return new Promise(resolve => {
+      const requestId = `sr-bridge-${++bridgeSeq}`;
+      let timer = null;
+      const finish = value => {
+        if (!pendingBridge.has(requestId)) return;
+        pendingBridge.delete(requestId);
+        if (timer) clearTimeout(timer);
+        resolve(value);
+      };
+      pendingBridge.set(requestId, finish);
+      timer = setTimeout(() => finish({ ok: false, errorCode: 'BRIDGE_TIMEOUT' }), BRIDGE_TIMEOUT_MS);
+      window.postMessage({ channel: CHANNEL, dir: 'to-main', requestId, command, ...payload }, location.origin);
+    });
+  }
+
+  const bridgeIsAlive = () => !!window.__srAutofillBridgeV1Active;
+
+  window.addEventListener('message', event => {
+    if (!inferFrame || event.source !== inferFrame.contentWindow) return;
+    const expectedOrigin = 'chrome-extension://' + chrome.runtime.id;
+    if (event.origin !== expectedOrigin) return;
+    const data = event.data;
+    if (!data || typeof data.type !== 'string') return;
+    if (data.type === 'SR_INFER_READY') {
+      inferReadyDone = true;
+      if (inferReadyResolve) inferReadyResolve();
+      return;
+    }
+    if (data.type === 'SR_INFER_RESULT') {
+      const pending = pendingInfer.get(data.requestId);
+      if (!pending) return;
+      pendingInfer.delete(data.requestId);
+      if (data.ok) pending.resolve(data.result);
+      else pending.reject(new Error(data.errorCode || 'ANALYZE_FAILED'));
+    }
+  });
+
+  function ensureInferFrame() {
+    if (inferFrame && inferFrame.isConnected) return inferFrame;
+    const frame = document.createElement('iframe');
+    frame.src = chrome.runtime.getURL('infer.html');
+    frame.setAttribute('aria-hidden', 'true');
+    frame.tabIndex = -1;
+    frame.style.cssText = 'position:fixed;width:0;height:0;border:0;pointer-events:none;opacity:0;';
+    inferReadyDone = false;
+    inferReady = new Promise(resolve => {
+      inferReadyResolve = resolve;
+    });
+    (document.body || document.documentElement).appendChild(frame);
+    inferFrame = frame;
+    return frame;
+  }
+
+  async function waitForInferReady() {
+    if (inferReadyDone) return;
+    let timer = null;
+    try {
+      await Promise.race([
+        inferReady,
+        new Promise((_, reject) => {
+          timer = setTimeout(() => reject(new Error('INFER_READY_TIMEOUT')), INFER_TIMEOUT_MS);
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
+  async function analyzeViaInferFrame(files) {
+    const frame = ensureInferFrame();
+    const expectedOrigin = 'chrome-extension://' + chrome.runtime.id;
+    await waitForInferReady();
+    const requestId = `sr-infer-${++inferSeq}`;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        pendingInfer.delete(requestId);
+        reject(new Error('ANALYZE_TIMEOUT'));
+      }, INFER_TIMEOUT_MS);
+      pendingInfer.set(requestId, {
+        resolve: result => {
+          clearTimeout(timer);
+          resolve(result);
+        },
+        reject: error => {
+          clearTimeout(timer);
+          reject(error);
+        },
+      });
+      frame.contentWindow.postMessage({ type: 'SR_INFER_ANALYZE', requestId, files }, expectedOrigin);
+    });
+  }
+
+  async function analyzeFiles(files) {
+    if (typeof window.__srAutofillAnalyzeOverride === 'function') {
+      const override = await window.__srAutofillAnalyzeOverride(files);
+      if (override && typeof override === 'object' && 'ok' in override && 'result' in override) {
+        if (!override.ok) throw new Error(override.errorCode || 'ANALYZE_FAILED');
+        return override.result;
+      }
+      if (!override) throw new Error('ANALYZE_EMPTY');
+      return override;
+    }
+    return analyzeViaInferFrame(files);
+  }
+
+  const CARD_STYLES = `
+:host { all: initial; display: block; }
+.sr-autofill-card { display: flex; flex-direction: column; gap: 10px; padding: 14px; background: var(--sr-surface); border: 1px solid var(--sr-border); border-radius: var(--sr-radius); box-shadow: var(--sr-shadow); color: var(--sr-text); font: 400 var(--sr-font-body)/1.5 var(--sr-font); }
+.sr-autofill-head { display: flex; flex-direction: column; gap: 4px; }
+.sr-autofill-heading { display: flex; align-items: center; gap: 8px; font-size: var(--sr-font-title); font-weight: 700; line-height: 22px; }
+.sr-autofill-caption { color: var(--sr-text-muted); font-size: var(--sr-font-meta); line-height: 18px; }
+.sr-autofill-drop { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px; min-height: 76px; padding: 12px; border: 1.5px dashed var(--sr-control-border); border-radius: var(--sr-radius-sm); background: var(--sr-surface-2); text-align: center; cursor: pointer; }
+.sr-autofill-drop:hover, .sr-autofill-drop--over { border-color: var(--sr-primary); background: var(--sr-primary-soft); }
+.sr-autofill-drop-title { font-weight: 650; }
+.sr-autofill-drop-hint { color: var(--sr-text-muted); font-size: var(--sr-font-meta); }
+.sr-autofill-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.sr-autofill-messages { display: flex; flex-direction: column; gap: 6px; }
+.sr-autofill-message { padding: 7px 10px; border: 1px solid var(--sr-border); border-radius: var(--sr-radius-sm); background: var(--sr-surface-2); font-size: var(--sr-font-meta); line-height: 18px; }
+.sr-autofill-message--ok { border-color: var(--sr-tone-accept-border); background: var(--sr-tone-accept-bg); color: var(--sr-tone-accept-fg); }
+.sr-autofill-message--warn { border-color: var(--sr-tone-partial-border); background: var(--sr-tone-partial-bg); color: var(--sr-tone-partial-fg); }
+.sr-autofill-message--error { border-color: var(--sr-tone-reject-border); background: var(--sr-tone-reject-bg); color: var(--sr-tone-reject-fg); }
+.sr-autofill-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.sr-autofill-chip { min-height: 28px; padding: 3px 8px; font-size: var(--sr-font-meta) !important; line-height: 18px; }
+`;
+
+  function findHolder() {
+    const holderEl = document.getElementById(HOLDER_ID);
+    const frameEl = document.getElementById(FRAME_ID);
+    if (!holderEl || !frameEl) return null;
+    if (!holderEl.parentNode) return null;
+    return holderEl;
+  }
+
+  function datetimeSnapshot(source) {
+    const snap = source || {};
+    return {
+      develDate: String(snap.develDate ?? ''),
+      develHH: String(snap.develHH ?? ''),
+      develMM: String(snap.develMM ?? ''),
+    };
+  }
+
+  function sameDatetime(a, b) {
+    if (!a || !b) return false;
+    return a.develDate === b.develDate && a.develHH === b.develHH && a.develMM === b.develMM;
+  }
+
+  function locationSnapshot(source) {
+    const snap = source || {};
+    const lat = Number.isFinite(snap.lat) ? snap.lat : null;
+    const lon = Number.isFinite(snap.lon) ? snap.lon : null;
+    return { lat, lon, add1: String(snap.add1 ?? '') };
+  }
+
+  function haversineMeters(aLat, aLon, bLat, bLon) {
+    const toRad = value => (value * Math.PI) / 180;
+    const radius = 6371000;
+    const dLat = toRad(bLat - aLat);
+    const dLon = toRad(bLon - aLon);
+    const a = Math.sin(dLat / 2) * Math.sin(dLat / 2)
+      + Math.cos(toRad(aLat)) * Math.cos(toRad(bLat)) * Math.sin(dLon / 2) * Math.sin(dLon / 2);
+    return 2 * radius * Math.asin(Math.min(1, Math.sqrt(a)));
+  }
+
+  function hasLocationValue(loc) {
+    return (loc.add1 && loc.add1.trim() !== '') || loc.lat !== null || loc.lon !== null;
+  }
+
+  function computeUserFlags(snapshot) {
+    const currentDatetime = datetimeSnapshot(snapshot);
+    let userEditedDatetime = state.userEditedDatetime;
+    if (!userEditedDatetime && state.lastKnownDatetime && !sameDatetime(currentDatetime, state.lastKnownDatetime)) {
+      userEditedDatetime = true;
+    }
+    const currentLocation = locationSnapshot(snapshot);
+    let userEditedLocation = state.userEditedLocation;
+    if (!userEditedLocation) {
+      if (!hasLocationValue(currentLocation)) {
+        userEditedLocation = false;
+      } else if (!state.appliedLocation) {
+        userEditedLocation = true;
+      } else if (currentLocation.lat !== null && currentLocation.lon !== null) {
+        if (haversineMeters(currentLocation.lat, currentLocation.lon, state.appliedLocation.lat, state.appliedLocation.lon) > 100) {
+          userEditedLocation = true;
+        }
+      } else {
+        userEditedLocation = true;
+      }
+    }
+    return { userEditedDatetime, userEditedLocation };
+  }
+
+  function buildCard(hostEl, shadowRoot) {
+    for (const filename of ['ui-tokens.css', 'ui-components.css']) {
+      const link = document.createElement('link');
+      link.rel = 'stylesheet';
+      try {
+        link.href = chrome.runtime.getURL(filename);
+      } catch {
+        link.href = filename;
+      }
+      shadowRoot.append(link);
+    }
+    const style = document.createElement('style');
+    style.textContent = CARD_STYLES;
+    shadowRoot.append(style);
+    const shell = document.createElement('div');
+    shell.className = 'sr-ui sr-autofill-card';
+    shell.innerHTML = `
+      <section class="sr-autofill-card">
+        <header class="sr-autofill-head">
+          <div class="sr-autofill-heading">사진 빠르게 첨부하기</div>
+          <p class="sr-autofill-caption">사진을 끌어다 놓으면 촬영 시각과 사진에 저장된 위치를 찾아 신고서에 채워 줍니다.</p>
+        </header>
+        <div class="sr-autofill-drop" data-role="dropzone" tabindex="0" role="button" aria-label="사진을 끌어다 놓는 곳">
+          <p class="sr-autofill-drop-title">여기에 사진을 끌어다 놓으세요</p>
+          <p class="sr-autofill-drop-hint">또는 아래 버튼으로 사진을 고를 수 있습니다.</p>
+        </div>
+        <div class="sr-autofill-actions">
+          <button type="button" class="sr-button sr-button--primary" data-role="pick">사진 고르기</button>
+          <input type="file" multiple accept="image/*,video/*" data-role="file-input" hidden>
+        </div>
+        <div class="sr-autofill-messages" data-role="messages" hidden></div>
+        <div class="sr-autofill-chips" data-role="chips" hidden></div>
+      </section>`;
+    shadowRoot.append(shell);
+    return {
+      host: hostEl,
+      root: shadowRoot,
+      shell,
+      dropzone: shell.querySelector('[data-role="dropzone"]'),
+      pick: shell.querySelector('[data-role="pick"]'),
+      fileInput: shell.querySelector('[data-role="file-input"]'),
+      messages: shell.querySelector('[data-role="messages"]'),
+      chips: shell.querySelector('[data-role="chips"]'),
+    };
+  }
+
+  function clearUi(ui) {
+    ui.messages.replaceChildren();
+    ui.messages.hidden = true;
+    ui.chips.replaceChildren();
+    ui.chips.hidden = true;
+  }
+
+  function addMessage(ui, text, tone = 'info') {
+    const item = document.createElement('p');
+    item.className = `sr-autofill-message sr-autofill-message--${tone}`;
+    item.setAttribute('role', 'status');
+    item.textContent = text;
+    ui.messages.append(item);
+    ui.messages.hidden = false;
+    return item;
+  }
+
+  function replaceWorkingMessage(item, text, tone = 'info') {
+    if (!item || !item.isConnected) return;
+    item.className = `sr-autofill-message sr-autofill-message--${tone}`;
+    item.textContent = text;
+  }
+
+  function addChip(ui, label, onClick) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'sr-button sr-autofill-chip';
+    button.textContent = label;
+    button.addEventListener('click', () => {
+      Promise.resolve(onClick()).catch(() => {});
+    });
+    ui.chips.append(button);
+    ui.chips.hidden = false;
+    return button;
+  }
+
+  async function applyDatetimeViaBridge(dt) {
+    if (!dt || typeof dt.dateDots !== 'string' || typeof dt.hh !== 'string' || typeof dt.mm !== 'string') {
+      return { ok: false, errorCode: 'INVALID_DATETIME' };
+    }
+    return callBridge('APPLY_DATETIME', { dateDots: dt.dateDots, hh: dt.hh, mm: dt.mm });
+  }
+
+  async function handleFiles(fileList) {
+    const files = Array.from(fileList || []);
+    if (!files.length || !mounted || !root) return;
+    const gen = ++dropGeneration;
+    const ui = mounted;
+    clearUi(ui);
+
+    await baselinePromise.catch(() => {});
+    if (gen !== dropGeneration || !root) return;
+
+    if (!bridgeIsAlive()) {
+      addMessage(ui, '이 화면에서는 사진 첨부 도우미를 사용할 수 없습니다.', 'warn');
+      return;
+    }
+    const queried = await callBridge('QUERY_STATE');
+    if (gen !== dropGeneration || !root) return;
+    if (!queried || !queried.ok) {
+      addMessage(ui, '신고 화면 상태를 확인하지 못했습니다. 잠시 후 다시 시도해 주세요.', 'error');
+      return;
+    }
+    const features = queried.features || {};
+    if (!features.hasRaonkApi) {
+      addMessage(ui, NO_API_MESSAGE, 'warn');
+      return;
+    }
+    const flags = computeUserFlags(queried.snapshot || {});
+
+    let analysis;
+    try {
+      analysis = await analyzeFiles(files);
+    } catch {
+      if (gen !== dropGeneration || !root) return;
+      addMessage(ui, '사진 정보를 읽지 못했습니다. 사진을 다시 골라 주세요.', 'error');
+      return;
+    }
+    if (gen !== dropGeneration || !root) return;
+
+    const working = addMessage(ui, '사진을 신고서에 첨부하는 중…', 'info');
+    const injected = await callBridge('INJECT_FILES', { files });
+    if (gen !== dropGeneration || !root) return;
+    if (!injected || !injected.ok) {
+      replaceWorkingMessage(working, '사진을 자동으로 첨부하지 못했습니다. 아래 기본 첨부 기능을 이용해 주세요.', 'error');
+      return;
+    }
+    replaceWorkingMessage(working, `사진 ${injected.injectedCount}장을 첨부했습니다.`, 'ok');
+
+    const result = analysis || {};
+    const hasDatetimeFields = !!features.hasDate && !!features.hasHH && !!features.hasMM;
+    const dateTime = result.datetime || null;
+    if (dateTime && hasDatetimeFields) {
+      if (!flags.userEditedDatetime) {
+        const applied = await applyDatetimeViaBridge(dateTime);
+        if (gen !== dropGeneration || !root) return;
+        if (applied && applied.ok) {
+          state.lastKnownDatetime = datetimeSnapshot(applied.applied);
+          addMessage(ui, `촬영 시각 적용됨: ${dateTime.dateDots} ${dateTime.hh}:${dateTime.mm}`, 'ok');
+        } else {
+          addMessage(ui, '촬영 시각을 채우지 못했습니다. 직접 입력해 주세요.', 'warn');
+        }
+      } else {
+        addMessage(ui, '촬영 시각은 직접 고치신 값이라 그대로 두었습니다. 필요하면 아래 버튼을 눌러 적용할 수 있습니다.', 'info');
+        addChip(ui, `촬영 시각 적용: ${dateTime.dateDots} ${dateTime.hh}:${dateTime.mm}`, async () => {
+          if (gen !== dropGeneration || !root) return;
+          const applied = await applyDatetimeViaBridge(dateTime);
+          if (gen !== dropGeneration || !root) return;
+          if (applied && applied.ok) {
+            state.lastKnownDatetime = datetimeSnapshot(applied.applied);
+            addMessage(ui, `촬영 시각 적용됨: ${dateTime.dateDots} ${dateTime.hh}:${dateTime.mm}`, 'ok');
+          } else {
+            addMessage(ui, '촬영 시각을 채우지 못했습니다. 직접 입력해 주세요.', 'warn');
+          }
+        });
+      }
+    }
+
+    const location = result.location || null;
+    if (location && Number.isFinite(location.lat) && Number.isFinite(location.lon)) {
+      if (!flags.userEditedLocation) {
+        const applied = await callBridge('APPLY_LOCATION', {
+          lat: location.lat,
+          lon: location.lon,
+          skipIfSiteAlreadySet: true,
+        });
+        if (gen !== dropGeneration || !root) return;
+        if (applied && applied.ok) {
+          state.appliedLocation = { lat: location.lat, lon: location.lon };
+          addMessage(ui, '사진에 저장된 위치 적용됨', 'ok');
+        } else {
+          addMessage(ui, '사진에 저장된 위치를 지도에 옮기지 못했습니다.', 'warn');
+        }
+      } else {
+        addMessage(ui, '지도 위치는 직접 지정하신 값이라 그대로 두었습니다. 필요하면 아래 버튼을 눌러 이동할 수 있습니다.', 'info');
+        addChip(ui, '사진에 저장된 위치로 이동', async () => {
+          if (gen !== dropGeneration || !root) return;
+          const applied = await callBridge('APPLY_LOCATION', {
+            lat: location.lat,
+            lon: location.lon,
+            skipIfSiteAlreadySet: false,
+          });
+          if (gen !== dropGeneration || !root) return;
+          if (applied && applied.ok) {
+            state.appliedLocation = { lat: location.lat, lon: location.lon };
+            addMessage(ui, '사진에 저장된 위치 적용됨', 'ok');
+          } else {
+            addMessage(ui, '사진에 저장된 위치를 지도에 옮기지 못했습니다.', 'warn');
+          }
+        });
+      }
+    }
+
+    const cuts = Array.isArray(result.cutCandidates) ? result.cutCandidates : [];
+    cuts.forEach((cut, index) => {
+      if (!cut || typeof cut !== 'object') return;
+      const cutDatetime = cut.datetime || null;
+      const cutLocation = cut.location || null;
+      const hasCutDatetime = !!(cutDatetime && hasDatetimeFields
+        && typeof cutDatetime.dateDots === 'string' && typeof cutDatetime.hh === 'string' && typeof cutDatetime.mm === 'string');
+      const hasCutLocation = !!(cutLocation && Number.isFinite(cutLocation.lat) && Number.isFinite(cutLocation.lon));
+      if (!hasCutDatetime && !hasCutLocation) return;
+      const label = cut.label ? String(cut.label) : `사진 ${index + 1}`;
+      addChip(ui, label, async () => {
+        if (gen !== dropGeneration || !root) return;
+        if (hasCutDatetime) {
+          const applied = await applyDatetimeViaBridge(cutDatetime);
+          if (gen !== dropGeneration || !root) return;
+          if (applied && applied.ok) {
+            state.lastKnownDatetime = datetimeSnapshot(applied.applied);
+            addMessage(ui, `촬영 시각 적용됨: ${cutDatetime.dateDots} ${cutDatetime.hh}:${cutDatetime.mm}`, 'ok');
+          }
+        }
+        if (hasCutLocation) {
+          const applied = await callBridge('APPLY_LOCATION', {
+            lat: cutLocation.lat,
+            lon: cutLocation.lon,
+            skipIfSiteAlreadySet: false,
+          });
+          if (gen !== dropGeneration || !root) return;
+          if (applied && applied.ok) {
+            state.appliedLocation = { lat: cutLocation.lat, lon: cutLocation.lon };
+            addMessage(ui, '사진에 저장된 위치 적용됨', 'ok');
+          }
+        }
+      });
+    });
+
+    const plates = Array.isArray(result.plateCandidates) ? result.plateCandidates : [];
+    plates.forEach(candidate => {
+      if (!candidate || typeof candidate.plate !== 'string' || !candidate.plate.trim()) return;
+      const rawConfidence = Number(candidate.confidence);
+      const percent = Number.isFinite(rawConfidence)
+        ? Math.round(rawConfidence <= 1 ? rawConfidence * 100 : rawConfidence)
+        : null;
+      const label = percent === null ? candidate.plate : `${candidate.plate} · ${percent}%`;
+      addChip(ui, label, async () => {
+        if (gen !== dropGeneration || !root) return;
+        const applied = await callBridge('APPLY_VEHICLE', { plate: candidate.plate });
+        if (gen !== dropGeneration || !root) return;
+        if (applied && applied.ok) {
+          addMessage(ui, `차량번호를 입력했습니다: ${candidate.plate}`, 'ok');
+        } else if (applied && applied.errorCode === 'NO_VEHICLE_CHECKED') {
+          addMessage(ui, NO_VEHICLE_MESSAGE, 'warn');
+        } else {
+          addMessage(ui, '차량번호를 입력하지 못했습니다. 직접 입력해 주세요.', 'warn');
+        }
+      });
+    });
+
+    if (Array.isArray(result.attachOnlyFiles) && result.attachOnlyFiles.length > 0) {
+      addMessage(ui, ATTACH_ONLY_MESSAGE, 'info');
+    }
+  }
+
+  function bindUi(ui, mountState) {
+    const abort = new AbortController();
+    mountState.abort = abort;
+    const { signal } = abort;
+
+    ui.pick.addEventListener('click', () => ui.fileInput.click(), { signal });
+    ui.dropzone.addEventListener('click', () => ui.fileInput.click(), { signal });
+    ui.dropzone.addEventListener('keydown', event => {
+      if (event.key === 'Enter' || event.key === ' ') {
+        event.preventDefault();
+        ui.fileInput.click();
+      }
+    }, { signal });
+    ui.dropzone.addEventListener('dragover', event => {
+      event.preventDefault();
+      ui.dropzone.classList.add('sr-autofill-drop--over');
+    }, { signal });
+    ui.dropzone.addEventListener('dragleave', () => {
+      ui.dropzone.classList.remove('sr-autofill-drop--over');
+    }, { signal });
+    ui.dropzone.addEventListener('drop', event => {
+      event.preventDefault();
+      ui.dropzone.classList.remove('sr-autofill-drop--over');
+      const dropped = event.dataTransfer && event.dataTransfer.files;
+      if (dropped) handleFiles(dropped);
+    }, { signal });
+    ui.fileInput.addEventListener('change', () => {
+      const picked = Array.from(ui.fileInput.files || []);
+      ui.fileInput.value = '';
+      if (picked.length) handleFiles(picked);
+    }, { signal });
+
+    document.addEventListener('input', event => {
+      if (!event.isTrusted) return;
+      const id = event.target && event.target.id;
+      if (id === 'DEVEL_DATE' || id === 'DEVEL_TIME_HH' || id === 'DEVEL_TIME_MM') {
+        mountState.userEditedDatetime = true;
+      }
+      if (id === 'add1' || id === 'C_A_W' || id === 'C_A_E') {
+        mountState.userEditedLocation = true;
+      }
+    }, true);
+    document.addEventListener('change', event => {
+      if (!event.isTrusted) return;
+      const id = event.target && event.target.id;
+      if (id === 'DEVEL_DATE' || id === 'DEVEL_TIME_HH' || id === 'DEVEL_TIME_MM') {
+        mountState.userEditedDatetime = true;
+      }
+      if (id === 'add1' || id === 'C_A_W' || id === 'C_A_E') {
+        mountState.userEditedLocation = true;
+      }
+    }, true);
+    document.addEventListener('pointerdown', event => {
+      if (!event.isTrusted) return;
+      const target = event.target;
+      if (target && typeof target.closest === 'function' && target.closest('#map')) {
+        mountState.userEditedLocation = true;
+      }
+    }, { capture: true, signal });
+  }
+
+  async function captureBaseline(mountState) {
+    if (!bridgeIsAlive()) return;
+    const answer = await callBridge('QUERY_STATE');
+    if (state !== mountState || !root) return;
+    if (!answer || !answer.ok) return;
+    const snapshot = answer.snapshot || {};
+    mountState.initialDatetime = datetimeSnapshot(snapshot);
+    mountState.lastKnownDatetime = datetimeSnapshot(snapshot);
+    if (hasLocationValue(locationSnapshot(snapshot))) {
+      mountState.userEditedLocation = true;
+    }
+  }
+
+  function unmount(removeHost) {
+    dropGeneration += 1;
+    if (state.abort) {
+      try {
+        state.abort.abort();
+      } catch {
+        // Ignore already-aborted mount listeners.
+      }
+    }
+    if (removeHost && host && host.parentNode) host.parentNode.removeChild(host);
+    host = null;
+    root = null;
+    mounted = null;
+    mountedHolder = null;
+    state = createEmptyState();
+    baselinePromise = Promise.resolve();
+  }
+
+  function mount(holderEl) {
+    unmount(true);
+    const mountState = createEmptyState();
+    state = mountState;
+    mountedHolder = holderEl;
+    const hostEl = document.createElement('div');
+    hostEl.id = HOST_ID;
+    hostEl.className = 'sr-autofill-host';
+    hostEl.dataset.srTheme = themeValue();
+    const shadow = hostEl.attachShadow({ mode: 'closed' });
+    const ui = buildCard(hostEl, shadow);
+    holderEl.parentNode.insertBefore(hostEl, holderEl);
+    host = hostEl;
+    root = shadow;
+    mounted = ui;
+    bindUi(ui, mountState);
+    baselinePromise = captureBaseline(mountState).catch(() => {});
+  }
+
+  function scan() {
+    if (!document.body) return;
+    const holderEl = findHolder();
+    if (!holderEl) {
+      if (host || mountedHolder) unmount(true);
+      return;
+    }
+    if (mountedHolder === holderEl && host && host.isConnected) {
+      if (host.parentNode === holderEl.parentNode && host.nextSibling !== holderEl) {
+        holderEl.parentNode.insertBefore(host, holderEl);
+      }
+      return;
+    }
+    mount(holderEl);
+  }
+
+  new MutationObserver(() => scan()).observe(document.documentElement, { childList: true, subtree: true });
+  window.addEventListener('hashchange', () => scan());
+  scan();
+})();
