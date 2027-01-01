@@ -50,7 +50,7 @@
 
 ## 사진 인식에 쓰인 공개 자료
 
-차량번호와 차종을 알아내는 기능은 공개된 자료로 학습했습니다. 쓰인 자료의 출처는 다음과 같습니다.
+사진에서 차량번호를 찾아 읽는 기능은 공개된 자료로 학습했습니다. 쓰인 자료의 출처는 다음과 같습니다.
 
 - AI-Hub(한국지능정보사회진흥원, NIA): `자동차 차종/연식/번호판 인식용 영상` (dataSetSn=172)
 - Roboflow Universe (CC BY 4.0): `school-2whgn/korea-carplate`, `pkc-4cbyd/-bmz60`, `yobyob/-ojokp`, `mikelud/license-plate-4-corner-detection`
