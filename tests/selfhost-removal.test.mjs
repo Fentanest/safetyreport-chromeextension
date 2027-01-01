@@ -101,7 +101,7 @@ test('migration: a newer recorded version is left alone', async () => {
 });
 test('1.3.0 code has no PC alarm listener, polling, notification or selfhost network path', () => {
   const sources = readdirSync('src').map(name => [name, readFileSync(`src/${name}`, 'utf8')]);
-  assert.deepEqual(sources.map(([name]) => name).sort(), ['background.js', 'exifParser.js', 'infer.js', 'inferCore.js', 'migration.js', 'motoPipeline.js', 'myReportsClient.js', 'ortRuntime.js', 'platePipeline.js']);
+  assert.deepEqual(sources.map(([name]) => name).sort(), ['background.js', 'exifParser.js', 'infer.js', 'inferCore.js', 'migration.js', 'motoPipeline.js', 'myReportsClient.js', 'ortRuntime.js', 'osdParser.js', 'osdPipeline.js', 'platePipeline.js']);
   const background = sources.find(([name]) => name === 'background.js')[1];
   for (const pattern of [/alarms/, /notifications\./, /onAlarm/, /X-API-Key/i, /X-SR-/i, /\/crawl\//, /permissions\.request/, /serverUrl/, /apiKey/])
     assert.doesNotMatch(background, pattern, String(pattern));

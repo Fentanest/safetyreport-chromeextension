@@ -1,4 +1,4 @@
-// ORT 런타임 보안·캐시, 원본 해상도 4-corner 번호판 파이프라인, 숨김 화면 2단계 스트리밍 검증입니다.
+// ORT 런타임 보안·캐시, 원본 해상도 4-corner 번호판 파이프라인, 숨김 화면 3단계 스트리밍 검증입니다.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -37,16 +37,35 @@ import {
   warpPlateCropRgba,
 } from '../src/platePipeline.js';
 import { MOTO_KEYPOINT_EXPAND_FACTOR, MOTO_REC_MODEL_PATH } from '../src/motoPipeline.js';
+import { OSD_DET_HEIGHT, OSD_DET_MODEL_PATH, OSD_DET_WIDTH, OSD_REC_HEIGHT, OSD_REC_MODEL_PATH, OSD_REC_WIDTH } from '../src/osdPipeline.js';
 
 const SELF_BASE = 'chrome-extension://selfext/infer.html';
 const SELF_ORIGIN = 'chrome-extension://selfext';
 const sigmoidInv = p => Math.log(p / (1 - p));
 
-function makeMockOrt({ detResponses = [], recResponses = [], motoRecResponses = [], onSessionCreate } = {}) {
-  const calls = { create: [], detRuns: [], recRuns: [], motoRecRuns: [], released: 0 };
+function makeMockOrt({
+  detResponses = [],
+  recResponses = [],
+  motoRecResponses = [],
+  osdDetResponses = [],
+  osdRecResponses = [],
+  failOsdDet = false,
+  onSessionCreate,
+} = {}) {
+  const calls = {
+    create: [],
+    detRuns: [],
+    recRuns: [],
+    motoRecRuns: [],
+    osdDetRuns: [],
+    osdRecRuns: [],
+    released: 0,
+  };
   const detQueue = [...detResponses];
   const recQueue = [...recResponses];
   const motoQueue = [...motoRecResponses];
+  const osdDetQueue = [...osdDetResponses];
+  const osdRecQueue = [...osdRecResponses];
   class Tensor {
     constructor(type, data, dims) {
       this.type = type;
@@ -65,12 +84,21 @@ function makeMockOrt({ detResponses = [], recResponses = [], motoRecResponses = 
           run: async feeds => {
             const tensor = feeds.images ?? feeds.input ?? Object.values(feeds)[0];
             if (feeds.images) {
+              if (tensor.dims?.[2] === OSD_DET_HEIGHT && tensor.dims?.[3] === OSD_DET_WIDTH) {
+                calls.osdDetRuns.push(tensor);
+                if (failOsdDet) throw new Error('OSD_DET_FAILED');
+                return osdDetQueue.shift() ?? { detections: new Float32Array(7) };
+              }
               calls.detRuns.push(tensor);
               return detQueue.shift();
             }
             if (tensor.dims?.[2] === 96 && tensor.dims?.[3] === 192) {
               calls.motoRecRuns.push(tensor);
               return motoQueue.shift();
+            }
+            if (tensor.dims?.[2] === OSD_REC_HEIGHT && tensor.dims?.[3] === OSD_REC_WIDTH) {
+              calls.osdRecRuns.push(tensor);
+              return osdRecQueue.shift();
             }
             calls.recRuns.push(tensor);
             return recQueue.shift();
@@ -85,8 +113,11 @@ function makeMockOrt({ detResponses = [], recResponses = [], motoRecResponses = 
 
 const motoConfigBytes = new Uint8Array(readFileSync('models/moto_config.json'));
 const motoCharset = JSON.parse(new TextDecoder().decode(motoConfigBytes)).chars;
+const osdConfigBytes = new Uint8Array(readFileSync('models/osd_config.json'));
+const osdCharset = JSON.parse(new TextDecoder().decode(osdConfigBytes)).chars;
 const defaultLoadBytes = async url => (
-  String(url).endsWith('/models/moto_config.json') ? motoConfigBytes : new Uint8Array([1, 2, 3])
+  String(url).endsWith('/models/moto_config.json') ? motoConfigBytes
+    : (String(url).endsWith('/models/osd_config.json') ? osdConfigBytes : new Uint8Array([1, 2, 3]))
 );
 
 function makeTestRuntime(mockOrt, loadBytes = defaultLoadBytes) {
@@ -171,6 +202,39 @@ function makeMotoRecLogits(text, { peak = 12, repeat = 2, steps = 96 } = {}) {
       const t = 1 + index * (repeat + 1) + r;
       if (t < steps) logits[t * classes + id] = peak;
     }
+  });
+  return { logits };
+}
+
+function makeOsdDetOutput(specs, totalAnchors = 16) {
+  const sigmoidInv = p => Math.log(p / (1 - p));
+  const out = new Float32Array(totalAnchors * 7);
+  out.fill(-8);
+  for (const spec of specs) {
+    const base = (spec.anchor ?? 0) * 7;
+    out[base] = spec.cx ?? 800;
+    out[base + 1] = spec.cy ?? 96;
+    out[base + 2] = spec.w ?? 400;
+    out[base + 3] = spec.h ?? 60;
+    out[base + 4] = sigmoidInv(spec.obj ?? 0.95);
+    out[base + 5] = sigmoidInv(spec.cls0 ?? 0.95);
+    out[base + 6] = sigmoidInv(spec.cls1 ?? 0.02);
+  }
+  return { detections: out };
+}
+
+function makeOsdRecLogits(text, { peak = 12, steps = 64 } = {}) {
+  const classes = osdCharset.length + 1;
+  const logits = new Float32Array(steps * classes);
+  let cursor = 1;
+  [...text].forEach(ch => {
+    const id = osdCharset.indexOf(ch) + 1;
+    assert.ok(id >= 1, `osd charset missing ${ch}`);
+    for (let r = 0; r < 2; r++) {
+      if (cursor < steps) logits[cursor * classes + id] = peak;
+      cursor++;
+    }
+    cursor++;
   });
   return { logits };
 }
@@ -631,7 +695,7 @@ test('전체 파이프라인: 1줄·2줄·다중 사진, 중단, 디코딩 불�
   assert.equal(bitmaps.length, beforeAbort + 1, '파일 중간 중단 시 다음 파일을 디코딩하지 않는다');
 });
 
-test('infer.js 2단계 스트리밍: 1단계 즉시 응답 후 generation 최신 요청만 결과 푸시', async () => {
+test('infer.js 3단계 스트리밍: 1단계 즉시 응답 후 OSD·번호판 순서로 최신 요청만 결과 푸시', async () => {
   const saved = {
     window: globalThis.window,
     document: globalThis.document,
@@ -640,6 +704,7 @@ test('infer.js 2단계 스트리밍: 1단계 즉시 응답 후 generation 최신
     createImageBitmap: globalThis.createImageBitmap,
     ortGetSession: ortRuntime.getOrCreateSession,
     ortCreateTensor: ortRuntime.createTensor,
+    ortLoadBytes: ortRuntime.loadSameOriginBytes,
   };
   const messages = [];
   const listeners = [];
@@ -664,13 +729,25 @@ test('infer.js 2단계 스트리밍: 1단계 즉시 응답 후 generation 최신
     }),
   };
 
+  const osdTimeText = '2026.12.30 07:28:01';
   const mock = makeMockOrt({
     detResponses: [makeDetOutput([{ stride: 8, gx: 0, gy: 0, cx: 320, cy: 320, w: 200, h: 60 }])],
     recResponses: [makeRecLogits('12가3456')],
+    osdDetResponses: [
+      makeOsdDetOutput([{ anchor: 0 }]),
+      makeOsdDetOutput([]),
+    ],
+    osdRecResponses: [
+      makeOsdRecLogits(osdTimeText),
+      makeOsdRecLogits(osdTimeText),
+    ],
   });
   const runtime = makeTestRuntime(mock);
   ortRuntime.getOrCreateSession = (...args) => runtime.getOrCreateSession(...args);
   ortRuntime.createTensor = (...args) => runtime.createTensor(...args);
+  ortRuntime.loadSameOriginBytes = async path => (
+    path === 'models/osd_config.json' ? osdConfigBytes : new Uint8Array([1, 2, 3])
+  );
   globalThis.createImageBitmap = async () => makeFakeBitmap(1000, 700);
 
   try {
@@ -704,15 +781,33 @@ test('infer.js 2단계 스트리밍: 1단계 즉시 응답 후 generation 최신
       }],
     });
     const first = messages.find(m => m.payload.type === 'SR_INFER_RESULT');
-    assert.ok(first, '1단계 응답은 2단계 완료를 기다리지 않는다');
+    assert.ok(first, '1단계 응답은 2·3단계 완료를 기다리지 않는다');
     assert.equal(first.payload.requestId, 'req-1');
     assert.equal(first.payload.generation, 1);
+    assert.equal(first.payload.osdPending, true);
     assert.equal(first.payload.platesPending, true);
     await platesDone;
+
+    const types = messages.map(m => m.payload.type);
+    const resultIndex = types.indexOf('SR_INFER_RESULT');
+    const osdIndex = types.indexOf('SR_INFER_OSD_RESULT');
+    const platesIndex = types.indexOf('SR_INFER_PLATES_RESULT');
+    assert.ok(resultIndex >= 0 && osdIndex > resultIndex, 'SR_INFER_RESULT 다음에 OSD 결과');
+    assert.ok(platesIndex > osdIndex, 'OSD 결과 다음에 번호판 결과');
+
+    const osd = messages.find(m => m.payload.type === 'SR_INFER_OSD_RESULT');
+    assert.equal(osd.payload.ok, true);
+    assert.equal(osd.payload.datetime.isoLocal, '2026-12-30T07:28:01');
+    assert.equal(osd.payload.location, null);
+    assert.deepEqual(osd.payload.cutCandidates, []);
+    assert.equal(osd.origin, 'https://safetyreport.go.kr');
+
     const second = messages.find(m => m.payload.type === 'SR_INFER_PLATES_RESULT');
     assert.equal(second.payload.ok, true);
     assert.equal(second.payload.plateCandidates[0].plate, '12가3456');
     assert.equal(second.origin, 'https://safetyreport.go.kr');
+    assert.equal(mock.calls.osdDetRuns.length, 2);
+    assert.equal(mock.calls.detRuns.length, 1);
   } finally {
     globalThis.window = saved.window;
     globalThis.document = saved.document;
@@ -721,10 +816,11 @@ test('infer.js 2단계 스트리밍: 1단계 즉시 응답 후 generation 최신
     globalThis.createImageBitmap = saved.createImageBitmap;
     ortRuntime.getOrCreateSession = saved.ortGetSession;
     ortRuntime.createTensor = saved.ortCreateTensor;
+    ortRuntime.loadSameOriginBytes = saved.ortLoadBytes;
   }
 });
 
-test('infer.js 새 분석 요청은 이전 세대 번호판 결과를 푸시하지 않는다', async () => {
+test('infer.js 새 분석 요청은 이전 세대 OSD·번호판 결과를 모두 푸시하지 않는다', async () => {
   const saved = {
     window: globalThis.window,
     document: globalThis.document,
@@ -733,6 +829,7 @@ test('infer.js 새 분석 요청은 이전 세대 번호판 결과를 푸시하�
     createImageBitmap: globalThis.createImageBitmap,
     ortGetSession: ortRuntime.getOrCreateSession,
     ortCreateTensor: ortRuntime.createTensor,
+    ortLoadBytes: ortRuntime.loadSameOriginBytes,
   };
   const messages = [];
   const listeners = [];
@@ -768,10 +865,13 @@ test('infer.js 새 분석 요청은 이전 세대 번호판 결과를 푸시하�
   const runtime = makeTestRuntime(mock);
   ortRuntime.getOrCreateSession = async path => {
     const session = await runtime.getOrCreateSession(path);
-    if (!slow || path !== PLATE_DET_MODEL_PATH) return session;
+    if (!slow || path !== OSD_DET_MODEL_PATH) return session;
     return { run: async feeds => { await gate; return session.run(feeds); } };
   };
   ortRuntime.createTensor = (...args) => runtime.createTensor(...args);
+  ortRuntime.loadSameOriginBytes = async path => (
+    path === 'models/osd_config.json' ? osdConfigBytes : new Uint8Array([1, 2, 3])
+  );
 
   try {
     await import('../src/infer.js?stream=cancel');
@@ -800,6 +900,24 @@ test('infer.js 새 분석 요청은 이전 세대 번호판 결과를 푸시하�
     await doneGen3;
     gateResolve();
     await new Promise(resolve => setImmediate(resolve));
+
+    const gen2Osd = messages.filter(m => m.payload.type === 'SR_INFER_OSD_RESULT' && m.payload.generation === 2);
+    const gen2Plates = messages.filter(m => m.payload.type === 'SR_INFER_PLATES_RESULT' && m.payload.generation === 2);
+    assert.equal(gen2Osd.length, 0, '취소된 세대 2의 OSD 결과는 푸시되지 않는다');
+    assert.equal(gen2Plates.length, 0, '취소된 세대 2의 번호판 결과는 푸시되지 않는다');
+
+    const gen3Types = messages
+      .filter(m => m.payload.generation === 3)
+      .map(m => m.payload.type);
+    assert.deepEqual(gen3Types, [
+      'SR_INFER_RESULT',
+      'SR_INFER_OSD_RESULT',
+      'SR_INFER_PLATES_RESULT',
+    ]);
+    const osdResults = messages.filter(m => m.payload.type === 'SR_INFER_OSD_RESULT');
+    assert.equal(osdResults.length, 1);
+    assert.equal(osdResults[0].payload.generation, 3);
+    assert.equal(osdResults[0].payload.ok, true);
     const platesResults = messages.filter(m => m.payload.type === 'SR_INFER_PLATES_RESULT');
     assert.equal(platesResults.length, 1, '취소된 세대 2의 결과는 푸시되지 않는다');
     assert.equal(platesResults[0].payload.generation, 3);
@@ -812,12 +930,106 @@ test('infer.js 새 분석 요청은 이전 세대 번호판 결과를 푸시하�
     globalThis.createImageBitmap = saved.createImageBitmap;
     ortRuntime.getOrCreateSession = saved.ortGetSession;
     ortRuntime.createTensor = saved.ortCreateTensor;
+    ortRuntime.loadSameOriginBytes = saved.ortLoadBytes;
+  }
+});
+
+test('infer.js OSD 단계가 실패해도 번호판 단계는 계속 진행한다', async () => {
+  const saved = {
+    window: globalThis.window,
+    document: globalThis.document,
+    location: globalThis.location,
+    fetch: globalThis.fetch,
+    createImageBitmap: globalThis.createImageBitmap,
+    ortGetSession: ortRuntime.getOrCreateSession,
+    ortCreateTensor: ortRuntime.createTensor,
+    ortLoadBytes: ortRuntime.loadSameOriginBytes,
+  };
+  const messages = [];
+  const listeners = [];
+  const source = { postMessage: (payload, origin) => messages.push({ payload, origin }) };
+  globalThis.location = { href: SELF_BASE, origin: SELF_ORIGIN, protocol: 'chrome-extension:' };
+  globalThis.createImageBitmap = async () => makeFakeBitmap(1000, 700);
+  let drawn = null;
+  globalThis.document = {
+    referrer: '',
+    createElement: () => ({
+      width: 0, height: 0,
+      getContext: () => ({
+        drawImage: (bitmap, sx, sy, width, height) => { drawn = { bitmap, sx, sy, width, height }; },
+        getImageData: () => ({
+          data: readFakeBitmapRgba(drawn.bitmap, drawn.sx, drawn.sy, drawn.width, drawn.height),
+        }),
+      }),
+    }),
+  };
+  globalThis.window = {
+    addEventListener: (type, fn) => { if (type === 'message') listeners.push(fn); },
+    parent: { postMessage: () => {} },
+  };
+
+  const mock = makeMockOrt({
+    detResponses: [makeDetOutput([{ stride: 8, gx: 0, gy: 0, cx: 320, cy: 320, w: 200, h: 60 }])],
+    recResponses: [makeRecLogits('12가3456')],
+    failOsdDet: true,
+  });
+  const runtime = makeTestRuntime(mock);
+  ortRuntime.getOrCreateSession = (...args) => runtime.getOrCreateSession(...args);
+  ortRuntime.createTensor = (...args) => runtime.createTensor(...args);
+  ortRuntime.loadSameOriginBytes = async path => (
+    path === 'models/osd_config.json' ? osdConfigBytes : new Uint8Array([1, 2, 3])
+  );
+
+  try {
+    await import('../src/infer.js?stream=osdfail');
+    const emit = data => Promise.all(listeners.map(fn => fn({
+      origin: 'https://safetyreport.go.kr',
+      source,
+      data,
+    })));
+    const platesDone = new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('SR_INFER_PLATES_RESULT timeout')), 3000);
+      source.postMessage = (payload, origin) => {
+        messages.push({ payload, origin });
+        if (payload.type === 'SR_INFER_PLATES_RESULT') { clearTimeout(timer); resolve(); }
+      };
+    });
+    const jpegBytes = new Uint8Array([0xFF, 0xD8, 0xFF, 0xD9]);
+    await emit({
+      type: 'SR_INFER_ANALYZE',
+      requestId: 'req-fail',
+      generation: 1,
+      files: [{ name: 'a.jpg', type: 'image/jpeg', arrayBuffer: async () => jpegBytes.buffer }],
+    });
+    await platesDone;
+    const osdIndex = messages.findIndex(m => m.payload.type === 'SR_INFER_OSD_RESULT');
+    const platesIndex = messages.findIndex(m => m.payload.type === 'SR_INFER_PLATES_RESULT');
+    assert.ok(osdIndex >= 0 && platesIndex > osdIndex);
+    const osd = messages[osdIndex].payload;
+    assert.equal(osd.ok, false);
+    assert.equal(osd.errorCode, 'OSD_INFER_FAILED');
+    assert.equal(osd.datetime, null);
+    assert.equal(osd.location, null);
+    assert.deepEqual(osd.cutCandidates, []);
+    const plates = messages[platesIndex].payload;
+    assert.equal(plates.ok, true);
+    assert.equal(plates.plateCandidates[0].plate, '12가3456');
+    assert.equal(mock.calls.detRuns.length, 1);
+  } finally {
+    globalThis.window = saved.window;
+    globalThis.document = saved.document;
+    globalThis.location = saved.location;
+    globalThis.fetch = saved.fetch;
+    globalThis.createImageBitmap = saved.createImageBitmap;
+    ortRuntime.getOrCreateSession = saved.ortGetSession;
+    ortRuntime.createTensor = saved.ortCreateTensor;
+    ortRuntime.loadSameOriginBytes = saved.ortLoadBytes;
   }
 });
 
 test('정적 보안 검사: 금지 토큰 0건', () => {
   const forbidden = ['chrome.', 'localStorage', 'sessionStorage', 'indexedDB', 'document.cookie', 'fetch(', 'XMLHttpRequest'];
-  for (const path of ['src/infer.js', 'src/platePipeline.js', 'src/motoPipeline.js']) {
+  for (const path of ['src/infer.js', 'src/osdParser.js', 'src/osdPipeline.js', 'src/platePipeline.js', 'src/motoPipeline.js']) {
     const source = readFileSync(path, 'utf8');
     for (const token of forbidden) assert.equal(source.includes(token), false, `${path}: ${token}`);
   }

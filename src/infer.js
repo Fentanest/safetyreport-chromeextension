@@ -1,6 +1,7 @@
-// 숨김 화면에서 사진 정보만 분석해 돌려주는 진입점입니다.
+// 숨김 화면에서 사진 정보·OSD·번호판을 단계별로 분석해 돌려주는 진입점입니다.
 import { analyzeFiles } from './inferCore.js';
 import { installSameOriginFetchGuard } from './ortRuntime.js';
+import { detectAndReadOsd } from './osdPipeline.js';
 import { detectAndRecognizePlates } from './platePipeline.js';
 
 installSameOriginFetchGuard();
@@ -49,20 +50,57 @@ window.addEventListener('message', async event => {
     const seq = ++latestAnalyzeSeq;
     try {
       const result = await analyzeFiles(data.files);
-      const hasLikelyImages = result.files.some(file => file.supported !== false);
+      const supportedCount = result.files.filter(file => file.supported !== false).length;
+      const hasLikelyImages = supportedCount > 0;
+      const needsOsd = hasLikelyImages
+        && (!result.datetime || !result.location || supportedCount > 1);
+      if (seq !== latestAnalyzeSeq) return;
       source.postMessage({
         type: 'SR_INFER_RESULT',
         requestId,
         generation,
         ok: true,
+        osdPending: needsOsd,
         platesPending: hasLikelyImages,
         result,
       }, event.origin);
 
-      if (hasLikelyImages) {
-        void detectAndRecognizePlates(data.files, {
-          shouldAbort: () => seq !== latestAnalyzeSeq,
-        }).then(plateCandidates => {
+      if (!hasLikelyImages) return;
+      const shouldAbort = () => seq !== latestAnalyzeSeq;
+      void (async () => {
+        if (needsOsd) {
+          try {
+            const osd = await detectAndReadOsd(data.files, {
+              exifFiles: result.files,
+              shouldAbort,
+            });
+            if (seq !== latestAnalyzeSeq) return;
+            source.postMessage({
+              type: 'SR_INFER_OSD_RESULT',
+              requestId,
+              generation,
+              ok: true,
+              datetime: osd?.datetime ?? null,
+              location: osd?.location ?? null,
+              cutCandidates: Array.isArray(osd?.cutCandidates) ? osd.cutCandidates : [],
+            }, event.origin);
+          } catch {
+            if (seq !== latestAnalyzeSeq) return;
+            source.postMessage({
+              type: 'SR_INFER_OSD_RESULT',
+              requestId,
+              generation,
+              ok: false,
+              errorCode: 'OSD_INFER_FAILED',
+              datetime: null,
+              location: null,
+              cutCandidates: [],
+            }, event.origin);
+          }
+          if (seq !== latestAnalyzeSeq) return;
+        }
+        try {
+          const plateCandidates = await detectAndRecognizePlates(data.files, { shouldAbort });
           if (seq !== latestAnalyzeSeq) return;
           source.postMessage({
             type: 'SR_INFER_PLATES_RESULT',
@@ -71,7 +109,7 @@ window.addEventListener('message', async event => {
             ok: true,
             plateCandidates,
           }, event.origin);
-        }).catch(() => {
+        } catch {
           if (seq !== latestAnalyzeSeq) return;
           source.postMessage({
             type: 'SR_INFER_PLATES_RESULT',
@@ -81,15 +119,17 @@ window.addEventListener('message', async event => {
             errorCode: 'PLATE_INFER_FAILED',
             plateCandidates: [],
           }, event.origin);
-        });
-      }
+        }
+      })();
     } catch {
+      if (seq !== latestAnalyzeSeq) return;
       source.postMessage({
         type: 'SR_INFER_RESULT',
         requestId,
         generation,
         ok: false,
         errorCode: 'ANALYZE_FAILED',
+        osdPending: false,
         platesPending: false,
       }, event.origin);
     }
