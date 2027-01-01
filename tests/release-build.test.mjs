@@ -116,6 +116,9 @@ test('release build follows VERSION, includes cloud config, and replaces ZIP wit
         'models/plate_rec_hd_v6b_int8.onnx',
         'models/moto_rec_v2_int8.onnx',
         'models/moto_config.json',
+        'models/osd_det_v2_int8.onnx',
+        'models/osd_rec_v3_int8.onnx',
+        'models/osd_config.json',
       ],
       matches: sites,
       use_dynamic_url: true,
@@ -131,6 +134,9 @@ test('release build follows VERSION, includes cloud config, and replaces ZIP wit
       'models/plate_rec_hd_v6b_int8.onnx',
       'models/moto_rec_v2_int8.onnx',
       'models/moto_config.json',
+      'models/osd_det_v2_int8.onnx',
+      'models/osd_rec_v3_int8.onnx',
+      'models/osd_config.json',
     ]) {
       assert.ok(entries.includes(name), `missing ${name}`);
     }

@@ -12,7 +12,7 @@ function blockedError() {
 
 const ALLOWED_LOCAL_PATH_PATTERNS = [
   /^\/ort\/[^/]+\.(?:wasm|mjs)$/,
-  /^\/models\/(?:[^/]+\.onnx|moto_config\.json)$/,
+  /^\/models\/(?:[^/]+\.onnx|(?:moto|osd)_config\.json)$/,
 ];
 
 function isAllowedPath(pathname) {
