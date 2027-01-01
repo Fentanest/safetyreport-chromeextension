@@ -14,7 +14,7 @@ import {
 } from './motoPipeline.js';
 
 export const PLATE_DET_MODEL_PATH = 'models/plate_det_r3_int8.onnx';
-export const PLATE_REC_MODEL_PATH = 'models/plate_rec_hd_v6b_int8.onnx';
+export const PLATE_REC_MODEL_PATH = 'models/plate_rec_hd_v6c_int8.onnx';
 
 export const DET_INPUT_SIZE = 640;
 export const DET_STRIDES = [8, 16, 32];

@@ -351,7 +351,7 @@ test('같은 origin의 /ort/·/models/ GET만 통과하고 나머지는 EXTERNAL
   );
   assert.equal(resolveSameOriginUrl('models/plate_det_r3_int8.onnx', SELF_BASE), `${SELF_ORIGIN}/models/plate_det_r3_int8.onnx`);
   assert.equal(resolveSameOriginUrl('models/moto_config.json', SELF_BASE), `${SELF_ORIGIN}/models/moto_config.json`);
-  assert.equal(resolveSameOriginUrl(MOTO_REC_MODEL_PATH, SELF_BASE), `${SELF_ORIGIN}/models/moto_rec_v2_int8.onnx`);
+  assert.equal(resolveSameOriginUrl(MOTO_REC_MODEL_PATH, SELF_BASE), `${SELF_ORIGIN}/models/moto_rec_v3_int8.onnx`);
   assert.throws(() => resolveSameOriginUrl('../manifest.json', SELF_BASE), { message: 'EXTERNAL_NETWORK_BLOCKED' });
   assert.throws(() => resolveSameOriginUrl('models//a.onnx', SELF_BASE), { message: 'EXTERNAL_NETWORK_BLOCKED' });
   assert.throws(() => resolveSameOriginUrl('https://evil.test/models/a.onnx', SELF_BASE), { message: 'EXTERNAL_NETWORK_BLOCKED' });
@@ -548,8 +548,8 @@ test('2줄 번호판 스티칭: 상단 0..0.46h 좌측 160x64, 하단 0.42h..h �
 });
 
 test('73자 charset과 PP-OCRv4 HD CTC greedy 디코딩(blank 제거·연속 병합·신뢰도)', () => {
-  assert.equal(PLATE_REC_MODEL_PATH, 'models/plate_rec_hd_v6b_int8.onnx');
-  assert.equal(MOTO_REC_MODEL_PATH, 'models/moto_rec_v2_int8.onnx');
+  assert.equal(PLATE_REC_MODEL_PATH, 'models/plate_rec_hd_v6c_int8.onnx');
+  assert.equal(MOTO_REC_MODEL_PATH, 'models/moto_rec_v3_int8.onnx');
   assert.equal(MOTO_KEYPOINT_EXPAND_FACTOR, 1.09);
   assert.equal(PLATE_CHARSET.length, 73);
   assert.equal(new Set(PLATE_CHARSET).size, 73);
@@ -657,7 +657,7 @@ test('전체 파이프라인: 1줄·2줄·다중 사진, 중단, 디코딩 불�
   assert.equal(mock.calls.create.length, 3, 'det·자동차 rec·이륜차 rec 세션 각 1회');
   assert.ok(mock.calls.create.every(c => c.options.executionProviders[0] === 'wasm'));
   assert.ok(loaded.includes(`${SELF_ORIGIN}/models/moto_config.json`));
-  assert.ok(loaded.includes(`${SELF_ORIGIN}/models/moto_rec_v2_int8.onnx`));
+  assert.ok(loaded.includes(`${SELF_ORIGIN}/models/moto_rec_v3_int8.onnx`));
 
   const oneLineLoaded = [];
   const oneLineMock = makeMockOrt({

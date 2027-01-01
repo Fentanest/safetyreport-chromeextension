@@ -1,7 +1,7 @@
 // 이륜차 번호판 인식(2줄 자동차 판과 경합 판별·시군구 폐쇄사전 보정) 순수 모듈입니다.
 // 브라우저 전역·네트워크에 직접 접근하지 않고 주입된 ORT 런타임만 사용합니다.
 
-export const MOTO_REC_MODEL_PATH = 'models/moto_rec_v2_int8.onnx';
+export const MOTO_REC_MODEL_PATH = 'models/moto_rec_v3_int8.onnx';
 export const MOTO_CONFIG_PATH = 'models/moto_config.json';
 export const MOTO_REC_WIDTH = 192;
 export const MOTO_REC_HEIGHT = 96;

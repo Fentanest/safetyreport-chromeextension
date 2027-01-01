@@ -112,6 +112,6 @@
   "min_rec_conf": 0.9,
   "rec_input_width": 960,
   "min_char_conf": 0.5,
-  "det_model": "models/osd_det_v2_int8.onnx",
+  "det_model": "models/osd_det_v3_int8.onnx",
   "rec_model": "models/osd_rec_v3_int8.onnx"
 }
