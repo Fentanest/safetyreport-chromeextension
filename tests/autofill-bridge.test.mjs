@@ -351,6 +351,18 @@ test('static security: bridge has no extension or storage or network access, and
   const uiWithoutProtocolToken = ui.replaceAll('SR_INFER_OSD_RESULT', '');
   assert.doesNotMatch(uiWithoutProtocolToken, /PC|EXIF|OSD|WASM|셀프호스팅|셀프호스트/, 'autofill-ui.js');
   assert.doesNotMatch(privacy, /PC|EXIF|OSD|WASM|셀프호스팅|셀프호스트/, 'docs/extension-privacy.md');
+  for (const source of [
+    'AI-Hub(한국지능정보사회진흥원, NIA)',
+    '자동차 차종/연식/번호판 인식용 영상',
+    'dataSetSn=172',
+    'Roboflow Universe (CC BY 4.0)',
+    'school-2whgn/korea-carplate',
+    'pkc-4cbyd/-bmz60',
+    'yobyob/-ojokp',
+    'mikelud/license-plate-4-corner-detection',
+  ]) {
+    assert.ok(privacy.includes(source), `docs/extension-privacy.md must credit ${source}`);
+  }
 });
 
 test('individual feature detection: form alone does not mount the card, holder and frame do, removal unmounts', async () => {

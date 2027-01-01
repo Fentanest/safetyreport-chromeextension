@@ -82,12 +82,12 @@
         "infer.js",
         "ort/ort-wasm-simd-threaded.wasm",
         "ort/ort-wasm-simd-threaded.mjs",
-        "models/plate_det_r3_int8.onnx",
-        "models/plate_rec_hd_v6c_int8.onnx",
-        "models/moto_rec_v3_int8.onnx",
+        "models/plate_det_r5_fp32.onnx",
+        "models/plate_rec_hd_v7_fp32.onnx",
+        "models/moto_rec_v5_fp32.onnx",
         "models/moto_config.json",
-        "models/osd_det_v3_int8.onnx",
-        "models/osd_rec_v3_int8.onnx",
+        "models/osd_det_v4_fp32.onnx",
+        "models/osd_rec_v3_fp32.onnx",
         "models/osd_config.json"
       ],
       "matches": [

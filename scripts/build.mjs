@@ -37,8 +37,8 @@ await copyFile('assets/kakao_login_kr_medium.svg', resolve(out, 'assets', 'kakao
 for (const file of ['ort-wasm-simd-threaded.wasm', 'ort-wasm-simd-threaded.mjs']) {
   await copyFile(resolve('node_modules', 'onnxruntime-web', 'dist', file), resolve(out, 'ort', file));
 }
-for (const file of ['plate_det_r3_int8.onnx', 'plate_rec_hd_v6c_int8.onnx', 'moto_rec_v3_int8.onnx', 'moto_config.json',
-  'osd_det_v3_int8.onnx', 'osd_rec_v3_int8.onnx', 'osd_config.json']) {
+for (const file of ['plate_det_r5_fp32.onnx', 'plate_rec_hd_v7_fp32.onnx', 'moto_rec_v5_fp32.onnx', 'moto_config.json',
+  'osd_det_v4_fp32.onnx', 'osd_rec_v3_fp32.onnx', 'osd_config.json']) {
   await copyFile(resolve('models', file), resolve(out, 'models', file));
 }
 await build({ entryPoints: ['src/background.js'], bundle: true, format: 'esm', platform: 'browser',

@@ -10,8 +10,8 @@ import {
 } from './osdParser.js';
 
 export const OSD_CONFIG_PATH = 'models/osd_config.json';
-export const OSD_DET_MODEL_PATH = 'models/osd_det_v3_int8.onnx';
-export const OSD_REC_MODEL_PATH = 'models/osd_rec_v3_int8.onnx';
+export const OSD_DET_MODEL_PATH = 'models/osd_det_v4_fp32.onnx';
+export const OSD_REC_MODEL_PATH = 'models/osd_rec_v3_fp32.onnx';
 
 export const OSD_DET_WIDTH = 1600;
 export const OSD_DET_HEIGHT = 192;

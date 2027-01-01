@@ -368,10 +368,10 @@ test('detectAndRecognizePlates 다중 사진 투표로 구형 스냅·2026 신�
   assert.deepEqual(withoutDict.map(c => c.plate), ['1너84040']);
 });
 
-test('실제 ONNX 모델 로드: models/moto_rec_v3_int8.onnx 더미 추론 logits shape [1, 96, 168]', async () => {
+test('실제 ONNX 모델 로드: models/moto_rec_v5_fp32.onnx 더미 추론 logits shape [1, 96, 168]', async () => {
   // Node ESM의 onnxruntime-web/wasm은 file:// wasm을 fetch하지 못하므로 로컬 패키지의 CJS 진입점으로 로드한다.
   const ort = createRequire(resolve('package.json'))('onnxruntime-web/wasm');
-  const bytes = readFileSync('models/moto_rec_v3_int8.onnx');
+  const bytes = readFileSync('models/moto_rec_v5_fp32.onnx');
   const session = await ort.InferenceSession.create(bytes);
   try {
     const plane = MOTO_REC_HEIGHT * MOTO_REC_WIDTH;

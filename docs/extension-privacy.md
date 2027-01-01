@@ -48,4 +48,11 @@
 - **커뮤니티 지도**: 지도 사이트의 로그인·열람 기준을 따릅니다.
 - 공유 동의나 내 자료 삭제는 기존 계정 서비스의 정책과 절차를 따릅니다. 운영자의 실제 개인정보처리방침·연락처·보유 기간은 해당 서비스의 공식 안내에서 확인해 주세요.
 
+## 사진 인식에 쓰인 공개 자료
+
+차량번호와 차종을 알아내는 기능은 공개된 자료로 학습했습니다. 쓰인 자료의 출처는 다음과 같습니다.
+
+- AI-Hub(한국지능정보사회진흥원, NIA): `자동차 차종/연식/번호판 인식용 영상` (dataSetSn=172)
+- Roboflow Universe (CC BY 4.0): `school-2whgn/korea-carplate`, `pkc-4cbyd/-bmz60`, `yobyob/-ojokp`, `mikelud/license-plate-4-corner-detection`
+
 더 알아보려면 [README](../README.md)를 함께 보세요.
