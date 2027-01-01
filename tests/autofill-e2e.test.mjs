@@ -1373,7 +1373,7 @@ test('real ORT WASM full stack: EXIF-less saved-time banner is rejected by OSD n
       await generatorPage.goto('about:blank');
       const sceneSpec = {
         size: 34,
-        weight: 500,
+        weight: 400,
         x: 60,
         y: 60,
         bandY: 44,
