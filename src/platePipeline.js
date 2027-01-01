@@ -13,15 +13,17 @@ import {
   shouldRunMotoRecognition,
 } from './motoPipeline.js';
 
-export const PLATE_DET_MODEL_PATH = 'models/plate_det_r5_fp32.onnx';
-export const PLATE_REC_MODEL_PATH = 'models/plate_rec_hd_v7_fp32.onnx';
+export const PLATE_DET_MODEL_PATH = 'models/plate_det_r6_fp32.onnx';
+export const PLATE_REC_MODEL_PATH = 'models/plate_rec_hd_v8_fp32.onnx';
 
 export const DET_INPUT_SIZE = 640;
+export const DET_MULTISCALE_MAX_SIDE = 1280;
+export const DET_MULTISCALE_MIN_PANEL_SIDE = 1000;
 export const DET_STRIDES = [8, 16, 32];
 export const DET_PAD_RGB = [114, 114, 114];
-export const DET_CONF_TH = 0.30;
+export const DET_CONF_TH = 0.20;
 export const DET_IOU_TH = 0.45;
-export const DET_MAX_DETECTIONS = 6;
+export const DET_MAX_DETECTIONS = 12;
 export const TWO_LINE_ASPECT_FALLBACK = 0.38;
 export const KEYPOINT_EXPAND_FACTOR = 1.07;
 
@@ -56,8 +58,6 @@ const DET_OUTPUT_NAME = 'detections';
 const REC_INPUT_NAME = 'input';
 const REC_OUTPUT_NAME = 'logits';
 const REC_CLASSES = PLATE_CHARSET.length + 1;
-const TWO_PASS_MIN_WIDTH = 2560;
-const TWO_PASS_MIN_SCORE = 0.45;
 
 function clamp(value, min, max) {
   return value < min ? min : (value > max ? max : value);
@@ -134,6 +134,121 @@ export function resizeRgbaBilinear(src, srcW, srcH, dstW, dstH) {
   return out;
 }
 
+export function detectCollagePanels(rgba, width, height) {
+  if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) return [];
+  const ar = height / Math.max(1, width);
+  if (ar >= 1.02) {
+    let bestK = 1;
+    let bestErr = 99.0;
+    for (const k of [2, 3, 4]) {
+      const par = (height / k) / width;
+      if (0.42 <= par && par <= 0.85) {
+        const err = Math.abs(par - 0.5625);
+        if (err < bestErr) {
+          bestErr = err;
+          bestK = k;
+        }
+      }
+    }
+    if (bestK > 1) {
+      const step = height / bestK;
+      const panels = [];
+      for (let i = 0; i < bestK; i++) {
+        const y0 = Math.round(i * step);
+        const y1 = Math.round((i + 1) * step);
+        panels.push({ x: 0, y: y0, width, height: Math.max(1, y1 - y0) });
+      }
+      return panels;
+    }
+  }
+  if (width >= 1200 && height >= 700 && 0.45 <= ar && ar <= 0.90
+    && rgba && rgba.length >= width * height * 4) {
+    const small = resizeRgbaBilinear(rgba, width, height, 320, 180);
+    const midY = 90;
+    const midX = 160;
+    let hSeamSum = 0;
+    for (let x = 0; x < 320; x++) {
+      const cur = (midY * 320 + x) * 4;
+      const prev = ((midY - 1) * 320 + x) * 4;
+      for (let c = 0; c < 3; c++) hSeamSum += Math.abs(small[cur + c] - small[prev + c]);
+    }
+    const hSeam = hSeamSum / (320 * 3);
+    let hBgSum = 0;
+    for (let y = midY - 15; y <= midY - 6; y++) {
+      for (let x = 0; x < 320; x++) {
+        const cur = (y * 320 + x) * 4;
+        const prev = ((y - 1) * 320 + x) * 4;
+        for (let c = 0; c < 3; c++) hBgSum += Math.abs(small[cur + c] - small[prev + c]);
+      }
+    }
+    const hBg = hBgSum / (10 * 320 * 3);
+    let vSeamSum = 0;
+    for (let y = 0; y < 180; y++) {
+      const cur = (y * 320 + midX) * 4;
+      const prev = (y * 320 + midX - 1) * 4;
+      for (let c = 0; c < 3; c++) vSeamSum += Math.abs(small[cur + c] - small[prev + c]);
+    }
+    const vSeam = vSeamSum / (180 * 3);
+    let vBgSum = 0;
+    for (let y = 0; y < 180; y++) {
+      for (let x = midX - 15; x <= midX - 6; x++) {
+        const cur = (y * 320 + x) * 4;
+        const prev = (y * 320 + x - 1) * 4;
+        for (let c = 0; c < 3; c++) vBgSum += Math.abs(small[cur + c] - small[prev + c]);
+      }
+    }
+    const vBg = vBgSum / (180 * 10 * 3);
+    if (hSeam > Math.max(18.0, hBg * 2.2) && vSeam > Math.max(18.0, vBg * 2.2)) {
+      const mx = Math.floor(width / 2);
+      const my = Math.floor(height / 2);
+      return [
+        { x: 0, y: 0, width: mx, height: my },
+        { x: mx, y: 0, width: width - mx, height: my },
+        { x: 0, y: my, width: mx, height: height - my },
+        { x: mx, y: my, width: width - mx, height: height - my },
+      ];
+    }
+  }
+  return [{ x: 0, y: 0, width, height }];
+}
+
+export function buildDynamicDetInputFromRgba(rgba, width, height, maxSide = DET_INPUT_SIZE, options = {}) {
+  const scale = Math.min(maxSide / Math.max(1, width), maxSide / Math.max(1, height), 1.0);
+  const rw = Math.max(1, Math.round(width * scale));
+  const rh = Math.max(1, Math.round(height * scale));
+  const pw = Math.ceil(rw / 32) * 32;
+  const ph = Math.ceil(rh / 32) * 32;
+  const padRGB = options.padRgb ?? DET_PAD_RGB;
+  const pixels = rw === width && rh === height
+    ? rgba
+    : resizeRgbaBilinear(rgba, width, height, rw, rh);
+  const plane = pw * ph;
+  const tensor = new Float32Array(3 * plane);
+  tensor.fill(padRGB[0] / 255.0, 0, plane);
+  tensor.fill(padRGB[1] / 255.0, plane, 2 * plane);
+  tensor.fill(padRGB[2] / 255.0, 2 * plane, 3 * plane);
+  for (let y = 0; y < rh; y++) {
+    for (let x = 0; x < rw; x++) {
+      const p = (y * rw + x) * 4;
+      const index = y * pw + x;
+      tensor[index] = pixels[p] / 255.0;
+      tensor[plane + index] = pixels[p + 1] / 255.0;
+      tensor[2 * plane + index] = pixels[p + 2] / 255.0;
+    }
+  }
+  return {
+    tensor,
+    dims: [1, 3, ph, pw],
+    scale,
+    padX: 0,
+    padY: 0,
+    inputWidth: pw,
+    inputHeight: ph,
+    sourceWidth: width,
+    sourceHeight: height,
+  };
+}
+
 export function buildLetterboxFromRgba(rgba, srcW, srcH, options = {}) {
   const size = options.inputSize ?? DET_INPUT_SIZE;
   const padRGB = options.padRgb ?? DET_PAD_RGB;
@@ -198,29 +313,33 @@ export function buildLetterboxFromBitmap(bitmap, options = {}) {
   return buildLetterboxFromRgba(rgba, bitmap.width, bitmap.height, options);
 }
 
-export function decodePlateDetections(detections, letterbox, options = {}) {
+export function decodePlateDetections(detections, inputMeta, options = {}) {
   const strides = options.strides ?? DET_STRIDES;
-  const inputSize = options.inputSize ?? DET_INPUT_SIZE;
+  const inputWidth = options.inputWidth ?? inputMeta?.inputWidth ?? inputMeta?.size ?? options.inputSize ?? DET_INPUT_SIZE;
+  const inputHeight = options.inputHeight ?? inputMeta?.inputHeight ?? inputMeta?.size ?? options.inputSize ?? DET_INPUT_SIZE;
   const confTh = options.confTh ?? DET_CONF_TH;
   const iouTh = options.iouTh ?? DET_IOU_TH;
   const maxDetections = options.maxDetections ?? DET_MAX_DETECTIONS;
   const aspectFallback = options.twoLineAspectFallback ?? TWO_LINE_ASPECT_FALLBACK;
-  const imageWidth = options.imageWidth ?? letterbox?.sourceWidth ?? inputSize;
-  const imageHeight = options.imageHeight ?? letterbox?.sourceHeight ?? inputSize;
-  const scale = letterbox?.scale ?? 1;
-  const padX = letterbox?.padX ?? 0;
-  const padY = letterbox?.padY ?? 0;
+  const imageWidth = options.imageWidth ?? inputMeta?.sourceWidth ?? inputWidth;
+  const imageHeight = options.imageHeight ?? inputMeta?.sourceHeight ?? inputHeight;
+  const scale = inputMeta?.scale ?? 1;
+  const padX = inputMeta?.padX ?? 0;
+  const padY = inputMeta?.padY ?? 0;
   const toSourceX = x => clamp((x - padX) / scale, 0, imageWidth);
   const toSourceY = y => clamp((y - padY) / scale, 0, imageHeight);
+  if (!detections || detections.length < 15) return [];
 
   const valuesPerAnchor = 15;
   const decoded = [];
   let anchorIndex = 0;
   for (const stride of strides) {
-    const grid = Math.floor(inputSize / stride);
-    for (let gy = 0; gy < grid; gy++) {
-      for (let gx = 0; gx < grid; gx++) {
+    const gridW = Math.floor(inputWidth / stride);
+    const gridH = Math.floor(inputHeight / stride);
+    for (let gy = 0; gy < gridH; gy++) {
+      for (let gx = 0; gx < gridW; gx++) {
         const base = anchorIndex * valuesPerAnchor;
+        if (base + valuesPerAnchor > detections.length) return nmsDetections(decoded, iouTh, maxDetections);
         anchorIndex++;
         const cls0 = sigmoid(detections[base + 5]);
         const cls1 = sigmoid(detections[base + 6]);
@@ -295,42 +414,53 @@ export async function detectPlatesInBitmap(bitmap, options = {}) {
   const runtime = options.ortRuntime ?? ortRuntime;
   const readRgba = options.readBitmapRgba ?? defaultExtractBitmapRegionRgba;
   const shouldAbort = options.shouldAbort ?? (() => false);
-  if (shouldAbort()) return { detections: [], usedSecondPass: false, roi: null };
+  if (shouldAbort()) return { detections: [], usedSecondPass: false, roi: null, panelCount: 0 };
 
   const session = await runtime.getOrCreateSession(PLATE_DET_MODEL_PATH);
-  const fullRgba = readRgba(bitmap, 0, 0, bitmap.width, bitmap.height);
-  const letterbox = buildLetterboxFromRgba(fullRgba, bitmap.width, bitmap.height);
-  const inputTensor = runtime.createTensor('float32', letterbox.tensor, letterbox.dims);
-  const out1 = await session.run({ [DET_INPUT_NAME]: inputTensor });
-  const data1 = outputData(firstOutput(out1, DET_OUTPUT_NAME));
-  let detections = decodePlateDetections(data1, letterbox, {
-    imageWidth: bitmap.width,
-    imageHeight: bitmap.height,
-  });
+  if (shouldAbort()) return { detections: [], usedSecondPass: false, roi: null, panelCount: 0 };
 
+  const fullRgba = readRgba(bitmap, 0, 0, bitmap.width, bitmap.height);
+  const panels = detectCollagePanels(fullRgba, bitmap.width, bitmap.height);
+  const allDetections = [];
   let usedSecondPass = false;
-  let roi = null;
-  const needSecondPass = bitmap.width >= TWO_PASS_MIN_WIDTH
-    && (detections.length === 0 || detections[0].score < TWO_PASS_MIN_SCORE);
-  if (needSecondPass && !shouldAbort()) {
-    const roiX = Math.floor(bitmap.width * 0.20);
-    const roiY = Math.floor(bitmap.height * 0.25);
-    const roiW = Math.floor(bitmap.width * 0.60);
-    const roiH = Math.floor(bitmap.height * 0.60);
-    roi = { x: roiX, y: roiY, width: roiW, height: roiH };
-    usedSecondPass = true;
-    const roiRgba = readRgba(bitmap, roiX, roiY, roiW, roiH);
-    const roiLetterbox = buildLetterboxFromRgba(roiRgba, roiW, roiH);
-    const roiTensor = runtime.createTensor('float32', roiLetterbox.tensor, roiLetterbox.dims);
-    const out2 = await session.run({ [DET_INPUT_NAME]: roiTensor });
-    const data2 = outputData(firstOutput(out2, DET_OUTPUT_NAME));
-    const roiDetections = decodePlateDetections(data2, roiLetterbox, {
-      imageWidth: roiW,
-      imageHeight: roiH,
-    }).map(detection => shiftDetection(detection, roiX, roiY));
-    detections = nmsDetections([...detections, ...roiDetections]);
+
+  const runPass = async (panelRgba, panel, maxSide) => {
+    const inputMeta = buildDynamicDetInputFromRgba(panelRgba, panel.width, panel.height, maxSide);
+    const inputTensor = runtime.createTensor('float32', inputMeta.tensor, inputMeta.dims);
+    const out = await session.run({ [DET_INPUT_NAME]: inputTensor });
+    if (shouldAbort()) return null;
+    const data = outputData(firstOutput(out, DET_OUTPUT_NAME));
+    return decodePlateDetections(data, inputMeta, {
+      imageWidth: panel.width,
+      imageHeight: panel.height,
+    }).map(detection => shiftDetection(detection, panel.x, panel.y));
+  };
+
+  for (const panel of panels) {
+    if (shouldAbort()) return { detections: [], usedSecondPass, roi: null, panelCount: panels.length };
+    const isFullPanel = panels.length === 1
+      && panel.x === 0 && panel.y === 0
+      && panel.width === bitmap.width && panel.height === bitmap.height;
+    const panelRgba = isFullPanel
+      ? fullRgba
+      : subRgba(fullRgba, bitmap.width, bitmap.height, panel.x, panel.y, panel.width, panel.height).rgba;
+    const firstPass = await runPass(panelRgba, panel, DET_INPUT_SIZE);
+    if (firstPass === null) return { detections: [], usedSecondPass, roi: null, panelCount: panels.length };
+    allDetections.push(...firstPass);
+    if (Math.max(panel.width, panel.height) >= DET_MULTISCALE_MIN_PANEL_SIDE) {
+      if (shouldAbort()) return { detections: [], usedSecondPass, roi: null, panelCount: panels.length };
+      usedSecondPass = true;
+      const secondPass = await runPass(panelRgba, panel, DET_MULTISCALE_MAX_SIDE);
+      if (secondPass === null) return { detections: [], usedSecondPass, roi: null, panelCount: panels.length };
+      allDetections.push(...secondPass);
+    }
   }
-  return { detections, usedSecondPass, roi };
+  return {
+    detections: nmsDetections(allDetections, DET_IOU_TH, DET_MAX_DETECTIONS),
+    usedSecondPass,
+    roi: null,
+    panelCount: panels.length,
+  };
 }
 
 function expandQuad(keypoints, factor = KEYPOINT_EXPAND_FACTOR) {
