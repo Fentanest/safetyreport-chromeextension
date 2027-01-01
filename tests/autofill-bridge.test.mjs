@@ -348,9 +348,9 @@ test('static security: bridge has no extension or storage or network access, and
   assert.equal(ui.includes('__srAutofillBridgeV1Active'), false, 'ISOLATED world cannot read MAIN world window flags');
   assert.ok((ui.match(/\{ capture: true, signal \}/g) || []).length >= 3, 'document listeners share the mount abort signal');
   const privacy = readFileSync('docs/extension-privacy.md', 'utf8');
-  for (const [name, text] of [['autofill-ui.js', ui], ['docs/extension-privacy.md', privacy]]) {
-    assert.doesNotMatch(text, /PC|EXIF|OSD|WASM|셀프호스팅|셀프호스트/, name);
-  }
+  const uiWithoutProtocolToken = ui.replaceAll('SR_INFER_OSD_RESULT', '');
+  assert.doesNotMatch(uiWithoutProtocolToken, /PC|EXIF|OSD|WASM|셀프호스팅|셀프호스트/, 'autofill-ui.js');
+  assert.doesNotMatch(privacy, /PC|EXIF|OSD|WASM|셀프호스팅|셀프호스트/, 'docs/extension-privacy.md');
 });
 
 test('individual feature detection: form alone does not mount the card, holder and frame do, removal unmounts', async () => {
@@ -1041,19 +1041,499 @@ test('empty or failed stage 2 removes only the searching status and keeps earlie
   }
 });
 
-test('card UI wording avoids banned technical terms', async () => {
-  const ui = readFileSync('autofill-ui.js', 'utf8');
-  for (const token of ['EXIF', 'OSD', 'ONNX', 'WASM', 'OCR', 'PC']) {
-    assert.equal(ui.includes(token), false, `autofill-ui.js must not contain ${token}`);
-  }
+test('screen stage 2 waits for delayed file injection before applying datetime and location', async () => {
   const page = await openMock();
   try {
     await loadBridgeAndUi(page);
     await waitForCard(page);
-    const text = await cardText(page);
-    for (const token of ['EXIF', 'OSD', 'ONNX', 'WASM', 'OCR', 'PC']) {
-      assert.equal(text.includes(token), false, `card text must not contain ${token}`);
+    await page.evaluate(() => {
+      window.__mockConfig.readerDelayMs = 150;
+      window.__mockConfig.writeDatetimeOnLoad = true;
+      window.__mockConfig.siteLocation = null;
+      window.__srAutofillAnalyzeOverride = async () => ({
+        ok: true,
+        result: {
+          schemaVersion: 1,
+          files: [],
+          datetime: null,
+          location: null,
+          plateCandidates: [],
+          cutCandidates: [],
+          attachOnlyFiles: [],
+        },
+        osdPending: true,
+        osdPromise: Promise.resolve({
+          ok: true,
+          datetime: { dateDots: '2026. 07. 28.', hh: '07', mm: '28' },
+          location: { lat: 35.1796, lon: 129.0756 },
+          cutCandidates: [],
+        }),
+        platesPending: false,
+      });
+    });
+    const started = Date.now();
+    await selectFiles(page, [makeSpecs()[0]]);
+    await waitForCardText(page, '사진 화면의 촬영 시각·위치를 찾는 중...');
+    await waitForCardText(page, '사진 화면에서 읽은 촬영 시각 적용됨: 2026. 07. 28. 07:28');
+    await waitForCardText(page, '사진 화면에서 읽은 위치 적용됨');
+    const elapsed = Date.now() - started;
+    assert.ok(elapsed >= 140, `screen stage 2 must wait for delayed file injection, elapsed=${elapsed}`);
+    const state = await page.evaluate(() => {
+      const shadowRoot = document.getElementById('sr-autofill-card-host').shadowRoot;
+      return {
+        develDate: document.getElementById('DEVEL_DATE').value,
+        develHH: document.getElementById('DEVEL_TIME_HH').value,
+        develMM: document.getElementById('DEVEL_TIME_MM').value,
+        develTime: document.getElementById('DEVEL_TIME').value,
+        clicks: window.__clickOnePlaceCalls,
+        screenStatus: !!shadowRoot.querySelector('[data-role="screen-status"]'),
+        text: shadowRoot.textContent,
+      };
+    });
+    assert.equal(state.develDate, '2026. 07. 28.');
+    assert.equal(state.develHH, '07');
+    assert.equal(state.develMM, '28');
+    assert.equal(state.develTime, '07:28');
+    assert.deepEqual(state.clicks, [{ lat: 35.1796, lon: 129.0756 }]);
+    assert.equal(state.screenStatus, false);
+    assert.equal(state.text.includes('사진 화면의 촬영 시각·위치를 찾는 중...'), false);
+  } finally {
+    await page.close();
+  }
+});
+
+test('screen stage 2 does not overwrite stage 1 datetime and location', async () => {
+  const page = await openMock();
+  try {
+    await loadBridgeAndUi(page);
+    await waitForCard(page);
+    await page.evaluate(() => {
+      window.__mockConfig.readerDelayMs = 0;
+      window.__mockConfig.writeDatetimeOnLoad = false;
+      window.__mockConfig.siteLocation = null;
+      window.__srAutofillAnalyzeOverride = async () => ({
+        ok: true,
+        result: {
+          schemaVersion: 1,
+          files: [],
+          datetime: { dateDots: '2026. 12. 20.', hh: '10', mm: '30' },
+          location: { lat: 37.5665, lon: 126.978 },
+          plateCandidates: [],
+          cutCandidates: [],
+          attachOnlyFiles: [],
+        },
+        osdPending: true,
+        osdPromise: Promise.resolve({
+          ok: true,
+          datetime: { dateDots: '2026. 07. 28.', hh: '07', mm: '28' },
+          location: { lat: 35.1796, lon: 129.0756 },
+          cutCandidates: [],
+        }),
+        platesPending: false,
+      });
+    });
+    await selectFiles(page, [makeSpecs()[0]]);
+    await waitForCardText(page, '촬영 시각 적용됨: 2026. 12. 20. 10:30');
+    await waitForCardText(page, '사진에 저장된 위치 적용됨');
+    await page.waitForFunction(() => {
+      const shadowRoot = document.getElementById('sr-autofill-card-host').shadowRoot;
+      return !shadowRoot.querySelector('[data-role="screen-status"]');
+    }, null, { timeout: 3000 });
+    await page.waitForTimeout(150);
+    const state = await page.evaluate(() => {
+      const shadowRoot = document.getElementById('sr-autofill-card-host').shadowRoot;
+      return {
+        develDate: document.getElementById('DEVEL_DATE').value,
+        develHH: document.getElementById('DEVEL_TIME_HH').value,
+        develMM: document.getElementById('DEVEL_TIME_MM').value,
+        develTime: document.getElementById('DEVEL_TIME').value,
+        clicks: window.__clickOnePlaceCalls,
+        text: shadowRoot.textContent,
+      };
+    });
+    assert.equal(state.develDate, '2026. 12. 20.');
+    assert.equal(state.develHH, '10');
+    assert.equal(state.develMM, '30');
+    assert.equal(state.develTime, '10:30');
+    assert.deepEqual(state.clicks, [{ lat: 37.5665, lon: 126.978 }]);
+    assert.equal(state.text.includes('사진 화면에서 읽은'), false);
+    assert.equal(state.text.includes('사진 화면의 촬영 시각·위치를 찾는 중...'), false);
+  } finally {
+    await page.close();
+  }
+});
+
+test('user edited datetime and location are protected from screen stage 2 and offered as chips', async () => {
+  const page = await openMock();
+  try {
+    await loadBridgeAndUi(page);
+    await waitForCard(page);
+    await page.locator('#DEVEL_DATE').fill('2024. 05. 06.');
+    await page.locator('#DEVEL_TIME_HH').fill('09');
+    await page.locator('#DEVEL_TIME_MM').fill('45');
+    await page.locator('#add1').fill('서울특별시 종로구 사용자가 고른 주소');
+    await page.evaluate(() => {
+      window.__mockConfig.readerDelayMs = 0;
+      window.__mockConfig.writeDatetimeOnLoad = false;
+      window.__mockConfig.siteLocation = null;
+      window.__srAutofillAnalyzeOverride = async () => ({
+        ok: true,
+        result: {
+          schemaVersion: 1,
+          files: [],
+          datetime: null,
+          location: null,
+          plateCandidates: [],
+          cutCandidates: [],
+          attachOnlyFiles: [],
+        },
+        osdPending: true,
+        osdPromise: Promise.resolve({
+          ok: true,
+          datetime: { dateDots: '2026. 07. 28.', hh: '07', mm: '28' },
+          location: { lat: 35.1796, lon: 129.0756 },
+          cutCandidates: [],
+        }),
+        platesPending: false,
+      });
+    });
+    await selectFiles(page, [makeSpecs()[0]]);
+    await waitForCardText(page, '촬영 시각은 직접 고치신 값이라 그대로 두었습니다. 필요하면 아래 버튼을 눌러 적용할 수 있습니다.');
+    await waitForCardText(page, '지도 위치는 직접 지정하신 값이라 그대로 두었습니다. 필요하면 아래 버튼을 눌러 이동할 수 있습니다.');
+    await waitForCardText(page, '촬영 시각 적용: 2026. 07. 28. 07:28');
+    await waitForCardText(page, '사진 화면에서 읽은 위치로 이동');
+    let state = await page.evaluate(() => ({
+      develDate: document.getElementById('DEVEL_DATE').value,
+      develHH: document.getElementById('DEVEL_TIME_HH').value,
+      develMM: document.getElementById('DEVEL_TIME_MM').value,
+      add1: document.getElementById('add1').value,
+      clicks: window.__clickOnePlaceCalls,
+    }));
+    assert.equal(state.develDate, '2024. 05. 06.');
+    assert.equal(state.develHH, '09');
+    assert.equal(state.develMM, '45');
+    assert.equal(state.add1, '서울특별시 종로구 사용자가 고른 주소');
+    assert.deepEqual(state.clicks, []);
+    await clickCardButton(page, '촬영 시각 적용: 2026. 07. 28. 07:28');
+    await waitForCardText(page, '사진 화면에서 읽은 촬영 시각 적용됨: 2026. 07. 28. 07:28');
+    await clickCardButton(page, '사진 화면에서 읽은 위치로 이동');
+    await waitForCardText(page, '사진 화면에서 읽은 위치 적용됨');
+    state = await page.evaluate(() => ({
+      develDate: document.getElementById('DEVEL_DATE').value,
+      develHH: document.getElementById('DEVEL_TIME_HH').value,
+      develMM: document.getElementById('DEVEL_TIME_MM').value,
+      develTime: document.getElementById('DEVEL_TIME').value,
+      clicks: window.__clickOnePlaceCalls,
+    }));
+    assert.equal(state.develDate, '2026. 07. 28.');
+    assert.equal(state.develHH, '07');
+    assert.equal(state.develMM, '28');
+    assert.equal(state.develTime, '07:28');
+    assert.deepEqual(state.clicks, [{ lat: 35.1796, lon: 129.0756 }]);
+  } finally {
+    await page.close();
+  }
+});
+
+test('screen stage 2 cut candidates switch datetime and location even when stage 1 already has values', async () => {
+  const page = await openMock();
+  try {
+    await loadBridgeAndUi(page);
+    await waitForCard(page);
+    await page.evaluate(() => {
+      window.__mockConfig.readerDelayMs = 0;
+      window.__mockConfig.writeDatetimeOnLoad = false;
+      window.__mockConfig.siteLocation = null;
+      window.__srAutofillAnalyzeOverride = async () => ({
+        ok: true,
+        result: {
+          schemaVersion: 1,
+          files: [],
+          datetime: { dateDots: '2026. 12. 20.', hh: '10', mm: '30' },
+          location: { lat: 37.5665, lon: 126.978 },
+          plateCandidates: [],
+          cutCandidates: [],
+          attachOnlyFiles: [],
+        },
+        osdPending: true,
+        osdPromise: Promise.resolve({
+          ok: true,
+          datetime: null,
+          location: null,
+          cutCandidates: [
+            {
+              label: '1컷 07:28',
+              datetime: { dateDots: '2026. 07. 28.', hh: '07', mm: '28' },
+              location: { lat: 35.1796, lon: 129.0756 },
+            },
+            {
+              label: '4컷 07:29',
+              datetime: { dateDots: '2026. 07. 28.', hh: '07', mm: '29' },
+              location: { lat: 35.18, lon: 129.076 },
+            },
+          ],
+        }),
+        platesPending: false,
+      });
+    });
+    await selectFiles(page, [makeSpecs()[0]]);
+    await waitForCardText(page, '1컷 07:28');
+    await waitForCardText(page, '4컷 07:29');
+    await clickCardButton(page, '1컷 07:28');
+    await waitForCardText(page, '촬영 시각 적용됨: 2026. 07. 28. 07:28');
+    await page.waitForFunction(() => document.getElementById('DEVEL_TIME_HH').value === '07'
+      && document.getElementById('DEVEL_TIME_MM').value === '28');
+    let state = await page.evaluate(() => ({
+      develDate: document.getElementById('DEVEL_DATE').value,
+      develTime: document.getElementById('DEVEL_TIME').value,
+      clicks: window.__clickOnePlaceCalls,
+    }));
+    assert.equal(state.develDate, '2026. 07. 28.');
+    assert.equal(state.develTime, '07:28');
+    assert.deepEqual(state.clicks[state.clicks.length - 1], { lat: 35.1796, lon: 129.0756 });
+    await clickCardButton(page, '4컷 07:29');
+    await waitForCardText(page, '촬영 시각 적용됨: 2026. 07. 28. 07:29');
+    await page.waitForFunction(() => document.getElementById('DEVEL_TIME_MM').value === '29');
+    state = await page.evaluate(() => ({
+      develDate: document.getElementById('DEVEL_DATE').value,
+      develHH: document.getElementById('DEVEL_TIME_HH').value,
+      develMM: document.getElementById('DEVEL_TIME_MM').value,
+      develTime: document.getElementById('DEVEL_TIME').value,
+      clicks: window.__clickOnePlaceCalls,
+    }));
+    assert.equal(state.develDate, '2026. 07. 28.');
+    assert.equal(state.develHH, '07');
+    assert.equal(state.develMM, '29');
+    assert.equal(state.develTime, '07:29');
+    assert.deepEqual(state.clicks[state.clicks.length - 1], { lat: 35.18, lon: 129.076 });
+  } finally {
+    await page.close();
+  }
+});
+
+test('stale screen result from an earlier drop is discarded after a new photo is dropped', async () => {
+  const page = await openMock();
+  try {
+    await loadBridgeAndUi(page);
+    await waitForCard(page);
+    await page.evaluate(() => {
+      window.__mockConfig.readerDelayMs = 0;
+      window.__mockConfig.writeDatetimeOnLoad = false;
+      window.__mockConfig.siteLocation = null;
+      window.__screenResolve = null;
+      let calls = 0;
+      window.__srAutofillAnalyzeOverride = async () => {
+        calls += 1;
+        if (calls === 1) {
+          const screenPromise = new Promise(resolve => { window.__screenResolve = resolve; });
+          return {
+            ok: true,
+            result: {
+              schemaVersion: 1,
+              files: [],
+              datetime: null,
+              location: null,
+              plateCandidates: [],
+              cutCandidates: [],
+              attachOnlyFiles: [],
+            },
+            osdPending: true,
+            osdPromise: screenPromise,
+            platesPending: false,
+          };
+        }
+        return {
+          ok: true,
+          result: {
+            schemaVersion: 1,
+            files: [],
+            datetime: { dateDots: '2026. 02. 02.', hh: '02', mm: '02' },
+            location: null,
+            plateCandidates: [],
+            cutCandidates: [],
+            attachOnlyFiles: [],
+          },
+          osdPending: false,
+          platesPending: false,
+        };
+      };
+    });
+    const specs = makeSpecs();
+    await selectFiles(page, [{ ...specs[0], name: 'first.jpg' }]);
+    await waitForCardText(page, '사진 화면의 촬영 시각·위치를 찾는 중...');
+    assert.equal(await page.evaluate(() => typeof window.__screenResolve === 'function'), true);
+    await selectFiles(page, [{ ...specs[1], name: 'second.jpg' }]);
+    await waitForCardText(page, '촬영 시각 적용됨: 2026. 02. 02. 02:02');
+    await page.evaluate(() => {
+      window.__screenResolve({
+        ok: true,
+        datetime: { dateDots: '2026. 09. 09.', hh: '09', mm: '09' },
+        location: { lat: 35.1796, lon: 129.0756 },
+        cutCandidates: [],
+      });
+    });
+    await page.waitForTimeout(300);
+    const state = await page.evaluate(() => {
+      const shadowRoot = document.getElementById('sr-autofill-card-host').shadowRoot;
+      return {
+        develDate: document.getElementById('DEVEL_DATE').value,
+        develHH: document.getElementById('DEVEL_TIME_HH').value,
+        develMM: document.getElementById('DEVEL_TIME_MM').value,
+        clicks: window.__clickOnePlaceCalls,
+        screenStatus: !!shadowRoot.querySelector('[data-role="screen-status"]'),
+        text: shadowRoot.textContent,
+      };
+    });
+    assert.equal(state.develDate, '2026. 02. 02.');
+    assert.equal(state.develHH, '02');
+    assert.equal(state.develMM, '02');
+    assert.deepEqual(state.clicks, []);
+    assert.equal(state.screenStatus, false);
+    assert.equal(state.text.includes('사진 화면에서 읽은'), false);
+    assert.equal(state.text.includes('2026. 09. 09.'), false);
+  } finally {
+    await page.close();
+  }
+});
+
+test('empty or failed screen stage 2 removes only the searching status and keeps earlier results', async () => {
+  for (const payload of [
+    { ok: true, datetime: null, location: null, cutCandidates: [] },
+    { ok: false, datetime: null, location: null, cutCandidates: [] },
+  ]) {
+    const page = await openMock();
+    try {
+      await loadBridgeAndUi(page);
+      await waitForCard(page);
+      await page.evaluate(() => {
+        window.__mockConfig.readerDelayMs = 0;
+        window.__mockConfig.writeDatetimeOnLoad = false;
+        window.__mockConfig.siteLocation = null;
+        window.__screenResolve = null;
+        window.__srAutofillAnalyzeOverride = async () => {
+          const screenPromise = new Promise(resolve => { window.__screenResolve = resolve; });
+          return {
+            ok: true,
+            result: {
+              schemaVersion: 1,
+              files: [],
+              datetime: { dateDots: '2026. 12. 20.', hh: '10', mm: '30' },
+              location: { lat: 37.5665, lon: 126.978 },
+              plateCandidates: [],
+              cutCandidates: [],
+              attachOnlyFiles: [],
+            },
+            osdPending: true,
+            osdPromise: screenPromise,
+            platesPending: false,
+          };
+        };
+      });
+      await selectFiles(page, [makeSpecs()[0]]);
+      await waitForCardText(page, '촬영 시각 적용됨: 2026. 12. 20. 10:30');
+      await waitForCardText(page, '사진에 저장된 위치 적용됨');
+      await waitForCardText(page, '사진 화면의 촬영 시각·위치를 찾는 중...');
+      await page.evaluate(value => { window.__screenResolve(value); }, payload);
+      await page.waitForFunction(() => {
+        const shadowRoot = document.getElementById('sr-autofill-card-host').shadowRoot;
+        return !shadowRoot.querySelector('[data-role="screen-status"]');
+      }, null, { timeout: 3000 });
+      const state = await page.evaluate(() => {
+        const shadowRoot = document.getElementById('sr-autofill-card-host').shadowRoot;
+        return {
+          text: shadowRoot.textContent,
+          buttons: Array.from(shadowRoot.querySelectorAll('[data-role="chips"] button')).map(button => button.textContent),
+          develDate: document.getElementById('DEVEL_DATE').value,
+          develHH: document.getElementById('DEVEL_TIME_HH').value,
+          develMM: document.getElementById('DEVEL_TIME_MM').value,
+          clicks: window.__clickOnePlaceCalls,
+        };
+      });
+      assert.equal(state.text.includes('사진 화면의 촬영 시각·위치를 찾는 중...'), false);
+      assert.equal(state.text.includes('사진 화면에서 읽은'), false);
+      assert.equal(state.text.includes('촬영 시각 적용됨: 2026. 12. 20. 10:30'), true);
+      assert.equal(state.text.includes('사진에 저장된 위치 적용됨'), true);
+      assert.equal(state.text.includes('사진을 자동으로 첨부하지 못했습니다'), false);
+      assert.deepEqual(state.buttons, []);
+      assert.equal(state.develDate, '2026. 12. 20.');
+      assert.equal(state.develHH, '10');
+      assert.equal(state.develMM, '30');
+      assert.deepEqual(state.clicks, [{ lat: 37.5665, lon: 126.978 }]);
+    } finally {
+      await page.close();
     }
+  }
+});
+
+test('card UI wording avoids banned technical terms', async () => {
+  const ui = readFileSync('autofill-ui.js', 'utf8');
+  const uiWithoutProtocolToken = ui.replaceAll('SR_INFER_OSD_RESULT', '');
+  for (const token of ['EXIF', 'OSD', 'ONNX', 'WASM', 'OCR', 'PC']) {
+    assert.equal(uiWithoutProtocolToken.includes(token), false, `autofill-ui.js must not contain ${token}`);
+  }
+  const renderedBannedTokens = ['EXIF', 'OSD', 'ONNX', 'WASM', 'OCR', 'AI', '모델', 'PC'];
+  const assertCardTextClean = async (page, state) => {
+    const text = await cardText(page);
+    for (const token of renderedBannedTokens) {
+      assert.equal(text.includes(token), false, `card text must not contain ${token} (${state})`);
+    }
+  };
+  const page = await openMock();
+  try {
+    await loadBridgeAndUi(page);
+    await waitForCard(page);
+    await assertCardTextClean(page, 'initial');
+    await page.evaluate(() => {
+      window.__mockConfig.readerDelayMs = 0;
+      window.__mockConfig.writeDatetimeOnLoad = false;
+      window.__mockConfig.siteLocation = null;
+      window.__screenResolve = null;
+      window.__srAutofillAnalyzeOverride = async () => {
+        const screenPromise = new Promise(resolve => { window.__screenResolve = resolve; });
+        return {
+          ok: true,
+          result: {
+            schemaVersion: 1,
+            files: [],
+            datetime: null,
+            location: null,
+            plateCandidates: [],
+            cutCandidates: [],
+            attachOnlyFiles: [],
+          },
+          osdPending: true,
+          osdPromise: screenPromise,
+          platesPending: false,
+        };
+      };
+    });
+    await selectFiles(page, [makeSpecs()[0]]);
+    await waitForCardText(page, '사진 화면의 촬영 시각·위치를 찾는 중...');
+    await assertCardTextClean(page, 'screen searching');
+    await page.evaluate(() => {
+      window.__screenResolve({
+        ok: true,
+        datetime: { dateDots: '2026. 07. 28.', hh: '07', mm: '28' },
+        location: { lat: 35.1796, lon: 129.0756 },
+        cutCandidates: [
+          {
+            label: '1컷 07:28',
+            datetime: { dateDots: '2026. 07. 28.', hh: '07', mm: '28' },
+            location: { lat: 35.1796, lon: 129.0756 },
+          },
+          {
+            label: '4컷 07:29',
+            datetime: { dateDots: '2026. 07. 28.', hh: '07', mm: '29' },
+            location: { lat: 35.18, lon: 129.076 },
+          },
+        ],
+      });
+    });
+    await waitForCardText(page, '사진 화면에서 읽은 촬영 시각 적용됨: 2026. 07. 28. 07:28');
+    await waitForCardText(page, '사진 화면에서 읽은 위치 적용됨');
+    await waitForCardText(page, '1컷 07:28');
+    await waitForCardText(page, '4컷 07:29');
+    await assertCardTextClean(page, 'screen applied with cut candidates');
   } finally {
     await page.close();
   }

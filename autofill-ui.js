@@ -10,10 +10,13 @@
   const BRIDGE_TIMEOUT_MS = 10000;
   const QUERY_STATE_TIMEOUT_MS = 2500;
   const INFER_TIMEOUT_MS = 15000;
-  const PLATE_INFER_TIMEOUT_MS = 45000;
+  const SCREEN_INFER_TIMEOUT_MS = 45000;
+  const PLATE_INFER_TIMEOUT_MS = 90000;
+  const SCREEN_RESULT_TYPE = 'SR_INFER_OSD_RESULT';
   const NO_API_MESSAGE = '신고 화면 구조가 바뀌어 자동 첨부를 사용할 수 없습니다. 아래 기본 첨부 기능을 이용해 주세요.';
   const ATTACH_ONLY_MESSAGE = '일부 파일은 지원하지 않는 형식이라 첨부만 진행했습니다.';
   const NO_VEHICLE_MESSAGE = '차량번호 없음이 선택되어 있어 입력하지 않았습니다';
+  const SCREEN_SEARCH_MESSAGE = '사진 화면의 촬영 시각·위치를 찾는 중...';
   const PLATE_SEARCH_MESSAGE = '차량번호 찾는 중...';
   const PLATE_GUIDE_MESSAGE = '차량번호 후보를 누르면 입력됩니다.';
 
@@ -120,6 +123,13 @@
       pending.onResult(data);
       return;
     }
+    if (data.type === SCREEN_RESULT_TYPE) {
+      const pending = pendingInfer.get(data.requestId);
+      if (!pending) return;
+      if (data.generation !== undefined && data.generation !== pending.generation) return;
+      pending.onScreen(data);
+      return;
+    }
     if (data.type === 'SR_INFER_PLATES_RESULT') {
       const pending = pendingInfer.get(data.requestId);
       if (!pending) return;
@@ -170,6 +180,10 @@
     pendingInfer.clear();
   }
 
+  function emptyPlatePayload() {
+    return { ok: true, plateCandidates: [] };
+  }
+
   function normalizePlatePayload(payload) {
     if (Array.isArray(payload)) return { ok: true, plateCandidates: payload };
     if (!payload || typeof payload !== 'object') return { ok: false, plateCandidates: [] };
@@ -179,20 +193,58 @@
     };
   }
 
+  function emptyScreenPayload() {
+    return { ok: true, datetime: null, location: null, cutCandidates: [] };
+  }
+
+  function normalizeScreenPayload(payload) {
+    if (!payload || typeof payload !== 'object') return { ok: false, datetime: null, location: null, cutCandidates: [] };
+    const source = payload.result && typeof payload.result === 'object' ? payload.result : payload;
+    return {
+      ok: payload.ok !== false && source.ok !== false,
+      datetime: source.datetime && typeof source.datetime === 'object' ? source.datetime : null,
+      location: source.location && typeof source.location === 'object' ? source.location : null,
+      cutCandidates: Array.isArray(source.cutCandidates) ? source.cutCandidates : [],
+    };
+  }
+
+  function isValidDatetime(dt) {
+    return !!(dt && typeof dt.dateDots === 'string' && typeof dt.hh === 'string' && typeof dt.mm === 'string');
+  }
+
   async function analyzeViaInferFrame(files, generation) {
     const frame = ensureInferFrame();
     const expectedOrigin = 'chrome-extension://' + chrome.runtime.id;
     await waitForInferReady();
     const requestId = `sr-infer-${++inferSeq}`;
+    let resolveScreen;
     let resolvePlates;
+    const screenPromise = new Promise(resolve => {
+      resolveScreen = resolve;
+    });
     const platesPromise = new Promise(resolve => {
       resolvePlates = resolve;
     });
-    let platesDone = false;
     let stage1Done = false;
+    let stage1Settled = false;
+    let screenDone = false;
+    let platesDone = false;
+    let screenTimer = null;
     let plateTimer = null;
-    let resolveStage1;
-    let rejectStage1;
+    let rejectStage1 = null;
+    const maybeCleanup = () => {
+      if (stage1Done && stage1Settled && screenDone && platesDone) pendingInfer.delete(requestId);
+    };
+    const finishScreen = payload => {
+      if (screenDone) return;
+      screenDone = true;
+      if (screenTimer) {
+        clearTimeout(screenTimer);
+        screenTimer = null;
+      }
+      resolveScreen(payload);
+      maybeCleanup();
+    };
     const finishPlates = payload => {
       if (platesDone) return;
       platesDone = true;
@@ -201,16 +253,17 @@
         plateTimer = null;
       }
       resolvePlates(payload);
-      if (stage1Done) pendingInfer.delete(requestId);
+      maybeCleanup();
     };
     const stage1Promise = new Promise((resolve, reject) => {
-      resolveStage1 = resolve;
       rejectStage1 = reject;
       const timer = setTimeout(() => {
         if (stage1Done) return;
         stage1Done = true;
-        pendingInfer.delete(requestId);
+        stage1Settled = true;
+        finishScreen(emptyScreenPayload());
         finishPlates({ ok: false, plateCandidates: [] });
+        pendingInfer.delete(requestId);
         reject(new Error('ANALYZE_TIMEOUT'));
       }, INFER_TIMEOUT_MS);
       pendingInfer.set(requestId, {
@@ -220,45 +273,70 @@
           stage1Done = true;
           clearTimeout(timer);
           if (!data.ok) {
+            stage1Settled = true;
+            finishScreen(emptyScreenPayload());
             finishPlates({ ok: false, plateCandidates: [] });
+            pendingInfer.delete(requestId);
             reject(new Error(data.errorCode || 'ANALYZE_FAILED'));
             return;
           }
+          const screenPending = data.osdPending === true;
           const platesPending = data.platesPending === true;
-          resolve({ result: data.result, platesPending, requestId, generation });
-          if (!platesPending) finishPlates({ ok: true, plateCandidates: [] });
-          else if (platesDone) pendingInfer.delete(requestId);
-          else {
+          const stage1Result = {
+            result: data.result,
+            screenPending,
+            platesPending,
+            requestId,
+            generation,
+          };
+          if (screenPending) {
+            screenTimer = setTimeout(() => {
+              finishScreen(emptyScreenPayload());
+            }, SCREEN_INFER_TIMEOUT_MS);
+          } else {
+            finishScreen(emptyScreenPayload());
+          }
+          if (platesPending) {
             plateTimer = setTimeout(() => {
-              pendingInfer.delete(requestId);
               finishPlates({ ok: false, plateCandidates: [] });
             }, PLATE_INFER_TIMEOUT_MS);
+          } else {
+            finishPlates({ ok: true, plateCandidates: [] });
           }
+          stage1Settled = true;
+          resolve(stage1Result);
+          maybeCleanup();
+        },
+        onScreen: data => {
+          finishScreen(normalizeScreenPayload(data));
         },
         onPlates: data => {
-          finishPlates({
-            ok: data.ok !== false,
-            plateCandidates: Array.isArray(data.plateCandidates) ? data.plateCandidates : [],
-          });
+          finishPlates(normalizePlatePayload(data));
         },
         cancel: () => {
           clearTimeout(timer);
+          if (screenTimer) {
+            clearTimeout(screenTimer);
+            screenTimer = null;
+          }
           if (plateTimer) {
             clearTimeout(plateTimer);
             plateTimer = null;
           }
           if (!stage1Done) {
             stage1Done = true;
+            stage1Settled = true;
             rejectStage1(new Error('ANALYZE_CANCELLED'));
           }
-          finishPlates({ ok: false, plateCandidates: [] });
+          if (!screenDone) finishScreen(emptyScreenPayload());
+          if (!platesDone) finishPlates({ ok: false, plateCandidates: [] });
           pendingInfer.delete(requestId);
         },
       });
       frame.contentWindow.postMessage({ type: 'SR_INFER_ANALYZE', requestId, generation, files }, expectedOrigin);
     });
     const stage1 = await stage1Promise;
-    return { ...stage1, platesPromise };
+    return { ...stage1, screenPromise, platesPromise };
   }
 
   async function analyzeFiles(files, generation) {
@@ -266,6 +344,15 @@
       const override = await window.__srAutofillAnalyzeOverride(files, generation);
       if (override && typeof override === 'object' && 'ok' in override && 'result' in override) {
         if (!override.ok) throw new Error(override.errorCode || 'ANALYZE_FAILED');
+        const screenPending = override.osdPending === true;
+        let screenPromise;
+        if (override.osdPromise && typeof override.osdPromise.then === 'function') {
+          screenPromise = Promise.resolve(override.osdPromise)
+            .then(normalizeScreenPayload)
+            .catch(() => emptyScreenPayload());
+        } else {
+          screenPromise = Promise.resolve(emptyScreenPayload());
+        }
         const platesPending = override.platesPending === true;
         let platesPromise;
         if (override.platesPromise && typeof override.platesPromise.then === 'function') {
@@ -280,6 +367,8 @@
         }
         return {
           result: override.result,
+          screenPending,
+          screenPromise,
           platesPending,
           requestId: override.requestId ?? null,
           generation,
@@ -289,6 +378,8 @@
       if (!override) throw new Error('ANALYZE_EMPTY');
       return {
         result: override,
+        screenPending: false,
+        screenPromise: Promise.resolve(emptyScreenPayload()),
         platesPending: false,
         requestId: null,
         generation,
@@ -488,6 +579,67 @@
     }
   }
 
+  function showScreenStatus(ui, active) {
+    if (active.screenStatusEl && active.screenStatusEl.isConnected) return active.screenStatusEl;
+    const item = document.createElement('p');
+    item.className = 'sr-autofill-message sr-autofill-message--info';
+    item.setAttribute('role', 'status');
+    item.setAttribute('data-role', 'screen-status');
+    item.textContent = SCREEN_SEARCH_MESSAGE;
+    ui.messages.append(item);
+    ui.messages.hidden = false;
+    active.screenStatusEl = item;
+    return item;
+  }
+
+  function removeScreenStatus(active) {
+    if (!active || !active.screenStatusEl) return;
+    const item = active.screenStatusEl;
+    active.screenStatusEl = null;
+    const parent = item.parentNode;
+    if (parent) {
+      item.remove();
+      if (!parent.childElementCount) parent.hidden = true;
+    }
+  }
+
+  function renderCutCandidates(ui, cuts, active, generation, hasDatetimeFields) {
+    if (!Array.isArray(cuts) || !cuts.length) return;
+    if (!root || mounted !== ui || generation !== dropGeneration || activePlateRequest !== active) return;
+    cuts.forEach((cut, index) => {
+      if (!cut || typeof cut !== 'object') return;
+      const cutDatetime = cut.datetime || null;
+      const cutLocation = cut.location || null;
+      const hasCutDatetime = !!(cutDatetime && hasDatetimeFields && isValidDatetime(cutDatetime));
+      const hasCutLocation = !!(cutLocation && Number.isFinite(cutLocation.lat) && Number.isFinite(cutLocation.lon));
+      if (!hasCutDatetime && !hasCutLocation) return;
+      const label = cut.label ? String(cut.label) : `사진 ${index + 1}`;
+      addChip(ui, label, async () => {
+        if (generation !== dropGeneration || !root) return;
+        if (hasCutDatetime) {
+          const applied = await applyDatetimeViaBridge(cutDatetime);
+          if (generation !== dropGeneration || !root) return;
+          if (applied && applied.ok) {
+            state.lastKnownDatetime = datetimeSnapshot(applied.applied);
+            addMessage(ui, `촬영 시각 적용됨: ${cutDatetime.dateDots} ${cutDatetime.hh}:${cutDatetime.mm}`, 'ok');
+          }
+        }
+        if (hasCutLocation) {
+          const applied = await callBridge('APPLY_LOCATION', {
+            lat: cutLocation.lat,
+            lon: cutLocation.lon,
+            skipIfSiteAlreadySet: false,
+          });
+          if (generation !== dropGeneration || !root) return;
+          if (applied && applied.ok) {
+            state.appliedLocation = { lat: cutLocation.lat, lon: cutLocation.lon };
+            addMessage(ui, '사진에 저장된 위치 적용됨', 'ok');
+          }
+        }
+      });
+    });
+  }
+
   function renderPlateCandidates(ui, candidates, active, generation) {
     if (!Array.isArray(candidates) || !candidates.length) return;
     if (!root || mounted !== ui || generation !== dropGeneration || activePlateRequest !== active) return;
@@ -573,16 +725,24 @@
     if (gen !== dropGeneration || !root) return;
 
     const result = (analysis && analysis.result) || {};
+    const screenPending = !!(analysis && analysis.screenPending === true);
     const platesPending = !!(analysis && analysis.platesPending === true);
+    const screenResultPromise = analysis && analysis.screenPromise
+      ? Promise.resolve(analysis.screenPromise)
+        .then(normalizeScreenPayload)
+        .catch(() => emptyScreenPayload())
+      : Promise.resolve(emptyScreenPayload());
     const active = {
       generation: gen,
       requestId: analysis && analysis.requestId ? analysis.requestId : null,
       statusEl: null,
+      screenStatusEl: null,
       plateCount: 0,
       platesSeen: new Set(),
       plateGuideShown: false,
     };
     activePlateRequest = active;
+    if (screenPending) showScreenStatus(ui, active);
     if (platesPending) showPlateStatus(ui, active);
     if (platesPending && analysis && analysis.platesPromise) {
       Promise.resolve(analysis.platesPromise).then(payload => {
@@ -602,6 +762,7 @@
     if (gen !== dropGeneration || !root) return;
     if (!injected || !injected.ok) {
       activePlateRequest = null;
+      removeScreenStatus(active);
       removePlateStatus(active);
       replaceWorkingMessage(working, '사진을 자동으로 첨부하지 못했습니다. 아래 기본 첨부 기능을 이용해 주세요.', 'error');
       return;
@@ -610,6 +771,10 @@
 
     const hasDatetimeFields = !!features.hasDate && !!features.hasHH && !!features.hasMM;
     const dateTime = result.datetime || null;
+    const hasStage1Datetime = !!(dateTime && hasDatetimeFields && isValidDatetime(dateTime));
+    if (!hasStage1Datetime && injected.siteAfter) {
+      state.lastKnownDatetime = datetimeSnapshot(injected.siteAfter);
+    }
     if (dateTime && hasDatetimeFields) {
       if (!flags.userEditedDatetime) {
         const applied = await applyDatetimeViaBridge(dateTime);
@@ -637,7 +802,8 @@
     }
 
     const location = result.location || null;
-    if (location && Number.isFinite(location.lat) && Number.isFinite(location.lon)) {
+    const hasStage1Location = !!(location && Number.isFinite(location.lat) && Number.isFinite(location.lon));
+    if (hasStage1Location) {
       if (!flags.userEditedLocation) {
         const applied = await callBridge('APPLY_LOCATION', {
           lat: location.lat,
@@ -671,45 +837,84 @@
       }
     }
 
-    const cuts = Array.isArray(result.cutCandidates) ? result.cutCandidates : [];
-    cuts.forEach((cut, index) => {
-      if (!cut || typeof cut !== 'object') return;
-      const cutDatetime = cut.datetime || null;
-      const cutLocation = cut.location || null;
-      const hasCutDatetime = !!(cutDatetime && hasDatetimeFields
-        && typeof cutDatetime.dateDots === 'string' && typeof cutDatetime.hh === 'string' && typeof cutDatetime.mm === 'string');
-      const hasCutLocation = !!(cutLocation && Number.isFinite(cutLocation.lat) && Number.isFinite(cutLocation.lon));
-      if (!hasCutDatetime && !hasCutLocation) return;
-      const label = cut.label ? String(cut.label) : `사진 ${index + 1}`;
-      addChip(ui, label, async () => {
-        if (gen !== dropGeneration || !root) return;
-        if (hasCutDatetime) {
-          const applied = await applyDatetimeViaBridge(cutDatetime);
-          if (gen !== dropGeneration || !root) return;
-          if (applied && applied.ok) {
-            state.lastKnownDatetime = datetimeSnapshot(applied.applied);
-            addMessage(ui, `촬영 시각 적용됨: ${cutDatetime.dateDots} ${cutDatetime.hh}:${cutDatetime.mm}`, 'ok');
-          }
-        }
-        if (hasCutLocation) {
-          const applied = await callBridge('APPLY_LOCATION', {
-            lat: cutLocation.lat,
-            lon: cutLocation.lon,
-            skipIfSiteAlreadySet: false,
-          });
-          if (gen !== dropGeneration || !root) return;
-          if (applied && applied.ok) {
-            state.appliedLocation = { lat: cutLocation.lat, lon: cutLocation.lon };
-            addMessage(ui, '사진에 저장된 위치 적용됨', 'ok');
-          }
-        }
-      });
-    });
-
+    renderCutCandidates(ui, result.cutCandidates, active, gen, hasDatetimeFields);
     renderPlateCandidates(ui, Array.isArray(result.plateCandidates) ? result.plateCandidates : [], active, gen);
 
     if (Array.isArray(result.attachOnlyFiles) && result.attachOnlyFiles.length > 0) {
       addMessage(ui, ATTACH_ONLY_MESSAGE, 'info');
+    }
+
+    if (screenPending) {
+      const screenPayload = await screenResultPromise;
+      if (gen !== dropGeneration || !root || mounted !== ui || activePlateRequest !== active) return;
+      removeScreenStatus(active);
+      if (screenPayload && screenPayload.ok !== false) {
+        const screenDatetime = screenPayload.datetime;
+        const hasScreenDatetime = !!(screenDatetime && hasDatetimeFields && isValidDatetime(screenDatetime));
+        if (hasScreenDatetime && !hasStage1Datetime) {
+          if (!(flags.userEditedDatetime || state.userEditedDatetime)) {
+            const applied = await applyDatetimeViaBridge(screenDatetime);
+            if (gen !== dropGeneration || !root || mounted !== ui || activePlateRequest !== active) return;
+            if (applied && applied.ok) {
+              state.lastKnownDatetime = datetimeSnapshot(applied.applied);
+              addMessage(ui, `사진 화면에서 읽은 촬영 시각 적용됨: ${screenDatetime.dateDots} ${screenDatetime.hh}:${screenDatetime.mm}`, 'ok');
+            } else {
+              addMessage(ui, '사진 화면에서 읽은 촬영 시각을 채우지 못했습니다. 직접 입력해 주세요.', 'warn');
+            }
+          } else {
+            addMessage(ui, '촬영 시각은 직접 고치신 값이라 그대로 두었습니다. 필요하면 아래 버튼을 눌러 적용할 수 있습니다.', 'info');
+            addChip(ui, `촬영 시각 적용: ${screenDatetime.dateDots} ${screenDatetime.hh}:${screenDatetime.mm}`, async () => {
+              if (gen !== dropGeneration || !root) return;
+              const applied = await applyDatetimeViaBridge(screenDatetime);
+              if (gen !== dropGeneration || !root) return;
+              if (applied && applied.ok) {
+                state.lastKnownDatetime = datetimeSnapshot(applied.applied);
+                addMessage(ui, `사진 화면에서 읽은 촬영 시각 적용됨: ${screenDatetime.dateDots} ${screenDatetime.hh}:${screenDatetime.mm}`, 'ok');
+              } else {
+                addMessage(ui, '사진 화면에서 읽은 촬영 시각을 채우지 못했습니다. 직접 입력해 주세요.', 'warn');
+              }
+            });
+          }
+        }
+        const screenLocation = screenPayload.location;
+        const hasScreenLocation = !!(screenLocation
+          && Number.isFinite(screenLocation.lat)
+          && Number.isFinite(screenLocation.lon));
+        if (hasScreenLocation && !hasStage1Location) {
+          if (!(flags.userEditedLocation || state.userEditedLocation)) {
+            const applied = await callBridge('APPLY_LOCATION', {
+              lat: screenLocation.lat,
+              lon: screenLocation.lon,
+              skipIfSiteAlreadySet: true,
+            });
+            if (gen !== dropGeneration || !root || mounted !== ui || activePlateRequest !== active) return;
+            if (applied && applied.ok) {
+              state.appliedLocation = { lat: screenLocation.lat, lon: screenLocation.lon };
+              addMessage(ui, '사진 화면에서 읽은 위치 적용됨', 'ok');
+            } else {
+              addMessage(ui, '사진 화면에서 읽은 위치를 지도에 옮기지 못했습니다.', 'warn');
+            }
+          } else {
+            addMessage(ui, '지도 위치는 직접 지정하신 값이라 그대로 두었습니다. 필요하면 아래 버튼을 눌러 이동할 수 있습니다.', 'info');
+            addChip(ui, '사진 화면에서 읽은 위치로 이동', async () => {
+              if (gen !== dropGeneration || !root) return;
+              const applied = await callBridge('APPLY_LOCATION', {
+                lat: screenLocation.lat,
+                lon: screenLocation.lon,
+                skipIfSiteAlreadySet: false,
+              });
+              if (gen !== dropGeneration || !root) return;
+              if (applied && applied.ok) {
+                state.appliedLocation = { lat: screenLocation.lat, lon: screenLocation.lon };
+                addMessage(ui, '사진 화면에서 읽은 위치 적용됨', 'ok');
+              } else {
+                addMessage(ui, '사진 화면에서 읽은 위치를 지도에 옮기지 못했습니다.', 'warn');
+              }
+            });
+          }
+        }
+        renderCutCandidates(ui, screenPayload.cutCandidates, active, gen, hasDatetimeFields);
+      }
     }
   }
 
