@@ -666,9 +666,9 @@ test('real ORT WASM full stack: external requests zero, stage 1 immediate, real 
       'infer.js',
       'ort/ort-wasm-simd-threaded.wasm',
       'ort/ort-wasm-simd-threaded.mjs',
-      'models/plate_det_r5_fp32.onnx',
-      'models/plate_rec_hd_v7_fp32.onnx',
-      'models/moto_rec_v5_fp32.onnx',
+      'models/plate_det_r6_fp32.onnx',
+      'models/plate_rec_hd_v8_fp32.onnx',
+      'models/moto_rec_v6_fp32.onnx',
       'models/moto_config.json',
     ]) {
       assert.ok(existsSync(join(extensionDir, name)), `unpacked build missing ${name}`);
@@ -821,9 +821,9 @@ test('real ORT WASM full stack: external requests zero, stage 1 immediate, real 
         assert.ok(url.startsWith(`chrome-extension://${extId}/`), `unexpected request: ${url} (extId=${extId}, iframeSrc=${iframeSrc})`);
       }
       assert.ok(requests.some(url => url.startsWith(`chrome-extension://${extId}/ort/ort-wasm-simd-threaded`)), 'real ORT wasm/mjs must load');
-      assert.ok(requests.some(url => url.startsWith(`chrome-extension://${extId}/models/plate_det_r5_fp32.onnx`)), 'real detector model must load');
-      assert.ok(requests.some(url => url.startsWith(`chrome-extension://${extId}/models/plate_rec_hd_v7_fp32.onnx`)), 'real v7 recognizer model must load');
-      assert.equal(requests.some(url => url.includes('/models/moto_rec_v5_fp32.onnx')), false, 'two-wheel recognizer model must not load for one-line car plate');
+      assert.ok(requests.some(url => url.startsWith(`chrome-extension://${extId}/models/plate_det_r6_fp32.onnx`)), 'real detector model must load');
+      assert.ok(requests.some(url => url.startsWith(`chrome-extension://${extId}/models/plate_rec_hd_v8_fp32.onnx`)), 'real v8 recognizer model must load');
+      assert.equal(requests.some(url => url.includes('/models/moto_rec_v6_fp32.onnx')), false, 'two-wheel recognizer model must not load for one-line car plate');
       assert.deepEqual(errors, [], `page errors: ${JSON.stringify(errors)}`);
     } finally {
       await cdp.detach();
@@ -890,7 +890,7 @@ const MOTO_SCENE_SCRIPT = async (spec) => {
   return canvas.toDataURL('image/jpeg', 0.95).split(',')[1];
 };
 
-test('real ORT WASM full stack: two-wheel new 1너84040 and old 서울강남바1234 plates use moto_rec_v5_fp32 config and click-only apply', async () => {
+test('real ORT WASM full stack: two-wheel new 1너84040 and old 서울강남바1234 plates use moto_rec_v6_fp32 config and click-only apply', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'sr-moto-e2e-'));
   let context = null;
   try {
@@ -915,8 +915,8 @@ test('real ORT WASM full stack: two-wheel new 1너84040 and old 서울강남바1
       'infer.js',
       'ort/ort-wasm-simd-threaded.wasm',
       'ort/ort-wasm-simd-threaded.mjs',
-      'models/plate_det_r5_fp32.onnx',
-      'models/moto_rec_v5_fp32.onnx',
+      'models/plate_det_r6_fp32.onnx',
+      'models/moto_rec_v6_fp32.onnx',
       'models/moto_config.json',
     ]) {
       assert.ok(existsSync(join(extensionDir, name)), `unpacked build missing ${name}`);
@@ -1063,9 +1063,9 @@ test('real ORT WASM full stack: two-wheel new 1너84040 and old 서울강남바1
           assert.ok(url.startsWith(`chrome-extension://${extId}/`), `${scenario.name}: unexpected request: ${url} (extId=${extId}, iframeSrc=${iframeSrc})`);
         }
         assert.ok(requests.some(url => url.startsWith(`chrome-extension://${extId}/ort/ort-wasm-simd-threaded`)), `${scenario.name}: real ORT wasm/mjs must load`);
-        assert.ok(requests.some(url => url.startsWith(`chrome-extension://${extId}/models/plate_det_r5_fp32.onnx`)), `${scenario.name}: real detector model must load`);
+        assert.ok(requests.some(url => url.startsWith(`chrome-extension://${extId}/models/plate_det_r6_fp32.onnx`)), `${scenario.name}: real detector model must load`);
         assert.ok(requests.some(url => url.startsWith(`chrome-extension://${extId}/models/moto_config.json`)), `${scenario.name}: real moto config must load`);
-        assert.ok(requests.some(url => url.startsWith(`chrome-extension://${extId}/models/moto_rec_v5_fp32.onnx`)), `${scenario.name}: real moto recognizer model must load`);
+        assert.ok(requests.some(url => url.startsWith(`chrome-extension://${extId}/models/moto_rec_v6_fp32.onnx`)), `${scenario.name}: real moto recognizer model must load`);
         assert.deepEqual(errors, [], `${scenario.name}: page errors: ${JSON.stringify(errors)}`);
       } finally {
         await cdp.detach();

@@ -258,7 +258,7 @@ test('manifest: official HTTP/HTTPS injection and Shadow DOM resources share the
   });
   assert.equal(manifest.web_accessible_resources.length,2);
   assert.deepEqual(manifest.web_accessible_resources[0],{resources:['ui-tokens.css','ui-components.css'],matches:sites});
-  assert.deepEqual(manifest.web_accessible_resources[1],{resources:['infer.html','infer.js','ort/ort-wasm-simd-threaded.wasm','ort/ort-wasm-simd-threaded.mjs','models/plate_det_r5_fp32.onnx','models/plate_rec_hd_v7_fp32.onnx','models/moto_rec_v5_fp32.onnx','models/moto_config.json','models/osd_det_v4_fp32.onnx','models/osd_rec_v3_fp32.onnx','models/osd_config.json'],matches:sites,use_dynamic_url:true});
+  assert.deepEqual(manifest.web_accessible_resources[1],{resources:['infer.html','infer.js','ort/ort-wasm-simd-threaded.wasm','ort/ort-wasm-simd-threaded.mjs','models/plate_det_r6_fp32.onnx','models/plate_rec_hd_v8_fp32.onnx','models/moto_rec_v6_fp32.onnx','models/moto_config.json','models/osd_det_v4_fp32.onnx','models/osd_rec_v3_fp32.onnx','models/osd_config.json'],matches:sites,use_dynamic_url:true});
   assert.equal(manifest.permissions.includes('cookies'),false);
   assert.equal(manifest.permissions.includes('webRequest'),false);
   assert.deepEqual(manifest.permissions,['storage','identity','clipboardWrite']);
@@ -284,8 +284,8 @@ test('ortRuntime: same-origin fetch guard allows only the packaged model/ORT fil
   installSameOriginFetchGuard(fakeGlobal);
   for (const path of [
     'models/moto_config.json',
-    'models/plate_rec_hd_v7_fp32.onnx',
-    'models/moto_rec_v5_fp32.onnx',
+    'models/plate_rec_hd_v8_fp32.onnx',
+    'models/moto_rec_v6_fp32.onnx',
     'models/osd_config.json',
     'models/osd_det_v4_fp32.onnx',
     'models/osd_rec_v3_fp32.onnx',

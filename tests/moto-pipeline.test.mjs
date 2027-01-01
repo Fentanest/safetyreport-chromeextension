@@ -10,6 +10,7 @@ import {
   DET_STRIDES,
   PLATE_CHARSET,
   aggregatePlateCandidates,
+  ctcGreedyDecode as carCtcGreedyDecode,
   detectAndRecognizePlates,
 } from '../src/platePipeline.js';
 import {
@@ -22,10 +23,17 @@ import {
   MOTO_REC_HEIGHT,
   MOTO_REC_MODEL_PATH,
   MOTO_REC_WIDTH,
+  NEW_MOTO_HANGUL,
+  NEW_MOTO_HANGUL_SET,
+  OLD_MOTO_HANGUL,
+  OLD_MOTO_HANGUL_SET,
+  ctcPrefixBeamSearch,
+  decodeMotoBeamWithDict,
   levenshteinDistance,
   loadMotoConfig,
   normalizeMotoPlate,
   postprocessMotoPlate,
+  recognizeMotoCrop,
   rgbaToMotoRecTensor,
   selectBestPlateCandidate,
   shouldRunMotoRecognition,
@@ -165,7 +173,7 @@ function solidRgba(width, height) {
   return out;
 }
 
-function makeFakeBitmap(width = 1000, height = 700) {
+function makeFakeBitmap(width = 640, height = 640) {
   return {
     width,
     height,
@@ -197,7 +205,7 @@ test('실제 moto_config.json 스키마, 런타임별 1회 캐시, same-origin �
   assert.equal(motoConfig.ctc_blank_index, 0);
   assert.equal(motoConfig.chars.length, 167);
   assert.ok(motoConfig.sigungu_dict.length >= 229);
-  assert.deepEqual(motoConfig.input_size, [192, 96]);
+  assert.deepEqual(motoConfig.input_size, [256, 128]);
   assert.deepEqual(motoConfig.normalize, {
     mean: [0.5, 0.5, 0.5],
     std: [0.5, 0.5, 0.5],
@@ -368,18 +376,185 @@ test('detectAndRecognizePlates 다중 사진 투표로 구형 스냅·2026 신�
   assert.deepEqual(withoutDict.map(c => c.plate), ['1너84040']);
 });
 
-test('실제 ONNX 모델 로드: models/moto_rec_v5_fp32.onnx 더미 추론 logits shape [1, 96, 168]', async () => {
+test('실제 ONNX 모델 로드: models/moto_rec_v6_fp32.onnx 더미 추론 logits shape [1, 128, 168]', async () => {
   // Node ESM의 onnxruntime-web/wasm은 file:// wasm을 fetch하지 못하므로 로컬 패키지의 CJS 진입점으로 로드한다.
   const ort = createRequire(resolve('package.json'))('onnxruntime-web/wasm');
-  const bytes = readFileSync('models/moto_rec_v5_fp32.onnx');
+  const bytes = readFileSync('models/moto_rec_v6_fp32.onnx');
   const session = await ort.InferenceSession.create(bytes);
   try {
     const plane = MOTO_REC_HEIGHT * MOTO_REC_WIDTH;
     const tensor = new ort.Tensor('float32', new Float32Array(3 * plane), [1, 3, MOTO_REC_HEIGHT, MOTO_REC_WIDTH]);
     const out = await session.run({ input: tensor });
-    assert.deepEqual(out.logits.dims, [1, 96, motoCharset.length + 1]);
-    assert.equal(out.logits.data.length, 96 * 168);
+    assert.deepEqual(out.logits.dims, [1, 128, motoCharset.length + 1]);
+    assert.equal(out.logits.data.length, 128 * 168);
   } finally {
     await session.release();
   }
+});
+
+function makeStepLogits(charset, steps, entries) {
+  const classes = charset.length + 1;
+  const data = new Float32Array(steps * classes);
+  for (let t = 0; t < steps; t++) data[t * classes] = 8;
+  for (const entry of entries) {
+    for (const [ch, peak] of Object.entries(entry.scores)) {
+      const id = charset.indexOf(ch) + 1;
+      assert.ok(id >= 1, `charset missing ${ch}`);
+      data[entry.t * classes + id] = peak;
+    }
+  }
+  return data;
+}
+
+function makeSequentialLogits(text, charset, { steps = 32, peak = 12 } = {}) {
+  const entries = [];
+  [...text].forEach((ch, index) => {
+    entries.push({ t: index + 1, scores: { [ch]: peak } });
+  });
+  return { logits: makeStepLogits(charset, steps, entries), steps };
+}
+
+test('OLD/NEW 용도 한글 집합이 train_moto_rec.py 정의와 일치', () => {
+  assert.equal(OLD_MOTO_HANGUL.length, 25);
+  assert.equal(NEW_MOTO_HANGUL.length, 40);
+  assert.equal(OLD_MOTO_HANGUL_SET.size, 25);
+  assert.equal(NEW_MOTO_HANGUL_SET.size, 40);
+  for (const ch of OLD_MOTO_HANGUL) assert.ok(OLD_MOTO_HANGUL_SET.has(ch), ch);
+  for (const ch of NEW_MOTO_HANGUL) assert.ok(NEW_MOTO_HANGUL_SET.has(ch), ch);
+  assert.ok(OLD_MOTO_HANGUL_SET.has('임'));
+  assert.equal(OLD_MOTO_HANGUL_SET.has('고'), false);
+  assert.ok(NEW_MOTO_HANGUL_SET.has('고'));
+  assert.equal(NEW_MOTO_HANGUL_SET.has('차'), false);
+});
+
+test('ctcPrefixBeamSearch: 타임스텝 확률 합산 상위 빔 정렬과 빠른 실행', () => {
+  const { logits, steps } = makeSequentialLogits('1너84040', motoCharset);
+  const classes = motoCharset.length + 1;
+  const start = performance.now();
+  const beams = ctcPrefixBeamSearch(logits, steps, classes, motoCharset);
+  const elapsed = performance.now() - start;
+  assert.ok(beams.length > 0 && beams.length <= 10);
+  assert.equal(beams[0].text, '1너84040');
+  assert.ok(Number.isFinite(beams[0].logScore));
+  for (let i = 1; i < beams.length; i++) {
+    assert.ok(beams[i - 1].logScore >= beams[i].logScore, 'logScore 내림차순 정렬');
+  }
+  assert.ok(elapsed < 100, `beam search took ${elapsed}ms`);
+
+  // 전체 128 타임스텝 성능(실모델 출력 크기)도 1회 수 ms 수준으로 유지한다.
+  const full = makeStepLogits(motoCharset, 128, [
+    { t: 2, scores: { '서': 12 } }, { t: 4, scores: { '울': 12 } }, { t: 6, scores: { '강': 12 } },
+    { t: 8, scores: { '남': 12 } }, { t: 10, scores: { '바': 12 } }, { t: 12, scores: { '1': 12 } },
+    { t: 14, scores: { '2': 12 } }, { t: 16, scores: { '3': 12 } }, { t: 18, scores: { '4': 12 } },
+  ]);
+  const t0 = performance.now();
+  const fullBeams = ctcPrefixBeamSearch(full, 128, classes, motoCharset);
+  const fullElapsed = performance.now() - t0;
+  assert.equal(fullBeams[0].text, '서울강남바1234');
+  assert.ok(fullElapsed < 100, `128-step beam search took ${fullElapsed}ms`);
+
+  assert.deepEqual(ctcPrefixBeamSearch(logits, 0, classes, motoCharset), []);
+  assert.deepEqual(ctcPrefixBeamSearch(logits, steps, 0, motoCharset), []);
+  assert.deepEqual(ctcPrefixBeamSearch(new Float32Array(4), 2, classes, motoCharset), []);
+  assert.deepEqual(ctcPrefixBeamSearch(null, 2, classes, motoCharset), []);
+});
+
+test('decodeMotoBeamWithDict: greedy 1글자 오타를 2순위 시군구 빔으로 교정', () => {
+  const steps = 24;
+  const entries = [];
+  [...'서울강암바1234'].forEach((ch, index) => {
+    entries.push({ t: index + 1, scores: { [ch]: 12 } });
+  });
+  // 4번째 글자 타임스텝에서 '암'(greedy 1순위, 사전 없음)과 '동'(2순위 빔, 사전 정확 일치)을 경합시킨다.
+  entries[3].scores = { '암': 12, '동': 11.95 };
+  const logits = makeStepLogits(motoCharset, steps, entries);
+  const classes = motoCharset.length + 1;
+  const decoded = decodeMotoBeamWithDict(logits, steps, classes, motoConfig);
+  assert.equal(decoded.rawText, '서울강암바1234');
+  assert.equal(decoded.plate, '서울강동바1234', '정확 사전 빔(+0.15)이 스냅 빔(-1.35)보다 우선');
+  assert.equal(decoded.format, 'moto_old');
+  assert.equal(decoded.snapped, false);
+  assert.equal(decoded.distance, 0);
+  assert.notEqual(decoded.plate, postprocessMotoPlate(decoded.rawText, motoConfig.sigungu_dict).plate);
+  assert.equal(postprocessMotoPlate(decoded.rawText, motoConfig.sigungu_dict).plate, '서울강남바1234');
+
+  const greedy = carCtcGreedyDecode(logits, motoCharset, 0);
+  assert.equal(decoded.meanConf, greedy.meanConf, 'meanConf는 greedy 평균 확신도 유지');
+  assert.equal(decoded.minConf, greedy.minConf);
+  assert.ok(decoded.meanConf > 0 && decoded.meanConf < 1);
+});
+
+test('decodeMotoBeamWithDict: 2026 신형 빔 매칭, 무효 용도 한글 기각, 확신도 주입 유지', () => {
+  const classes = motoCharset.length + 1;
+  const newLogits = makeSequentialLogits('1너84040', motoCharset);
+  const newDecoded = decodeMotoBeamWithDict(newLogits.logits, newLogits.steps, classes, motoConfig);
+  assert.equal(newDecoded.plate, '1너84040');
+  assert.equal(newDecoded.rawText, '1너84040');
+  assert.equal(newDecoded.format, 'moto_new');
+  assert.equal(newDecoded.snapped, false);
+  assert.equal(newDecoded.distance, 0);
+  assert.equal(newDecoded.meanConf, carCtcGreedyDecode(newLogits.logits, motoCharset, 0).meanConf);
+
+  // 빈도 높은 '바'가 2순위 빔으로 남아 있고 greedy 1순위 '고'는 구형 용도 한글 집합에 없어 기각된다.
+  const steps = 24;
+  const entries = [];
+  [...'서울강남고1234'].forEach((ch, index) => {
+    entries.push({ t: index + 1, scores: { [ch]: 12 } });
+  });
+  entries[4].scores = { '고': 12, '바': 11.95 };
+  const invalidUsageLogits = makeStepLogits(motoCharset, steps, entries);
+  const fixed = decodeMotoBeamWithDict(invalidUsageLogits, steps, classes, motoConfig);
+  assert.equal(fixed.rawText, '서울강남고1234');
+  assert.equal(fixed.plate, '서울강남바1234');
+  assert.equal(fixed.format, 'moto_old');
+
+  // 유효한 빔이 하나도 없고 폴백도 실패하면 null.
+  const invalid = makeSequentialLogits('가나다라고1234', motoCharset);
+  assert.equal(decodeMotoBeamWithDict(invalid.logits, invalid.steps, classes, motoConfig), null);
+
+  const stubGreedy = { text: '서울강남바1234', meanConf: 0.4321, minConf: 0.1234 };
+  const withStub = decodeMotoBeamWithDict(newLogits.logits, newLogits.steps, classes, motoConfig, {
+    ctcGreedyDecode: () => stubGreedy,
+  });
+  assert.equal(withStub.plate, '1너84040');
+  assert.equal(withStub.rawText, '서울강남바1234');
+  assert.equal(withStub.meanConf, 0.4321);
+  assert.equal(withStub.minConf, 0.1234);
+});
+
+test('recognizeMotoCrop이 실제 beam 경로로 greedy 오타를 2순위 빔 시군구로 교정', async () => {
+  const steps = 24;
+  const entries = [];
+  [...'서울강암바1234'].forEach((ch, index) => {
+    entries.push({ t: index + 1, scores: { [ch]: 12 } });
+  });
+  entries[3].scores = { '암': 12, '동': 11.95 };
+  const logits = makeStepLogits(motoCharset, steps, entries);
+  let capturedDims = null;
+  const motoSession = {
+    run: async feeds => {
+      capturedDims = feeds.input.dims;
+      return { logits: { data: logits, dims: [1, steps, motoCharset.length + 1] } };
+    },
+  };
+  const result = await recognizeMotoCrop(new Uint8ClampedArray(640 * 640 * 4), 640, 640, {
+    left: 100, top: 100, right: 300, bottom: 240,
+  }, {
+    warpPlateCropRgba: () => ({
+      rgba: new Uint8ClampedArray(MOTO_REC_WIDTH * MOTO_REC_HEIGHT * 4),
+      width: MOTO_REC_WIDTH,
+      height: MOTO_REC_HEIGHT,
+    }),
+    ctcGreedyDecode: carCtcGreedyDecode,
+    motoSession,
+    config: motoConfig,
+  });
+  assert.deepEqual(capturedDims, [1, 3, MOTO_REC_HEIGHT, MOTO_REC_WIDTH]);
+  assert.equal(result.plate, '서울강동바1234');
+  assert.equal(result.rawText, '서울강암바1234');
+  assert.equal(result.format, 'moto_old');
+  assert.equal(result.snapped, false);
+  assert.equal(result.distance, 0);
+  assert.equal(result.plateType, 'moto');
+  assert.equal(result.meanConf, carCtcGreedyDecode(logits, motoCharset, 0).meanConf);
 });

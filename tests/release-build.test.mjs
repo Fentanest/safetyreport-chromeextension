@@ -112,9 +112,9 @@ test('release build follows VERSION, includes cloud config, and replaces ZIP wit
         'infer.js',
         'ort/ort-wasm-simd-threaded.wasm',
         'ort/ort-wasm-simd-threaded.mjs',
-        'models/plate_det_r5_fp32.onnx',
-        'models/plate_rec_hd_v7_fp32.onnx',
-        'models/moto_rec_v5_fp32.onnx',
+        'models/plate_det_r6_fp32.onnx',
+        'models/plate_rec_hd_v8_fp32.onnx',
+        'models/moto_rec_v6_fp32.onnx',
         'models/moto_config.json',
         'models/osd_det_v4_fp32.onnx',
         'models/osd_rec_v3_fp32.onnx',
@@ -130,9 +130,9 @@ test('release build follows VERSION, includes cloud config, and replaces ZIP wit
       'infer.js',
       'ort/ort-wasm-simd-threaded.wasm',
       'ort/ort-wasm-simd-threaded.mjs',
-      'models/plate_det_r5_fp32.onnx',
-      'models/plate_rec_hd_v7_fp32.onnx',
-      'models/moto_rec_v5_fp32.onnx',
+      'models/plate_det_r6_fp32.onnx',
+      'models/plate_rec_hd_v8_fp32.onnx',
+      'models/moto_rec_v6_fp32.onnx',
       'models/moto_config.json',
       'models/osd_det_v4_fp32.onnx',
       'models/osd_rec_v3_fp32.onnx',
@@ -142,12 +142,12 @@ test('release build follows VERSION, includes cloud config, and replaces ZIP wit
     }
     assert.deepEqual(entries.filter(e => e.startsWith('models/')).sort(), [
       'models/moto_config.json',
-      'models/moto_rec_v5_fp32.onnx',
+      'models/moto_rec_v6_fp32.onnx',
       'models/osd_config.json',
       'models/osd_det_v4_fp32.onnx',
       'models/osd_rec_v3_fp32.onnx',
-      'models/plate_det_r5_fp32.onnx',
-      'models/plate_rec_hd_v7_fp32.onnx',
+      'models/plate_det_r6_fp32.onnx',
+      'models/plate_rec_hd_v8_fp32.onnx',
     ]);
     for (const name of entries) {
       for (const forbidden of ['jsep', 'webgpu', 'asyncify', 'jspi', '.map']) {
