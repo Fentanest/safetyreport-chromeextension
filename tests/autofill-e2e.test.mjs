@@ -307,6 +307,35 @@ async function waitForShadowText(page, cdp, hostId, expected, timeout = 8000) {
   throw new Error(`shadow text timeout: ${expected}; got: ${last}`);
 }
 
+async function closedShadowCardText(cdp, hostId) {
+  const { root: documentRoot } = await cdp.send('DOM.getDocument', { depth: -1, pierce: true });
+  const findHost = node => node.attributes?.some((value, index) => value === 'id' && node.attributes[index + 1] === hostId)
+    ? node
+    : [...(node.children || []), ...(node.shadowRoots || [])].map(findHost).find(Boolean);
+  const host = findHost(documentRoot);
+  if (!host?.shadowRoots?.[0]) return '';
+  const remote = await cdp.send('DOM.resolveNode', { nodeId: host.shadowRoots[0].nodeId });
+  const result = await cdp.send('Runtime.callFunctionOn', {
+    objectId: remote.object.objectId,
+    functionDeclaration: 'function(){var card=this.querySelector(".sr-autofill-card");return card&&card.textContent?card.textContent:""}',
+    returnByValue: true,
+  });
+  return result.result.value || '';
+}
+
+function hasApp1Segment(bytes) {
+  let offset = 2;
+  while (offset + 4 <= bytes.length && bytes[offset] === 0xFF) {
+    const marker = bytes[offset + 1];
+    if (marker === 0xDA || marker === 0xD9) break;
+    const length = bytes.readUInt16BE(offset + 2);
+    if (length < 2) break;
+    if (marker === 0xE1) return true;
+    offset += 2 + length;
+  }
+  return false;
+}
+
 test('full stack unpacked extension: isolated UI, main bridge, hidden infer frame and delayed form apply work end to end', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'sr-autofill-e2e-'));
   let context = null;
@@ -1044,6 +1073,396 @@ test('real ORT WASM full stack: two-wheel new 1너84040 and old 서울강남바1
         await context.close();
         context = null;
       }
+    }
+  } finally {
+    if (context) await context.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+const VIOFO_SCREEN_SCENE_SCRIPT = async (spec) => {
+  await document.fonts.ready;
+  const canvas = document.createElement('canvas');
+  canvas.width = 1920;
+  canvas.height = 1080;
+  const ctx = canvas.getContext('2d');
+  const sky = ctx.createLinearGradient(0, 0, 0, 560);
+  sky.addColorStop(0, '#5f7896');
+  sky.addColorStop(1, '#a5bcc8');
+  ctx.fillStyle = sky;
+  ctx.fillRect(0, 0, 1920, 560);
+  const road = ctx.createLinearGradient(0, 560, 0, 1080);
+  road.addColorStop(0, '#50555c');
+  road.addColorStop(1, '#272b30');
+  ctx.fillStyle = road;
+  ctx.fillRect(0, 560, 1920, 520);
+  ctx.strokeStyle = '#d2d2be';
+  ctx.lineWidth = 10;
+  ctx.beginPath();
+  ctx.moveTo(860, 700);
+  ctx.lineTo(960, 1080);
+  ctx.stroke();
+  ctx.beginPath();
+  ctx.moveTo(700, 700);
+  ctx.lineTo(800, 1080);
+  ctx.stroke();
+  const band = ctx.createLinearGradient(0, 930, 0, 1080);
+  band.addColorStop(0, 'rgba(0,0,0,0.35)');
+  band.addColorStop(1, 'rgba(0,0,0,0.55)');
+  ctx.fillStyle = band;
+  ctx.fillRect(0, 930, 1920, 150);
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'top';
+  ctx.font = `${spec.weight} ${spec.size}px "Noto Sans CJK KR", "Noto Sans KR", sans-serif`;
+  ctx.lineJoin = 'round';
+  ctx.lineWidth = spec.strokeWidth;
+  ctx.strokeStyle = '#000000';
+  ctx.fillStyle = '#ffffff';
+  for (const line of spec.lines) {
+    ctx.strokeText(line.text, spec.x, line.y);
+    ctx.fillText(line.text, spec.x, line.y);
+  }
+  return canvas.toDataURL('image/jpeg', 0.92).split(',')[1];
+};
+
+test('real ORT WASM full stack: EXIF-less VIOFO dashcam screen reads datetime and GPS from pixels despite file mtime', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'sr-osd-viofo-e2e-'));
+  let context = null;
+  try {
+    for (const name of await readdir(root)) {
+      if (['node_modules', '.git', 'build', 'artifacts'].includes(name)) continue;
+      await cp(join(root, name), join(dir, name), { recursive: true });
+    }
+    await symlink(join(root, 'node_modules'), join(dir, 'node_modules'), 'dir');
+    execFileSync(process.execPath, ['scripts/build.mjs'], {
+      cwd: dir,
+      env: {
+        ...process.env,
+        SR_SUPABASE_URL: 'https://example.supabase.co',
+        SR_SUPABASE_PUBLISHABLE_KEY: 'sb_publishable_example_ci_key',
+      },
+      stdio: 'pipe',
+    });
+    const extensionDir = join(dir, 'build');
+    for (const name of [
+      'manifest.json',
+      'infer.html',
+      'infer.js',
+      'ort/ort-wasm-simd-threaded.wasm',
+      'ort/ort-wasm-simd-threaded.mjs',
+      'models/osd_config.json',
+      'models/osd_det_v2_int8.onnx',
+      'models/osd_rec_v3_int8.onnx',
+    ]) {
+      assert.ok(existsSync(join(extensionDir, name)), `unpacked build missing ${name}`);
+    }
+
+    const profileDir = await mkdtemp(join(dir, 'profile-'));
+    context = await chromium.launchPersistentContext(profileDir, {
+      executablePath: findChromiumExecutable(),
+      headless: true,
+      viewport: { width: 1280, height: 1400 },
+      args: ['--no-sandbox', `--disable-extensions-except=${extensionDir}`, `--load-extension=${extensionDir}`],
+    });
+    const registered = context.waitForEvent('serviceworker');
+    registered.catch(() => {});
+    if (!context.serviceWorkers()[0]) await Promise.race([registered, new Promise(resolve => setTimeout(resolve, 3000))]);
+
+    const generatorPage = await context.newPage();
+    let canvasJpegBase64 = '';
+    try {
+      await generatorPage.goto('about:blank');
+      const sceneSpec = {
+        size: 44,
+        weight: 700,
+        strokeWidth: 6,
+        x: 48,
+        lines: [
+          { text: '2026-08-07 17:02:19', y: 952 },
+          { text: 'N:37.5474 E:126.8167', y: 1008 },
+        ],
+      };
+      canvasJpegBase64 = await generatorPage.evaluate(`(${VIOFO_SCREEN_SCENE_SCRIPT})(${JSON.stringify(sceneSpec)})`);
+    } finally {
+      await generatorPage.close();
+    }
+    assert.ok(canvasJpegBase64 && canvasJpegBase64.length > 1000, 'canvas JPEG must not be empty');
+    const sceneJpeg = Buffer.from(canvasJpegBase64, 'base64');
+    assert.equal(hasApp1Segment(sceneJpeg), false, 'synthetic VIOFO JPEG must not contain an EXIF APP1 segment');
+
+    const photoPath = join(dir, 'viofo-no-exif.jpg');
+    const lastModifiedDate = new Date(2020, 0, 2, 3, 4, 5);
+    await writeFile(photoPath, sceneJpeg);
+    await utimes(photoPath, lastModifiedDate, lastModifiedDate);
+    const expectedLastModified = Math.floor((await stat(photoPath)).mtimeMs);
+
+    const requests = [];
+    context.on('request', request => requests.push(request.url()));
+    await context.route('https://www.safetyreport.go.kr/**', route => {
+      if (route.request().resourceType() === 'document') {
+        return route.fulfill({ status: 200, contentType: 'text/html; charset=utf-8', body: MOCK_HTML });
+      }
+      return route.fulfill({ status: 204, body: '' });
+    });
+
+    const page = await context.newPage();
+    const errors = [];
+    page.on('pageerror', error => errors.push(`pageerror: ${error.message}`));
+    page.on('console', message => {
+      if (message.type() === 'error') errors.push(`console: ${message.text()}`);
+    });
+    const cdp = await context.newCDPSession(page);
+    try {
+      await page.goto('https://www.safetyreport.go.kr/#safereport/safereport3', { waitUntil: 'domcontentloaded' });
+      await page.waitForSelector('#sr-autofill-card-host', { state: 'attached', timeout: 10000 });
+      await page.waitForFunction(() => window.__srAutofillBridgeV1Active === true, null, { timeout: 5000 });
+
+      const inputNode = await findClosedShadowInput(cdp, 'sr-autofill-card-host');
+      await cdp.send('DOM.setFileInputFiles', { files: [photoPath], nodeId: inputNode.nodeId });
+      const remoteInput = await cdp.send('DOM.resolveNode', { nodeId: inputNode.nodeId });
+      await cdp.send('Runtime.callFunctionOn', {
+        objectId: remoteInput.object.objectId,
+        functionDeclaration: 'function(){ if (this.files && this.files.length) this.dispatchEvent(new Event("change", { bubbles: true })); }',
+        returnByValue: true,
+      });
+
+      await waitForShadowText(page, cdp, 'sr-autofill-card-host', '사진 화면에서 읽은 촬영 시각 적용됨: 2026. 08. 07. 17:02', 90000);
+      await waitForShadowText(page, cdp, 'sr-autofill-card-host', '사진 화면에서 읽은 위치 적용됨', 15000);
+      await waitForShadowTextGone(page, cdp, 'sr-autofill-card-host', '사진 화면의 촬영 시각·위치를 찾는 중...', 15000);
+
+      await page.waitForFunction(() => document.getElementById('DEVEL_DATE').value === '2026. 08. 07.'
+        && document.getElementById('DEVEL_TIME_HH').value === '17'
+        && document.getElementById('DEVEL_TIME_MM').value === '02'
+        && document.getElementById('DEVEL_TIME').value === '17:02', null, { timeout: 5000 });
+
+      const form = await page.evaluate(() => ({
+        date: document.getElementById('DEVEL_DATE').value,
+        hh: document.getElementById('DEVEL_TIME_HH').value,
+        mm: document.getElementById('DEVEL_TIME_MM').value,
+        time: document.getElementById('DEVEL_TIME').value,
+        lat: Number(document.getElementById('C_A_W').value),
+        lon: Number(document.getElementById('C_A_E').value),
+        vhrno: document.getElementById('VHRNO').value,
+      }));
+      assert.equal(form.date, '2026. 08. 07.');
+      assert.equal(form.hh, '17');
+      assert.equal(form.mm, '02');
+      assert.equal(form.time, '17:02');
+      assert.ok(Math.abs(form.lat - 37.5474) < 0.0005, `lat=${form.lat}`);
+      assert.ok(Math.abs(form.lon - 126.8167) < 0.0005, `lon=${form.lon}`);
+      assert.equal(form.vhrno, '', 'plate must never be auto-filled');
+
+      const observed = await page.evaluate(() => JSON.parse(JSON.stringify({ e2e: window.__e2e })));
+      assert.equal(observed.e2e.loadFilesCalls, 1);
+      assert.equal(observed.e2e.observedFiles.length, 1);
+      assert.equal(observed.e2e.observedFiles[0].lastModified, expectedLastModified);
+      const observedDate = new Date(observed.e2e.observedFiles[0].lastModified);
+      assert.equal(observedDate.getFullYear(), 2020);
+      assert.equal(observedDate.getMonth(), 0);
+      assert.equal(observedDate.getDate(), 2);
+      assert.equal(observed.e2e.clickOnePlaceCalls.length, 1);
+      assert.ok(Math.abs(observed.e2e.clickOnePlaceCalls[0].lat - 37.5474) < 0.0005);
+      assert.ok(Math.abs(observed.e2e.clickOnePlaceCalls[0].lon - 126.8167) < 0.0005);
+
+      const cardText = await closedShadowCardText(cdp, 'sr-autofill-card-host');
+      assert.ok(cardText.includes('사진 화면에서 읽은 촬영 시각 적용됨: 2026. 08. 07. 17:02'), `card text: ${cardText}`);
+      assert.ok(cardText.includes('사진 화면에서 읽은 위치 적용됨'), `card text: ${cardText}`);
+      assert.equal(cardText.includes('사진 화면의 촬영 시각·위치를 찾는 중...'), false);
+      for (const forbidden of ['EXIF', 'OSD', 'ONNX', 'WASM', 'OCR', 'AI', '모델', 'PC']) {
+        assert.equal(cardText.includes(forbidden), false, `forbidden card term ${forbidden}: ${cardText}`);
+      }
+
+      const serviceWorkerUrl = context.serviceWorkers()
+        .map(worker => worker.url())
+        .find(url => /^chrome-extension:\/\/[a-p]{32}\//.test(url)) || '';
+      const extensionHosts = requests
+        .map(url => url.match(/^chrome-extension:\/\/([^/]+)\//)?.[1])
+        .filter(Boolean);
+      const extId = serviceWorkerUrl
+        ? new URL(serviceWorkerUrl).host
+        : extensionHosts.find(host => /^[a-p]{32}$/.test(host)) || '';
+      assert.match(extId, /^[a-p]{32}$/, `extension id unavailable: ${extId}`);
+      const externalHttp = requests.filter(url => /^https?:\/\//.test(url) && !url.startsWith('https://www.safetyreport.go.kr/'));
+      assert.deepEqual(externalHttp, [], `external HTTP requests must be zero: ${JSON.stringify(externalHttp)}`);
+      for (const url of requests) {
+        if (url.startsWith('https://www.safetyreport.go.kr/')) continue;
+        assert.ok(url.startsWith(`chrome-extension://${extId}/`), `unexpected request: ${url} (extId=${extId})`);
+      }
+      assert.ok(requests.some(url => url.startsWith(`chrome-extension://${extId}/ort/ort-wasm-simd-threaded`)), 'real ORT wasm/mjs must load');
+      assert.ok(requests.some(url => url.startsWith(`chrome-extension://${extId}/models/osd_config.json`)), 'real osd config must load');
+      assert.ok(requests.some(url => url.startsWith(`chrome-extension://${extId}/models/osd_det_v2_int8.onnx`)), 'real OSD detector model must load');
+      assert.ok(requests.some(url => url.startsWith(`chrome-extension://${extId}/models/osd_rec_v3_int8.onnx`)), 'real OSD recognizer model must load');
+      assert.deepEqual(errors, [], `page errors: ${JSON.stringify(errors)}`);
+    } finally {
+      await cdp.detach();
+      await page.close();
+    }
+  } finally {
+    if (context) await context.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+const SAVED_TIME_BANNER_SCENE_SCRIPT = async (spec) => {
+  await document.fonts.ready;
+  const canvas = document.createElement('canvas');
+  canvas.width = 1920;
+  canvas.height = 1080;
+  const ctx = canvas.getContext('2d');
+  const bg = ctx.createLinearGradient(0, 0, 0, 1080);
+  bg.addColorStop(0, '#2d3037');
+  bg.addColorStop(1, '#565f63');
+  ctx.fillStyle = bg;
+  ctx.fillRect(0, 0, 1920, 1080);
+  ctx.fillStyle = '#121418';
+  ctx.fillRect(0, spec.bandY, 1920, spec.size + 38);
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'top';
+  ctx.font = `${spec.weight} ${spec.size}px "Noto Sans CJK KR", "Noto Sans KR", sans-serif`;
+  ctx.fillStyle = '#ffffff';
+  ctx.fillText(spec.text, spec.x, spec.y);
+  return canvas.toDataURL('image/jpeg', 0.92).split(',')[1];
+};
+
+test('real ORT WASM full stack: EXIF-less saved-time banner is rejected by OSD negative context', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'sr-osd-neg-e2e-'));
+  let context = null;
+  try {
+    for (const name of await readdir(root)) {
+      if (['node_modules', '.git', 'build', 'artifacts'].includes(name)) continue;
+      await cp(join(root, name), join(dir, name), { recursive: true });
+    }
+    await symlink(join(root, 'node_modules'), join(dir, 'node_modules'), 'dir');
+    execFileSync(process.execPath, ['scripts/build.mjs'], {
+      cwd: dir,
+      env: {
+        ...process.env,
+        SR_SUPABASE_URL: 'https://example.supabase.co',
+        SR_SUPABASE_PUBLISHABLE_KEY: 'sb_publishable_example_ci_key',
+      },
+      stdio: 'pipe',
+    });
+    const extensionDir = join(dir, 'build');
+    for (const name of [
+      'manifest.json',
+      'infer.html',
+      'infer.js',
+      'ort/ort-wasm-simd-threaded.wasm',
+      'ort/ort-wasm-simd-threaded.mjs',
+      'models/osd_config.json',
+      'models/osd_det_v2_int8.onnx',
+      'models/osd_rec_v3_int8.onnx',
+    ]) {
+      assert.ok(existsSync(join(extensionDir, name)), `unpacked build missing ${name}`);
+    }
+
+    const profileDir = await mkdtemp(join(dir, 'profile-'));
+    context = await chromium.launchPersistentContext(profileDir, {
+      executablePath: findChromiumExecutable(),
+      headless: true,
+      viewport: { width: 1280, height: 1400 },
+      args: ['--no-sandbox', `--disable-extensions-except=${extensionDir}`, `--load-extension=${extensionDir}`],
+    });
+    const registered = context.waitForEvent('serviceworker');
+    registered.catch(() => {});
+    if (!context.serviceWorkers()[0]) await Promise.race([registered, new Promise(resolve => setTimeout(resolve, 3000))]);
+
+    const generatorPage = await context.newPage();
+    let canvasJpegBase64 = '';
+    try {
+      await generatorPage.goto('about:blank');
+      const sceneSpec = {
+        size: 34,
+        weight: 500,
+        x: 60,
+        y: 60,
+        bandY: 44,
+        text: '저장일시: 2026-08-07 17:02:19',
+      };
+      canvasJpegBase64 = await generatorPage.evaluate(`(${SAVED_TIME_BANNER_SCENE_SCRIPT})(${JSON.stringify(sceneSpec)})`);
+    } finally {
+      await generatorPage.close();
+    }
+    assert.ok(canvasJpegBase64 && canvasJpegBase64.length > 1000, 'canvas JPEG must not be empty');
+    const sceneJpeg = Buffer.from(canvasJpegBase64, 'base64');
+    assert.equal(hasApp1Segment(sceneJpeg), false, 'synthetic saved-time JPEG must not contain an EXIF APP1 segment');
+
+    const photoPath = join(dir, 'saved-time-banner-no-exif.jpg');
+    const lastModifiedDate = new Date(2020, 0, 2, 3, 4, 5);
+    await writeFile(photoPath, sceneJpeg);
+    await utimes(photoPath, lastModifiedDate, lastModifiedDate);
+
+    const requests = [];
+    context.on('request', request => requests.push(request.url()));
+    await context.route('https://www.safetyreport.go.kr/**', route => {
+      if (route.request().resourceType() === 'document') {
+        return route.fulfill({ status: 200, contentType: 'text/html; charset=utf-8', body: MOCK_HTML });
+      }
+      return route.fulfill({ status: 204, body: '' });
+    });
+
+    const page = await context.newPage();
+    const errors = [];
+    page.on('pageerror', error => errors.push(`pageerror: ${error.message}`));
+    page.on('console', message => {
+      if (message.type() === 'error') errors.push(`console: ${message.text()}`);
+    });
+    const cdp = await context.newCDPSession(page);
+    try {
+      await page.goto('https://www.safetyreport.go.kr/#safereport/safereport3', { waitUntil: 'domcontentloaded' });
+      await page.waitForSelector('#sr-autofill-card-host', { state: 'attached', timeout: 10000 });
+      await page.waitForFunction(() => window.__srAutofillBridgeV1Active === true, null, { timeout: 5000 });
+
+      const inputNode = await findClosedShadowInput(cdp, 'sr-autofill-card-host');
+      await cdp.send('DOM.setFileInputFiles', { files: [photoPath], nodeId: inputNode.nodeId });
+      const remoteInput = await cdp.send('DOM.resolveNode', { nodeId: inputNode.nodeId });
+      await cdp.send('Runtime.callFunctionOn', {
+        objectId: remoteInput.object.objectId,
+        functionDeclaration: 'function(){ if (this.files && this.files.length) this.dispatchEvent(new Event("change", { bubbles: true })); }',
+        returnByValue: true,
+      });
+
+      await waitForShadowText(page, cdp, 'sr-autofill-card-host', '사진 1장을 첨부했습니다.', 15000);
+      await waitForShadowTextGone(page, cdp, 'sr-autofill-card-host', '사진 화면의 촬영 시각·위치를 찾는 중...', 90000);
+      await waitForShadowTextGone(page, cdp, 'sr-autofill-card-host', '차량번호 찾는 중...', 90000);
+
+      await page.waitForFunction(() => document.getElementById('DEVEL_DATE').value === '2020. 01. 02.', null, { timeout: 5000 });
+      const form = await page.evaluate(() => ({
+        date: document.getElementById('DEVEL_DATE').value,
+        vhrno: document.getElementById('VHRNO').value,
+      }));
+      assert.equal(form.date, '2020. 01. 02.');
+      assert.equal(form.vhrno, '');
+
+      const cardText = await closedShadowCardText(cdp, 'sr-autofill-card-host');
+      assert.equal(cardText.includes('사진 화면에서 읽은 촬영 시각 적용됨'), false, `card text: ${cardText}`);
+      assert.equal(cardText.includes('2026. 08. 07.'), false, `card text: ${cardText}`);
+      assert.equal(cardText.includes('사진 화면에서 읽은 위치 적용됨'), false, `card text: ${cardText}`);
+
+      const serviceWorkerUrl = context.serviceWorkers()
+        .map(worker => worker.url())
+        .find(url => /^chrome-extension:\/\/[a-p]{32}\//.test(url)) || '';
+      const extensionHosts = requests
+        .map(url => url.match(/^chrome-extension:\/\/([^/]+)\//)?.[1])
+        .filter(Boolean);
+      const extId = serviceWorkerUrl
+        ? new URL(serviceWorkerUrl).host
+        : extensionHosts.find(host => /^[a-p]{32}$/.test(host)) || '';
+      assert.match(extId, /^[a-p]{32}$/, `extension id unavailable: ${extId}`);
+      const externalHttp = requests.filter(url => /^https?:\/\//.test(url) && !url.startsWith('https://www.safetyreport.go.kr/'));
+      assert.deepEqual(externalHttp, [], `external HTTP requests must be zero: ${JSON.stringify(externalHttp)}`);
+      for (const url of requests) {
+        if (url.startsWith('https://www.safetyreport.go.kr/')) continue;
+        assert.ok(url.startsWith(`chrome-extension://${extId}/`), `unexpected request: ${url} (extId=${extId})`);
+      }
+      assert.ok(requests.some(url => url.startsWith(`chrome-extension://${extId}/ort/ort-wasm-simd-threaded`)), 'real ORT wasm/mjs must load');
+      assert.ok(requests.some(url => url.startsWith(`chrome-extension://${extId}/models/osd_config.json`)), 'real osd config must load');
+      assert.ok(requests.some(url => url.startsWith(`chrome-extension://${extId}/models/osd_det_v2_int8.onnx`)), 'real OSD detector model must load');
+      assert.ok(requests.some(url => url.startsWith(`chrome-extension://${extId}/models/osd_rec_v3_int8.onnx`)), 'real OSD recognizer model must load');
+      assert.deepEqual(errors, [], `page errors: ${JSON.stringify(errors)}`);
+    } finally {
+      await cdp.detach();
+      await page.close();
     }
   } finally {
     if (context) await context.close();
