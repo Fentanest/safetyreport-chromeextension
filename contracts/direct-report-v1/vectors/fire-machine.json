@@ -1,0 +1,444 @@
+{
+  "schema": 1,
+  "kind": "fire-machine",
+  "spec": {
+    "cooldownMs": 62000,
+    "maxCooldownRetriesPerShot": 1,
+    "cooldownRetryExhaustedCode": "COOLDOWN_RETRY_EXHAUSTED",
+    "modes": [
+      "semi",
+      "auto"
+    ],
+    "events": [
+      "START",
+      "TICK",
+      "PORTAL_RESULT",
+      "CONFIRM_NEXT",
+      "INTERRUPT",
+      "RESTART"
+    ],
+    "portalResultKinds": [
+      "SUBMIT_SUCCESS",
+      "SUBMIT_COOLDOWN",
+      "UNKNOWN_DIALOG",
+      "AI_CORRECT_POPUP",
+      "SESSION_LOST",
+      "HTTP_429",
+      "SUBMIT_ERROR"
+    ],
+    "monotonicClockRule": "effectiveNow = max(lastMonoMs, event.monoMs); a backwards clock never shortens the remaining cooldown.",
+    "semiModeRule": "START fires the first shot; following shots wait for CONFIRM_NEXT and still obey cooldownUntilMs.",
+    "autoModeRule": "Following shots fire automatically on TICK only when effectiveNow >= cooldownUntilMs.",
+    "singoSaveTimeRule": "First SUBMIT_COOLDOWN schedules one automatic retry of the same shot after cooldownMs; a second SUBMIT_COOLDOWN pauses with COOLDOWN_RETRY_EXHAUSTED.",
+    "immediatePauseKinds": [
+      "UNKNOWN_DIALOG",
+      "AI_CORRECT_POPUP",
+      "SESSION_LOST",
+      "HTTP_429",
+      "SUBMIT_ERROR"
+    ],
+    "submitIntentRule": "INTERRUPT or RESTART while the active shot has a pending SUBMIT_INTENT marks it unknown_result and pauses with SUBMIT_INTENT_INTERRUPTED; automatic re-fire is forbidden."
+  },
+  "cases": [
+    {
+      "id": "auto-two-shots-62s-cooldown",
+      "mode": "auto",
+      "shotIds": [
+        "shot-1",
+        "shot-2"
+      ],
+      "steps": [
+        {
+          "monoMs": 0,
+          "event": "START"
+        },
+        {
+          "monoMs": 1000,
+          "event": "PORTAL_RESULT",
+          "kind": "SUBMIT_SUCCESS",
+          "sttemntNo": "1270000001"
+        },
+        {
+          "monoMs": 62999,
+          "event": "TICK"
+        },
+        {
+          "monoMs": 63000,
+          "event": "TICK"
+        },
+        {
+          "monoMs": 64000,
+          "event": "PORTAL_RESULT",
+          "kind": "SUBMIT_SUCCESS",
+          "sttemntNo": "1270000002"
+        }
+      ],
+      "expected": {
+        "firedShotIds": [
+          "shot-1",
+          "shot-2"
+        ],
+        "fireTimesMonoMs": [
+          0,
+          63000
+        ],
+        "submittedSttemntNos": [
+          "1270000001",
+          "1270000002"
+        ],
+        "finalPhase": "completed",
+        "pausedReason": null,
+        "autoRefireCount": 0,
+        "unknownResultShotIds": []
+      }
+    },
+    {
+      "id": "semi-requires-confirm-after-cooldown",
+      "mode": "semi",
+      "shotIds": [
+        "shot-1",
+        "shot-2"
+      ],
+      "steps": [
+        {
+          "monoMs": 0,
+          "event": "START"
+        },
+        {
+          "monoMs": 1000,
+          "event": "PORTAL_RESULT",
+          "kind": "SUBMIT_SUCCESS",
+          "sttemntNo": "1270000001"
+        },
+        {
+          "monoMs": 62999,
+          "event": "CONFIRM_NEXT"
+        },
+        {
+          "monoMs": 63000,
+          "event": "CONFIRM_NEXT"
+        },
+        {
+          "monoMs": 64000,
+          "event": "PORTAL_RESULT",
+          "kind": "SUBMIT_SUCCESS",
+          "sttemntNo": "1270000002"
+        }
+      ],
+      "expected": {
+        "firedShotIds": [
+          "shot-1",
+          "shot-2"
+        ],
+        "fireTimesMonoMs": [
+          0,
+          63000
+        ],
+        "submittedSttemntNos": [
+          "1270000001",
+          "1270000002"
+        ],
+        "finalPhase": "completed",
+        "pausedReason": null,
+        "autoRefireCount": 0,
+        "unknownResultShotIds": []
+      }
+    },
+    {
+      "id": "singo-save-time-one-retry-then-exhausted",
+      "mode": "auto",
+      "shotIds": [
+        "shot-1",
+        "shot-2"
+      ],
+      "steps": [
+        {
+          "monoMs": 0,
+          "event": "START"
+        },
+        {
+          "monoMs": 1000,
+          "event": "PORTAL_RESULT",
+          "kind": "SUBMIT_COOLDOWN"
+        },
+        {
+          "monoMs": 62999,
+          "event": "TICK"
+        },
+        {
+          "monoMs": 63000,
+          "event": "TICK"
+        },
+        {
+          "monoMs": 64000,
+          "event": "PORTAL_RESULT",
+          "kind": "SUBMIT_COOLDOWN"
+        },
+        {
+          "monoMs": 200000,
+          "event": "TICK"
+        }
+      ],
+      "expected": {
+        "firedShotIds": [
+          "shot-1",
+          "shot-1"
+        ],
+        "fireTimesMonoMs": [
+          0,
+          63000
+        ],
+        "submittedSttemntNos": [],
+        "finalPhase": "paused",
+        "pausedReason": "COOLDOWN_RETRY_EXHAUSTED",
+        "autoRefireCount": 0,
+        "unknownResultShotIds": []
+      }
+    },
+    {
+      "id": "unknown-dialog-immediate-stop",
+      "mode": "auto",
+      "shotIds": [
+        "shot-1",
+        "shot-2"
+      ],
+      "steps": [
+        {
+          "monoMs": 0,
+          "event": "START"
+        },
+        {
+          "monoMs": 1000,
+          "event": "PORTAL_RESULT",
+          "kind": "UNKNOWN_DIALOG"
+        },
+        {
+          "monoMs": 200000,
+          "event": "TICK"
+        }
+      ],
+      "expected": {
+        "firedShotIds": [
+          "shot-1"
+        ],
+        "fireTimesMonoMs": [
+          0
+        ],
+        "submittedSttemntNos": [],
+        "finalPhase": "paused",
+        "pausedReason": "UNKNOWN_DIALOG",
+        "autoRefireCount": 0,
+        "unknownResultShotIds": []
+      }
+    },
+    {
+      "id": "ai-correct-popup-immediate-stop",
+      "mode": "auto",
+      "shotIds": [
+        "shot-1",
+        "shot-2"
+      ],
+      "steps": [
+        {
+          "monoMs": 0,
+          "event": "START"
+        },
+        {
+          "monoMs": 1000,
+          "event": "PORTAL_RESULT",
+          "kind": "AI_CORRECT_POPUP"
+        },
+        {
+          "monoMs": 200000,
+          "event": "TICK"
+        }
+      ],
+      "expected": {
+        "firedShotIds": [
+          "shot-1"
+        ],
+        "fireTimesMonoMs": [
+          0
+        ],
+        "submittedSttemntNos": [],
+        "finalPhase": "paused",
+        "pausedReason": "AI_CORRECT_POPUP",
+        "autoRefireCount": 0,
+        "unknownResultShotIds": []
+      }
+    },
+    {
+      "id": "session-lost-immediate-stop",
+      "mode": "auto",
+      "shotIds": [
+        "shot-1",
+        "shot-2"
+      ],
+      "steps": [
+        {
+          "monoMs": 0,
+          "event": "START"
+        },
+        {
+          "monoMs": 1000,
+          "event": "PORTAL_RESULT",
+          "kind": "SESSION_LOST"
+        },
+        {
+          "monoMs": 200000,
+          "event": "TICK"
+        }
+      ],
+      "expected": {
+        "firedShotIds": [
+          "shot-1"
+        ],
+        "fireTimesMonoMs": [
+          0
+        ],
+        "submittedSttemntNos": [],
+        "finalPhase": "paused",
+        "pausedReason": "SESSION_LOST",
+        "autoRefireCount": 0,
+        "unknownResultShotIds": []
+      }
+    },
+    {
+      "id": "http-429-immediate-stop",
+      "mode": "auto",
+      "shotIds": [
+        "shot-1",
+        "shot-2"
+      ],
+      "steps": [
+        {
+          "monoMs": 0,
+          "event": "START"
+        },
+        {
+          "monoMs": 1000,
+          "event": "PORTAL_RESULT",
+          "kind": "HTTP_429"
+        },
+        {
+          "monoMs": 200000,
+          "event": "TICK"
+        }
+      ],
+      "expected": {
+        "firedShotIds": [
+          "shot-1"
+        ],
+        "fireTimesMonoMs": [
+          0
+        ],
+        "submittedSttemntNos": [],
+        "finalPhase": "paused",
+        "pausedReason": "HTTP_429",
+        "autoRefireCount": 0,
+        "unknownResultShotIds": []
+      }
+    },
+    {
+      "id": "submit-intent-interrupted-no-auto-refire",
+      "mode": "auto",
+      "shotIds": [
+        "shot-1",
+        "shot-2"
+      ],
+      "steps": [
+        {
+          "monoMs": 0,
+          "event": "START"
+        },
+        {
+          "monoMs": 500,
+          "event": "INTERRUPT"
+        },
+        {
+          "monoMs": 100000,
+          "event": "RESTART"
+        },
+        {
+          "monoMs": 200000,
+          "event": "TICK"
+        }
+      ],
+      "expected": {
+        "firedShotIds": [
+          "shot-1"
+        ],
+        "fireTimesMonoMs": [
+          0
+        ],
+        "submittedSttemntNos": [],
+        "finalPhase": "paused",
+        "pausedReason": "SUBMIT_INTENT_INTERRUPTED",
+        "autoRefireCount": 0,
+        "unknownResultShotIds": [
+          "shot-1"
+        ]
+      }
+    },
+    {
+      "id": "monotonic-clock-rollback-no-early-fire",
+      "mode": "auto",
+      "shotIds": [
+        "shot-1",
+        "shot-2"
+      ],
+      "steps": [
+        {
+          "monoMs": 0,
+          "event": "START"
+        },
+        {
+          "monoMs": 1000,
+          "event": "PORTAL_RESULT",
+          "kind": "SUBMIT_SUCCESS",
+          "sttemntNo": "1270000001"
+        },
+        {
+          "monoMs": 30000,
+          "event": "TICK"
+        },
+        {
+          "monoMs": 10000,
+          "event": "TICK"
+        },
+        {
+          "monoMs": 62999,
+          "event": "TICK"
+        },
+        {
+          "monoMs": 63000,
+          "event": "TICK"
+        },
+        {
+          "monoMs": 63001,
+          "event": "PORTAL_RESULT",
+          "kind": "SUBMIT_SUCCESS",
+          "sttemntNo": "1270000002"
+        }
+      ],
+      "expected": {
+        "firedShotIds": [
+          "shot-1",
+          "shot-2"
+        ],
+        "fireTimesMonoMs": [
+          0,
+          63000
+        ],
+        "submittedSttemntNos": [
+          "1270000001",
+          "1270000002"
+        ],
+        "finalPhase": "completed",
+        "pausedReason": null,
+        "autoRefireCount": 0,
+        "unknownResultShotIds": []
+      }
+    }
+  ]
+}

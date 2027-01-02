@@ -1,0 +1,472 @@
+{
+  "schema": 1,
+  "country": "KR",
+  "through": "2030-12-31",
+  "holidays": [
+    {
+      "date": "2026-01-01",
+      "code": "new_year",
+      "kind": "statutory"
+    },
+    {
+      "date": "2026-02-16",
+      "code": "seollal_eve",
+      "kind": "statutory"
+    },
+    {
+      "date": "2026-02-17",
+      "code": "seollal",
+      "kind": "statutory"
+    },
+    {
+      "date": "2026-02-18",
+      "code": "seollal_next",
+      "kind": "statutory"
+    },
+    {
+      "date": "2026-03-01",
+      "code": "independence_movement_day",
+      "kind": "statutory"
+    },
+    {
+      "date": "2026-03-02",
+      "code": "substitute_independence_movement_day",
+      "kind": "substitute"
+    },
+    {
+      "date": "2026-05-05",
+      "code": "childrens_day",
+      "kind": "statutory"
+    },
+    {
+      "date": "2026-05-24",
+      "code": "buddhas_birthday",
+      "kind": "statutory"
+    },
+    {
+      "date": "2026-05-25",
+      "code": "substitute_buddhas_birthday",
+      "kind": "substitute"
+    },
+    {
+      "date": "2026-06-03",
+      "code": "local_election_2026",
+      "kind": "election"
+    },
+    {
+      "date": "2026-06-06",
+      "code": "memorial_day",
+      "kind": "statutory"
+    },
+    {
+      "date": "2026-08-15",
+      "code": "liberation_day",
+      "kind": "statutory"
+    },
+    {
+      "date": "2026-08-17",
+      "code": "substitute_liberation_day",
+      "kind": "substitute"
+    },
+    {
+      "date": "2026-09-24",
+      "code": "chuseok_eve",
+      "kind": "statutory"
+    },
+    {
+      "date": "2026-09-25",
+      "code": "chuseok",
+      "kind": "statutory"
+    },
+    {
+      "date": "2026-09-26",
+      "code": "chuseok_next",
+      "kind": "statutory"
+    },
+    {
+      "date": "2026-10-03",
+      "code": "national_foundation_day",
+      "kind": "statutory"
+    },
+    {
+      "date": "2026-10-05",
+      "code": "substitute_national_foundation_day",
+      "kind": "substitute"
+    },
+    {
+      "date": "2026-10-09",
+      "code": "hangul_day",
+      "kind": "statutory"
+    },
+    {
+      "date": "2026-12-25",
+      "code": "christmas",
+      "kind": "statutory"
+    },
+    {
+      "date": "2027-01-01",
+      "code": "new_year",
+      "kind": "statutory"
+    },
+    {
+      "date": "2027-02-06",
+      "code": "seollal_eve",
+      "kind": "statutory"
+    },
+    {
+      "date": "2027-02-07",
+      "code": "seollal",
+      "kind": "statutory"
+    },
+    {
+      "date": "2027-02-08",
+      "code": "seollal_next",
+      "kind": "statutory"
+    },
+    {
+      "date": "2027-02-09",
+      "code": "substitute_seollal",
+      "kind": "substitute"
+    },
+    {
+      "date": "2027-03-01",
+      "code": "independence_movement_day",
+      "kind": "statutory"
+    },
+    {
+      "date": "2027-05-05",
+      "code": "childrens_day",
+      "kind": "statutory"
+    },
+    {
+      "date": "2027-05-13",
+      "code": "buddhas_birthday",
+      "kind": "statutory"
+    },
+    {
+      "date": "2027-06-06",
+      "code": "memorial_day",
+      "kind": "statutory"
+    },
+    {
+      "date": "2027-08-15",
+      "code": "liberation_day",
+      "kind": "statutory"
+    },
+    {
+      "date": "2027-08-16",
+      "code": "substitute_liberation_day",
+      "kind": "substitute"
+    },
+    {
+      "date": "2027-09-14",
+      "code": "chuseok_eve",
+      "kind": "statutory"
+    },
+    {
+      "date": "2027-09-15",
+      "code": "chuseok",
+      "kind": "statutory"
+    },
+    {
+      "date": "2027-09-16",
+      "code": "chuseok_next",
+      "kind": "statutory"
+    },
+    {
+      "date": "2027-10-03",
+      "code": "national_foundation_day",
+      "kind": "statutory"
+    },
+    {
+      "date": "2027-10-04",
+      "code": "substitute_national_foundation_day",
+      "kind": "substitute"
+    },
+    {
+      "date": "2027-10-09",
+      "code": "hangul_day",
+      "kind": "statutory"
+    },
+    {
+      "date": "2027-10-11",
+      "code": "substitute_hangul_day",
+      "kind": "substitute"
+    },
+    {
+      "date": "2027-12-25",
+      "code": "christmas",
+      "kind": "statutory"
+    },
+    {
+      "date": "2027-12-27",
+      "code": "substitute_christmas",
+      "kind": "substitute"
+    },
+    {
+      "date": "2028-01-01",
+      "code": "new_year",
+      "kind": "statutory"
+    },
+    {
+      "date": "2028-01-26",
+      "code": "seollal_eve",
+      "kind": "statutory"
+    },
+    {
+      "date": "2028-01-27",
+      "code": "seollal",
+      "kind": "statutory"
+    },
+    {
+      "date": "2028-01-28",
+      "code": "seollal_next",
+      "kind": "statutory"
+    },
+    {
+      "date": "2028-03-01",
+      "code": "independence_movement_day",
+      "kind": "statutory"
+    },
+    {
+      "date": "2028-04-12",
+      "code": "general_election_2028",
+      "kind": "election"
+    },
+    {
+      "date": "2028-05-02",
+      "code": "buddhas_birthday",
+      "kind": "statutory"
+    },
+    {
+      "date": "2028-05-05",
+      "code": "childrens_day",
+      "kind": "statutory"
+    },
+    {
+      "date": "2028-06-06",
+      "code": "memorial_day",
+      "kind": "statutory"
+    },
+    {
+      "date": "2028-08-15",
+      "code": "liberation_day",
+      "kind": "statutory"
+    },
+    {
+      "date": "2028-10-02",
+      "code": "chuseok_eve",
+      "kind": "statutory"
+    },
+    {
+      "date": "2028-10-03",
+      "code": "chuseok",
+      "kind": "statutory"
+    },
+    {
+      "date": "2028-10-03",
+      "code": "national_foundation_day",
+      "kind": "statutory"
+    },
+    {
+      "date": "2028-10-04",
+      "code": "chuseok_next",
+      "kind": "statutory"
+    },
+    {
+      "date": "2028-10-05",
+      "code": "substitute_chuseok_national_foundation_day",
+      "kind": "substitute"
+    },
+    {
+      "date": "2028-10-09",
+      "code": "hangul_day",
+      "kind": "statutory"
+    },
+    {
+      "date": "2028-12-25",
+      "code": "christmas",
+      "kind": "statutory"
+    },
+    {
+      "date": "2029-01-01",
+      "code": "new_year",
+      "kind": "statutory"
+    },
+    {
+      "date": "2029-02-12",
+      "code": "seollal_eve",
+      "kind": "statutory"
+    },
+    {
+      "date": "2029-02-13",
+      "code": "seollal",
+      "kind": "statutory"
+    },
+    {
+      "date": "2029-02-14",
+      "code": "seollal_next",
+      "kind": "statutory"
+    },
+    {
+      "date": "2029-03-01",
+      "code": "independence_movement_day",
+      "kind": "statutory"
+    },
+    {
+      "date": "2029-05-05",
+      "code": "childrens_day",
+      "kind": "statutory"
+    },
+    {
+      "date": "2029-05-07",
+      "code": "substitute_childrens_day",
+      "kind": "substitute"
+    },
+    {
+      "date": "2029-05-20",
+      "code": "buddhas_birthday",
+      "kind": "statutory"
+    },
+    {
+      "date": "2029-05-21",
+      "code": "substitute_buddhas_birthday",
+      "kind": "substitute"
+    },
+    {
+      "date": "2029-06-06",
+      "code": "memorial_day",
+      "kind": "statutory"
+    },
+    {
+      "date": "2029-08-15",
+      "code": "liberation_day",
+      "kind": "statutory"
+    },
+    {
+      "date": "2029-09-21",
+      "code": "chuseok_eve",
+      "kind": "statutory"
+    },
+    {
+      "date": "2029-09-22",
+      "code": "chuseok",
+      "kind": "statutory"
+    },
+    {
+      "date": "2029-09-23",
+      "code": "chuseok_next",
+      "kind": "statutory"
+    },
+    {
+      "date": "2029-09-24",
+      "code": "substitute_chuseok",
+      "kind": "substitute"
+    },
+    {
+      "date": "2029-10-03",
+      "code": "national_foundation_day",
+      "kind": "statutory"
+    },
+    {
+      "date": "2029-10-09",
+      "code": "hangul_day",
+      "kind": "statutory"
+    },
+    {
+      "date": "2029-12-25",
+      "code": "christmas",
+      "kind": "statutory"
+    },
+    {
+      "date": "2030-01-01",
+      "code": "new_year",
+      "kind": "statutory"
+    },
+    {
+      "date": "2030-02-02",
+      "code": "seollal_eve",
+      "kind": "statutory"
+    },
+    {
+      "date": "2030-02-03",
+      "code": "seollal",
+      "kind": "statutory"
+    },
+    {
+      "date": "2030-02-04",
+      "code": "seollal_next",
+      "kind": "statutory"
+    },
+    {
+      "date": "2030-02-05",
+      "code": "substitute_seollal",
+      "kind": "substitute"
+    },
+    {
+      "date": "2030-03-01",
+      "code": "independence_movement_day",
+      "kind": "statutory"
+    },
+    {
+      "date": "2030-05-05",
+      "code": "childrens_day",
+      "kind": "statutory"
+    },
+    {
+      "date": "2030-05-06",
+      "code": "substitute_childrens_day",
+      "kind": "substitute"
+    },
+    {
+      "date": "2030-05-09",
+      "code": "buddhas_birthday",
+      "kind": "statutory"
+    },
+    {
+      "date": "2030-06-05",
+      "code": "local_election_2030",
+      "kind": "election"
+    },
+    {
+      "date": "2030-06-06",
+      "code": "memorial_day",
+      "kind": "statutory"
+    },
+    {
+      "date": "2030-08-15",
+      "code": "liberation_day",
+      "kind": "statutory"
+    },
+    {
+      "date": "2030-09-11",
+      "code": "chuseok_eve",
+      "kind": "statutory"
+    },
+    {
+      "date": "2030-09-12",
+      "code": "chuseok",
+      "kind": "statutory"
+    },
+    {
+      "date": "2030-09-13",
+      "code": "chuseok_next",
+      "kind": "statutory"
+    },
+    {
+      "date": "2030-10-03",
+      "code": "national_foundation_day",
+      "kind": "statutory"
+    },
+    {
+      "date": "2030-10-09",
+      "code": "hangul_day",
+      "kind": "statutory"
+    },
+    {
+      "date": "2030-12-25",
+      "code": "christmas",
+      "kind": "statutory"
+    }
+  ]
+}

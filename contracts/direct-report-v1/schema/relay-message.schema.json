@@ -1,0 +1,531 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://safemap.worklazy.net/contracts/direct-report-v1/schema/relay-message.schema.json",
+  "title": "direct report v1 relay message",
+  "description": "Closed message schema for studio <-> extension relay.html and infer.html messaging. Each message is validated by exactly one oneOf branch.",
+  "oneOf": [
+    {
+      "$ref": "#/$defs/SR_RELAY_READY"
+    },
+    {
+      "$ref": "#/$defs/SR_RELAY_PUT_BLOB"
+    },
+    {
+      "$ref": "#/$defs/SR_RELAY_PUT_SHOTS"
+    },
+    {
+      "$ref": "#/$defs/SR_RELAY_LIST"
+    },
+    {
+      "$ref": "#/$defs/SR_RELAY_REMOVE_SHOT"
+    },
+    {
+      "$ref": "#/$defs/SR_RELAY_REORDER"
+    },
+    {
+      "$ref": "#/$defs/SR_RELAY_GET_SHOT_FILES"
+    },
+    {
+      "$ref": "#/$defs/SR_RELAY_CHECKPOINT"
+    },
+    {
+      "$ref": "#/$defs/SR_RELAY_EVENT"
+    },
+    {
+      "$ref": "#/$defs/SR_INFER_VIDEO_FRAMES"
+    },
+    {
+      "$ref": "#/$defs/SR_INFER_VIDEO_RESULT"
+    }
+  ],
+  "$defs": {
+    "uuid": {
+      "type": "string",
+      "format": "uuid",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+    },
+    "fileRef": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["role", "blobId", "name", "mime", "bytes"],
+      "properties": {
+        "role": {
+          "enum": ["video", "collage"]
+        },
+        "blobId": {
+          "$ref": "#/$defs/uuid"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "mime": {
+          "enum": ["video/mp4", "image/png", "image/jpeg"]
+        },
+        "bytes": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "lastModifiedMs": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "relayCapabilities": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["sharedOpfs", "workerChunkStream"],
+      "properties": {
+        "sharedOpfs": {
+          "type": "boolean"
+        },
+        "workerChunkStream": {
+          "type": "boolean"
+        },
+        "indexedDb": {
+          "type": "boolean"
+        }
+      }
+    },
+    "SR_RELAY_READY": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "protocol", "relayId", "capabilities"],
+      "properties": {
+        "type": {
+          "const": "SR_RELAY_READY"
+        },
+        "protocol": {
+          "const": 1
+        },
+        "relayId": {
+          "$ref": "#/$defs/uuid"
+        },
+        "capabilities": {
+          "$ref": "#/$defs/relayCapabilities"
+        },
+        "extensionVersion": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "SR_RELAY_PUT_BLOB": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "type",
+        "requestId",
+        "blobId",
+        "name",
+        "mime",
+        "sizeBytes",
+        "lastModifiedMs"
+      ],
+      "properties": {
+        "type": {
+          "const": "SR_RELAY_PUT_BLOB"
+        },
+        "requestId": {
+          "$ref": "#/$defs/uuid"
+        },
+        "blobId": {
+          "$ref": "#/$defs/uuid"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "mime": {
+          "enum": ["video/mp4", "image/png", "image/jpeg"]
+        },
+        "sizeBytes": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "lastModifiedMs": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "transport": {
+          "enum": ["shared_opfs", "worker_chunks"]
+        },
+        "chunkSizeBytes": {
+          "type": "integer",
+          "minimum": 1
+        }
+      }
+    },
+    "SR_RELAY_PUT_SHOTS": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "requestId", "shots"],
+      "properties": {
+        "type": {
+          "const": "SR_RELAY_PUT_SHOTS"
+        },
+        "requestId": {
+          "$ref": "#/$defs/uuid"
+        },
+        "shots": {
+          "type": "array",
+          "items": {
+            "$ref": "shot.schema.json"
+          }
+        }
+      }
+    },
+    "SR_RELAY_LIST": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "requestId"],
+      "properties": {
+        "type": {
+          "const": "SR_RELAY_LIST"
+        },
+        "requestId": {
+          "$ref": "#/$defs/uuid"
+        },
+        "includeBlobs": {
+          "type": "boolean"
+        }
+      }
+    },
+    "SR_RELAY_REMOVE_SHOT": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "requestId", "shotId"],
+      "properties": {
+        "type": {
+          "const": "SR_RELAY_REMOVE_SHOT"
+        },
+        "requestId": {
+          "$ref": "#/$defs/uuid"
+        },
+        "shotId": {
+          "$ref": "#/$defs/uuid"
+        }
+      }
+    },
+    "SR_RELAY_REORDER": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "requestId", "shotIds"],
+      "properties": {
+        "type": {
+          "const": "SR_RELAY_REORDER"
+        },
+        "requestId": {
+          "$ref": "#/$defs/uuid"
+        },
+        "shotIds": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/uuid"
+          }
+        }
+      }
+    },
+    "SR_RELAY_GET_SHOT_FILES": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "requestId", "shotId"],
+      "properties": {
+        "type": {
+          "const": "SR_RELAY_GET_SHOT_FILES"
+        },
+        "requestId": {
+          "$ref": "#/$defs/uuid"
+        },
+        "shotId": {
+          "$ref": "#/$defs/uuid"
+        }
+      }
+    },
+    "SR_RELAY_CHECKPOINT": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "requestId", "checkpoint"],
+      "properties": {
+        "type": {
+          "const": "SR_RELAY_CHECKPOINT"
+        },
+        "requestId": {
+          "$ref": "#/$defs/uuid"
+        },
+        "checkpoint": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["savedAtMs", "shots"],
+          "properties": {
+            "savedAtMs": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "cursorMs": {
+              "type": ["integer", "null"],
+              "minimum": 0
+            },
+            "shots": {
+              "type": "array",
+              "items": {
+                "$ref": "shot.schema.json"
+              }
+            }
+          }
+        }
+      }
+    },
+    "SR_RELAY_EVENT": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "event"],
+      "properties": {
+        "type": {
+          "const": "SR_RELAY_EVENT"
+        },
+        "event": {
+          "enum": [
+            "ACK",
+            "BLOB_STORED",
+            "SHOTS_LIST",
+            "SHOT_FILES",
+            "SHOT_REMOVED",
+            "SHOTS_REORDERED",
+            "CHECKPOINT_STORED",
+            "PROGRESS",
+            "ERROR"
+          ]
+        },
+        "requestId": {
+          "$ref": "#/$defs/uuid"
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "errorCode": {
+          "type": "string",
+          "minLength": 1
+        },
+        "message": {
+          "type": "string"
+        },
+        "blobId": {
+          "$ref": "#/$defs/uuid"
+        },
+        "shotId": {
+          "$ref": "#/$defs/uuid"
+        },
+        "shotIds": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/uuid"
+          }
+        },
+        "shots": {
+          "type": "array",
+          "items": {
+            "$ref": "shot.schema.json"
+          }
+        },
+        "files": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/fileRef"
+          }
+        },
+        "progress": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        }
+      }
+    },
+    "inferFrame": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["frameId", "timeMs", "mime", "width", "height"],
+      "properties": {
+        "frameId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "timeMs": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "mime": {
+          "enum": ["image/png", "image/jpeg"]
+        },
+        "width": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "height": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "dataBase64": {
+          "type": "string",
+          "minLength": 1
+        },
+        "blobId": {
+          "$ref": "#/$defs/uuid"
+        },
+        "isReference": {
+          "type": "boolean"
+        }
+      },
+      "anyOf": [
+        {
+          "required": ["dataBase64"]
+        },
+        {
+          "required": ["blobId"]
+        }
+      ]
+    },
+    "SR_INFER_VIDEO_FRAMES": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "requestId", "jobId", "frames"],
+      "properties": {
+        "type": {
+          "const": "SR_INFER_VIDEO_FRAMES"
+        },
+        "requestId": {
+          "$ref": "#/$defs/uuid"
+        },
+        "jobId": {
+          "$ref": "#/$defs/uuid"
+        },
+        "shotId": {
+          "$ref": "#/$defs/uuid"
+        },
+        "frames": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 60,
+          "items": {
+            "$ref": "#/$defs/inferFrame"
+          }
+        }
+      }
+    },
+    "inferPlate": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["text", "confidence", "box"],
+      "properties": {
+        "text": {
+          "type": "string"
+        },
+        "confidence": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "box": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["x", "y", "width", "height"],
+          "properties": {
+            "x": {
+              "type": "number"
+            },
+            "y": {
+              "type": "number"
+            },
+            "width": {
+              "type": "number",
+              "minimum": 0
+            },
+            "height": {
+              "type": "number",
+              "minimum": 0
+            }
+          }
+        },
+        "vehicleKind": {
+          "enum": ["car", "moto", null]
+        },
+        "cropBlobId": {
+          "$ref": "#/$defs/uuid"
+        }
+      }
+    },
+    "inferResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["frameId", "timeMs", "plates", "osd"],
+      "properties": {
+        "frameId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "timeMs": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "plates": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/inferPlate"
+          }
+        },
+        "osd": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["normTime", "lat", "lon", "rejectedReason"],
+          "properties": {
+            "normTime": {
+              "type": ["string", "null"]
+            },
+            "lat": {
+              "type": ["number", "null"]
+            },
+            "lon": {
+              "type": ["number", "null"]
+            },
+            "rejectedReason": {
+              "type": ["string", "null"]
+            }
+          }
+        }
+      }
+    },
+    "SR_INFER_VIDEO_RESULT": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "requestId", "jobId", "ok", "results"],
+      "properties": {
+        "type": {
+          "const": "SR_INFER_VIDEO_RESULT"
+        },
+        "requestId": {
+          "$ref": "#/$defs/uuid"
+        },
+        "jobId": {
+          "$ref": "#/$defs/uuid"
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "errorCode": {
+          "type": ["string", "null"]
+        },
+        "elapsedMs": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "results": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/inferResult"
+          }
+        }
+      }
+    }
+  }
+}

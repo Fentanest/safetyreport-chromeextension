@@ -1,0 +1,515 @@
+{
+  "schema": 1,
+  "kind": "dashcam-grouping",
+  "spec": {
+    "seamlessJoinMaxGapMs": 1500,
+    "viofoTimestampToleranceSec": 2,
+    "school": "Manufacturer is identified before applying channel-letter rules; Vantrue _A is front, DDPAI _A is rear.",
+    "channelNames": [
+      "front",
+      "rear",
+      "interior",
+      "telephoto"
+    ],
+    "lowResolutionSuffixExclude": "*L",
+    "unsupportedExtensionNotices": {
+      ".jdr": "JDR_VIEWER_CONVERT_REQUIRED"
+    }
+  },
+  "cases": [
+    {
+      "id": "viofo-plus-one-sequence",
+      "manufacturer": "viofo",
+      "input": [
+        {
+          "path": "2026_0901_080000_000004F.MP4",
+          "channel": "front",
+          "startMs": 1000000,
+          "durationMs": 60000,
+          "trackCount": 1
+        },
+        {
+          "path": "2026_0901_080000_000005T.MP4",
+          "channel": "telephoto",
+          "startMs": 1000000,
+          "durationMs": 60000,
+          "trackCount": 1
+        },
+        {
+          "path": "2026_0901_080000_000006R.MP4",
+          "channel": "rear",
+          "startMs": 1000000,
+          "durationMs": 60000,
+          "trackCount": 1
+        }
+      ],
+      "expect": {
+        "groupCount": 1,
+        "groups": [
+          {
+            "manufacturer": "viofo",
+            "channels": {
+              "2026_0901_080000_000004F.MP4": "front",
+              "2026_0901_080000_000005T.MP4": "telephoto",
+              "2026_0901_080000_000006R.MP4": "rear"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "viofo-sequence-rollover-999999-to-000000",
+      "manufacturer": "viofo",
+      "input": [
+        {
+          "path": "2026_0902_000001_999999F.MP4",
+          "channel": "front"
+        },
+        {
+          "path": "2026_0902_000002_000000T.MP4",
+          "channel": "telephoto"
+        }
+      ],
+      "expect": {
+        "groupCount": 1,
+        "groups": [
+          {
+            "manufacturer": "viofo",
+            "channels": {
+              "2026_0902_000001_999999F.MP4": "front",
+              "2026_0902_000002_000000T.MP4": "telephoto"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "viofo-non-contiguous-separate",
+      "manufacturer": "viofo",
+      "input": [
+        {
+          "path": "2026_0901_080000_000004F.MP4",
+          "channel": "front"
+        },
+        {
+          "path": "2026_0901_080000_000010R.MP4",
+          "channel": "rear"
+        }
+      ],
+      "expect": {
+        "groupCount": 2,
+        "groups": [
+          {
+            "manufacturer": "viofo",
+            "channels": {
+              "2026_0901_080000_000004F.MP4": "front"
+            }
+          },
+          {
+            "manufacturer": "viofo",
+            "channels": {
+              "2026_0901_080000_000010R.MP4": "rear"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "finevu-seconds-event-channel-mp4",
+      "manufacturer": "finevu",
+      "input": [
+        {
+          "path": "20260901-08h31m27s_N_F.mp4",
+          "channel": "front"
+        },
+        {
+          "path": "20260901-08h31m27s_N_R.mp4",
+          "channel": "rear"
+        }
+      ],
+      "expect": {
+        "groupCount": 1,
+        "groups": [
+          {
+            "manufacturer": "finevu",
+            "channels": {
+              "20260901-08h31m27s_N_F.mp4": "front",
+              "20260901-08h31m27s_N_R.mp4": "rear"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "finevu-channel-event-avi",
+      "manufacturer": "finevu",
+      "input": [
+        {
+          "path": "20260901_08h31m27s_F_N.avi",
+          "channel": "front"
+        },
+        {
+          "path": "20260901_08h31m27s_R_N.avi",
+          "channel": "rear"
+        }
+      ],
+      "expect": {
+        "groupCount": 1,
+        "groups": [
+          {
+            "manufacturer": "finevu",
+            "channels": {
+              "20260901_08h31m27s_F_N.avi": "front",
+              "20260901_08h31m27s_R_N.avi": "rear"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "finevu-single-file-two-video-tracks",
+      "manufacturer": "finevu",
+      "input": [
+        {
+          "path": "20260901-08h31m27s_N_F.avi",
+          "trackCount": 2,
+          "videoTracks": [
+            {
+              "streamIndex": 0,
+              "width": 1920,
+              "height": 1080
+            },
+            {
+              "streamIndex": 1,
+              "width": 1280,
+              "height": 720
+            }
+          ]
+        }
+      ],
+      "expect": {
+        "groupCount": 1,
+        "groups": [
+          {
+            "manufacturer": "finevu",
+            "physicalFiles": [
+              "20260901-08h31m27s_N_F.avi"
+            ],
+            "virtualChannels": [
+              {
+                "path": "20260901-08h31m27s_N_F.avi",
+                "streamIndex": 0,
+                "channel": "front"
+              },
+              {
+                "path": "20260901-08h31m27s_N_F.avi",
+                "streamIndex": 1,
+                "channel": "rear"
+              }
+            ],
+            "canSwapFrontRear": true
+          }
+        ]
+      }
+    },
+    {
+      "id": "70mai-front-back-cross-match",
+      "manufacturer": "70mai",
+      "input": [
+        {
+          "path": "Normal/Front/NO20260901-080000F.MP4",
+          "channel": "front"
+        },
+        {
+          "path": "Normal/Back/NO20260901-080000F.MP4",
+          "channel": "rear"
+        },
+        {
+          "path": "Parking/Front/NO20260901-081000F.MP4",
+          "channel": "front"
+        },
+        {
+          "path": "Parking/Back/NO20260901-081000F.MP4",
+          "channel": "rear"
+        }
+      ],
+      "expect": {
+        "groupCount": 2,
+        "groups": [
+          {
+            "manufacturer": "70mai",
+            "mode": "Normal",
+            "channels": {
+              "Normal/Front/NO20260901-080000F.MP4": "front",
+              "Normal/Back/NO20260901-080000F.MP4": "rear"
+            }
+          },
+          {
+            "manufacturer": "70mai",
+            "mode": "Parking",
+            "channels": {
+              "Parking/Front/NO20260901-081000F.MP4": "front",
+              "Parking/Back/NO20260901-081000F.MP4": "rear"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "inavi-f-r-i",
+      "manufacturer": "inavi",
+      "input": [
+        {
+          "path": "REC_20260901_080000_F.MP4",
+          "channel": "front"
+        },
+        {
+          "path": "REC_20260901_080000_R.MP4",
+          "channel": "rear"
+        },
+        {
+          "path": "REC_20260901_080000_I.MP4",
+          "channel": "interior"
+        }
+      ],
+      "expect": {
+        "groupCount": 1,
+        "groups": [
+          {
+            "manufacturer": "inavi",
+            "channels": {
+              "REC_20260901_080000_F.MP4": "front",
+              "REC_20260901_080000_R.MP4": "rear",
+              "REC_20260901_080000_I.MP4": "interior"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "blackvue-n-e-p-i-m-plus-channel",
+      "manufacturer": "blackvue",
+      "input": [
+        {
+          "path": "20260901_080000_NF.mp4",
+          "channel": "front"
+        },
+        {
+          "path": "20260901_080000_NR.mp4",
+          "channel": "rear"
+        },
+        {
+          "path": "20260901_080000_NI.mp4",
+          "channel": "interior"
+        }
+      ],
+      "expect": {
+        "groupCount": 1,
+        "groups": [
+          {
+            "manufacturer": "blackvue",
+            "mode": "N",
+            "channels": {
+              "20260901_080000_NF.mp4": "front",
+              "20260901_080000_NR.mp4": "rear",
+              "20260901_080000_NI.mp4": "interior"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "vantrue-vs-ddpai-a-collision-defense",
+      "manufacturer": "mixed",
+      "input": [
+        {
+          "path": "20260901_080000_0001_A.MP4",
+          "channel": "front"
+        },
+        {
+          "path": "20260901_080000_0001_B.MP4",
+          "channel": "rear"
+        },
+        {
+          "path": "20260901081500_1234.mp4",
+          "channel": "front"
+        },
+        {
+          "path": "20260901081500_1234_A.mp4",
+          "channel": "rear"
+        }
+      ],
+      "expect": {
+        "groupCount": 2,
+        "groups": [
+          {
+            "manufacturer": "vantrue",
+            "channels": {
+              "20260901_080000_0001_A.MP4": "front",
+              "20260901_080000_0001_B.MP4": "rear"
+            }
+          },
+          {
+            "manufacturer": "ddpai",
+            "channels": {
+              "20260901081500_1234.mp4": "front",
+              "20260901081500_1234_A.mp4": "rear"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "nextbase-fh-rh-and-low-resolution-exclusion",
+      "manufacturer": "nextbase",
+      "input": [
+        {
+          "path": "20260901_080000_FH.MP4",
+          "channel": "front"
+        },
+        {
+          "path": "20260901_080000_RH.MP4",
+          "channel": "rear"
+        },
+        {
+          "path": "20260901_080000_FHL.MP4",
+          "channel": "front",
+          "lowResolution": true
+        },
+        {
+          "path": "20260901_080000_RHL.MP4",
+          "channel": "rear",
+          "lowResolution": true
+        }
+      ],
+      "expect": {
+        "groupCount": 1,
+        "groups": [
+          {
+            "manufacturer": "nextbase",
+            "channels": {
+              "20260901_080000_FH.MP4": "front",
+              "20260901_080000_RH.MP4": "rear"
+            }
+          }
+        ],
+        "excluded": [
+          "20260901_080000_FHL.MP4",
+          "20260901_080000_RHL.MP4"
+        ],
+        "notices": [
+          {
+            "code": "LOW_RESOLUTION_EXCLUDED",
+            "paths": [
+              "20260901_080000_FHL.MP4",
+              "20260901_080000_RHL.MP4"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": "garmin-tandem-gc1-gc2",
+      "manufacturer": "garmin",
+      "input": [
+        {
+          "path": "20260901_080000_GC1.MP4",
+          "channel": "front"
+        },
+        {
+          "path": "20260901_080000_GC2.MP4",
+          "channel": "rear"
+        }
+      ],
+      "expect": {
+        "groupCount": 1,
+        "groups": [
+          {
+            "manufacturer": "garmin",
+            "channels": {
+              "20260901_080000_GC1.MP4": "front",
+              "20260901_080000_GC2.MP4": "rear"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "id": "jdr-format-conversion-notice",
+      "manufacturer": "jinet_iroad",
+      "input": [
+        {
+          "path": "20260901_080000.jdr"
+        }
+      ],
+      "expect": {
+        "groupCount": 0,
+        "groups": [],
+        "notices": [
+          {
+            "code": "JDR_VIEWER_CONVERT_REQUIRED",
+            "path": "20260901_080000.jdr"
+          }
+        ]
+      }
+    },
+    {
+      "id": "seamless-1.5s-join-vs-split",
+      "manufacturer": "generic",
+      "input": [
+        {
+          "path": "chunk-1.mp4",
+          "channel": "front",
+          "startMs": 0,
+          "endMs": 600000
+        },
+        {
+          "path": "chunk-2.mp4",
+          "channel": "front",
+          "startMs": 600500,
+          "endMs": 660500
+        },
+        {
+          "path": "chunk-3.mp4",
+          "channel": "front",
+          "startMs": 663000,
+          "endMs": 723000
+        },
+        {
+          "path": "chunk-back.mp4",
+          "channel": "rear",
+          "startMs": 0,
+          "endMs": 600000
+        }
+      ],
+      "expect": {
+        "timeline": [
+          {
+            "path": "chunk-1.mp4",
+            "channel": "front",
+            "joinToPrevious": false,
+            "gapMs": null
+          },
+          {
+            "path": "chunk-2.mp4",
+            "channel": "front",
+            "joinToPrevious": true,
+            "gapMs": 500
+          },
+          {
+            "path": "chunk-3.mp4",
+            "channel": "front",
+            "joinToPrevious": false,
+            "gapMs": 2500
+          },
+          {
+            "path": "chunk-back.mp4",
+            "channel": "rear",
+            "joinToPrevious": false,
+            "gapMs": null
+          }
+        ]
+      }
+    }
+  ]
+}

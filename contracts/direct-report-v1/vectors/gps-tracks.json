@@ -1,0 +1,375 @@
+{
+  "schema": 1,
+  "kind": "gps-tracks",
+  "spec": {
+    "tEventSec": 433.4,
+    "tEventMs": 433400,
+    "koreaBBox": {
+      "minLat": 33.0,
+      "maxLat": 38.9,
+      "minLon": 124.5,
+      "maxLon": 132.0
+    },
+    "interpolation": {
+      "linearMaxNearestDistanceSec": 3.0,
+      "nearestMaxDistanceSec": 5.0,
+      "beyondNearestAction": "discard"
+    },
+    "novatekType3": {
+      "signatureAscii": "GPS3",
+      "signatureHex": "47505333",
+      "endian": "little",
+      "recordBytes": 16,
+      "fields": [
+        "u32 tMs",
+        "i32 latE7",
+        "i32 lonE7",
+        "u32 flags"
+      ]
+    },
+    "garminPndm": {
+      "signatureAscii": "PNDM",
+      "endian": "little",
+      "recordBytes": 16,
+      "fields": [
+        "u32 tMs",
+        "i32 latE7",
+        "i32 lonE7",
+        "u32 flags"
+      ]
+    },
+    "clockModeRule": "If the GPS clock matches filename time when UTC plus device offset, mode is utc; if it matches filename time without offset, mode is local; otherwise unknown."
+  },
+  "formats": [
+    {
+      "id": "novatek-type3",
+      "manufacturer": "novatek",
+      "container": "moov/gps -> free/GPS ",
+      "payloadBase64": "R1BTMwAAAABoMWQWIE6vSwAAAAD4nAYAwAtaFoCpsksAAAAA",
+      "expectedSamples": [
+        {
+          "tSec": 0.0,
+          "lat": 37.5665,
+          "lon": 126.978
+        },
+        {
+          "tSec": 433.4,
+          "lat": 37.5,
+          "lon": 127.0
+        }
+      ],
+      "expectedAtEvent": {
+        "tSec": 433.4,
+        "lat": 37.5,
+        "lon": 127.0,
+        "source": "gps",
+        "locSource": "gps"
+      },
+      "nmeaFallback": {
+        "raw": "$GPRMC,000733.400,A,3730.0000,N,12700.0000,E,0.0,0.0,010926,,,A*00",
+        "expected": {
+          "lat": 37.5,
+          "lon": 127.0
+        }
+      }
+    },
+    {
+      "id": "inavi-tx3g",
+      "manufacturer": "inavi",
+      "container": "tx3g",
+      "payloadText": "gsensori;$GPRMC,000000.000,A,3733.9900,N,12658.6800,E,0.0,0.0,010926,,,A*00",
+      "expectedSamples": [
+        {
+          "tSec": 0.0,
+          "lat": 37.5665,
+          "lon": 126.978
+        }
+      ],
+      "expectedAtEvent": {
+        "tSec": 433.4,
+        "lat": 37.5,
+        "lon": 127.0,
+        "source": "gps",
+        "locSource": "gps"
+      },
+      "note": "tx3g samples carry absolute clock text; the caller aligns sample clock to recording start to obtain tSec."
+    },
+    {
+      "id": "blackvue-gps-ms-rmc",
+      "manufacturer": "blackvue",
+      "container": "free/gps ",
+      "recordingStartMs": 1788220800000,
+      "payloadLines": [
+        "[1788220800000]$GPRMC,000000.000,A,3733.9900,N,12658.6800,E,0.0,0.0,010926,,,A*00",
+        "[1788221233400]$GPRMC,000733.400,A,3730.0000,N,12700.0000,E,0.0,0.0,010926,,,A*00"
+      ],
+      "expectedSamples": [
+        {
+          "tSec": 0.0,
+          "lat": 37.5665,
+          "lon": 126.978
+        },
+        {
+          "tSec": 433.4,
+          "lat": 37.5,
+          "lon": 127.0
+        }
+      ],
+      "expectedAtEvent": {
+        "tSec": 433.4,
+        "lat": 37.5,
+        "lon": 127.0,
+        "source": "gps",
+        "locSource": "gps"
+      }
+    },
+    {
+      "id": "70mai-v02",
+      "manufacturer": "70mai",
+      "container": "sidecar $V02",
+      "payloadLines": [
+        "$V02,0,37.566500,126.978000",
+        "$V02,433.4,37.500000,127.000000"
+      ],
+      "expectedSamples": [
+        {
+          "tSec": 0.0,
+          "lat": 37.5665,
+          "lon": 126.978
+        },
+        {
+          "tSec": 433.4,
+          "lat": 37.5,
+          "lon": 127.0
+        }
+      ],
+      "expectedAtEvent": {
+        "tSec": 433.4,
+        "lat": 37.5,
+        "lon": 127.0,
+        "source": "gps",
+        "locSource": "gps"
+      }
+    },
+    {
+      "id": "vantrue-fmas-freegps",
+      "manufacturer": "vantrue",
+      "container": "gpmd/FMAS + freeGPS ",
+      "fmasPayloadBase64": "Rk1BUzAsMzcuNTY2NTAwLDEyNi45NzgwMDAKNDMzLjQsMzcuNTAwMDAwLDEyNy4wMDAwMDAK",
+      "freeGpsText": "0,37.566500,126.978000\n433.4,37.500000,127.000000",
+      "expectedSamples": [
+        {
+          "tSec": 0.0,
+          "lat": 37.5665,
+          "lon": 126.978
+        },
+        {
+          "tSec": 433.4,
+          "lat": 37.5,
+          "lon": 127.0
+        }
+      ],
+      "expectedAtEvent": {
+        "tSec": 433.4,
+        "lat": 37.5,
+        "lon": 127.0,
+        "source": "gps",
+        "locSource": "gps"
+      }
+    },
+    {
+      "id": "nextbase-gdat",
+      "manufacturer": "nextbase",
+      "container": "gdat base64 json",
+      "payloadBase64": "eyJwb2ludHMiOlt7InQiOjAuMCwibGF0IjozNy41NjY1LCJsb24iOjEyNi45Nzh9LHsidCI6NDMzLjQsImxhdCI6MzcuNSwibG9uIjoxMjcuMH1dfQ==",
+      "expectedSamples": [
+        {
+          "tSec": 0.0,
+          "lat": 37.5665,
+          "lon": 126.978
+        },
+        {
+          "tSec": 433.4,
+          "lat": 37.5,
+          "lon": 127.0
+        }
+      ],
+      "expectedAtEvent": {
+        "tSec": 433.4,
+        "lat": 37.5,
+        "lon": 127.0,
+        "source": "gps",
+        "locSource": "gps"
+      }
+    },
+    {
+      "id": "garmin-pndm",
+      "manufacturer": "garmin",
+      "container": "PNDM",
+      "payloadBase64": "UE5ETQAAAABoMWQWIE6vSwAAAAD4nAYAwAtaFoCpsksAAAAA",
+      "expectedSamples": [
+        {
+          "tSec": 0.0,
+          "lat": 37.5665,
+          "lon": 126.978
+        },
+        {
+          "tSec": 433.4,
+          "lat": 37.5,
+          "lon": 127.0
+        }
+      ],
+      "expectedAtEvent": {
+        "tSec": 433.4,
+        "lat": 37.5,
+        "lon": 127.0,
+        "source": "gps",
+        "locSource": "gps"
+      }
+    },
+    {
+      "id": "avi-txts-gab2-nmea",
+      "manufacturer": "domestic-avi",
+      "container": "txts GAB2",
+      "payloadLines": [
+        "GAB2",
+        "$GPRMC,080000.000,A,3733.9900,N,12658.6800,E,0.0,0.0,010926,,,A*00",
+        "$GPRMC,080733.400,A,3730.0000,N,12700.0000,E,0.0,0.0,010926,,,A*00"
+      ],
+      "expectedSamples": [
+        {
+          "tSec": 0.0,
+          "lat": 37.5665,
+          "lon": 126.978
+        },
+        {
+          "tSec": 433.4,
+          "lat": 37.5,
+          "lon": 127.0
+        }
+      ],
+      "expectedAtEvent": {
+        "tSec": 433.4,
+        "lat": 37.5,
+        "lon": 127.0,
+        "source": "gps",
+        "locSource": "gps"
+      }
+    }
+  ],
+  "interpolationCases": [
+    {
+      "id": "within-3s-linear",
+      "samples": [
+        {
+          "tSec": 431.0,
+          "lat": 37.0,
+          "lon": 127.0
+        },
+        {
+          "tSec": 434.0,
+          "lat": 37.3,
+          "lon": 127.3
+        }
+      ],
+      "tEventSec": 433.4,
+      "expected": {
+        "mode": "interpolate",
+        "lat": 37.24,
+        "lon": 127.24,
+        "source": "gps",
+        "locSource": "gps"
+      }
+    },
+    {
+      "id": "nearest-within-5s",
+      "samples": [
+        {
+          "tSec": 430.0,
+          "lat": 37.12,
+          "lon": 127.12
+        }
+      ],
+      "tEventSec": 433.4,
+      "expected": {
+        "mode": "nearest",
+        "lat": 37.12,
+        "lon": 127.12,
+        "source": "gps",
+        "locSource": "gps"
+      }
+    },
+    {
+      "id": "beyond-5s-discard",
+      "samples": [
+        {
+          "tSec": 425.0,
+          "lat": 37.12,
+          "lon": 127.12
+        }
+      ],
+      "tEventSec": 433.4,
+      "expected": {
+        "mode": "none",
+        "lat": null,
+        "lon": null,
+        "source": null,
+        "locSource": "none"
+      }
+    }
+  ],
+  "clockCases": [
+    {
+      "id": "utc-nmea-vs-local-filename",
+      "filenameLocal": "2026-09-01 08:00:00",
+      "gpsClockText": "2026-08-31T23:00:00Z",
+      "timezoneOffsetMin": -540,
+      "expectedClockMode": "utc"
+    },
+    {
+      "id": "local-nmea-vs-local-filename",
+      "filenameLocal": "2026-09-01 08:00:00",
+      "gpsClockText": "2026-09-01T08:00:00",
+      "timezoneOffsetMin": -540,
+      "expectedClockMode": "local"
+    }
+  ],
+  "rangeFilterCases": [
+    {
+      "id": "inside-seoul",
+      "lat": 37.5665,
+      "lon": 126.978,
+      "accepted": true
+    },
+    {
+      "id": "inside-bounds-min",
+      "lat": 33.0,
+      "lon": 124.5,
+      "accepted": true
+    },
+    {
+      "id": "inside-bounds-max",
+      "lat": 38.9,
+      "lon": 132.0,
+      "accepted": true
+    },
+    {
+      "id": "north-outside",
+      "lat": 39.1,
+      "lon": 127.0,
+      "accepted": false
+    },
+    {
+      "id": "west-outside",
+      "lat": 37.5,
+      "lon": 124.4,
+      "accepted": false
+    },
+    {
+      "id": "east-outside",
+      "lat": 37.5,
+      "lon": 132.1,
+      "accepted": false
+    }
+  ]
+}

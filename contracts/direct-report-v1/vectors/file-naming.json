@@ -1,0 +1,85 @@
+{
+  "schema": 1,
+  "kind": "file-naming",
+  "spec": {
+    "prefix": "SR",
+    "separator": "_",
+    "timestampFormat": "yyyyMMdd_HHmmss",
+    "timezoneOffsetMin": -540,
+    "videoPattern": "SR_{timestamp}[_{plate}].mp4",
+    "collagePattern": "SR_{timestamp}[_{plate}]_c{index}.{ext}",
+    "plateIncludedRule": "Include normalized plate only when groupSize >= 2 and normalized plate is non-empty.",
+    "plateNormalization": "Keep Hangul, digits, and ASCII letters only (strip spaces and punctuation).",
+    "collageExtensions": [
+      "png",
+      "jpg"
+    ],
+    "forbidWebp": true
+  },
+  "eventMs": 1788217651000,
+  "expectedTimestamp": "20260901_080731",
+  "cases": [
+    {
+      "id": "single-video-plate-omitted",
+      "groupSize": 1,
+      "plate": "12가3456",
+      "role": "video",
+      "expected": "SR_20260901_080731.mp4"
+    },
+    {
+      "id": "multi-video-with-plate",
+      "groupSize": 2,
+      "plate": "12가3456",
+      "role": "video",
+      "expected": "SR_20260901_080731_12가3456.mp4"
+    },
+    {
+      "id": "multi-video-plate-space-stripped",
+      "groupSize": 2,
+      "plate": "34나 5678",
+      "role": "video",
+      "expected": "SR_20260901_080731_34나5678.mp4"
+    },
+    {
+      "id": "multi-video-missing-plate",
+      "groupSize": 3,
+      "plate": null,
+      "role": "video",
+      "expected": "SR_20260901_080731.mp4"
+    },
+    {
+      "id": "multi-video-empty-plate",
+      "groupSize": 2,
+      "plate": "",
+      "role": "video",
+      "expected": "SR_20260901_080731.mp4"
+    },
+    {
+      "id": "single-collage-png",
+      "groupSize": 1,
+      "plate": "12가3456",
+      "role": "collage",
+      "index": 1,
+      "ext": "png",
+      "expected": "SR_20260901_080731_c1.png"
+    },
+    {
+      "id": "multi-collage-jpg-with-plate",
+      "groupSize": 2,
+      "plate": "12가3456",
+      "role": "collage",
+      "index": 1,
+      "ext": "jpg",
+      "expected": "SR_20260901_080731_12가3456_c1.jpg"
+    },
+    {
+      "id": "multi-collage-png-missing-plate",
+      "groupSize": 2,
+      "plate": null,
+      "role": "collage",
+      "index": 2,
+      "ext": "png",
+      "expected": "SR_20260901_080731_c2.png"
+    }
+  ]
+}

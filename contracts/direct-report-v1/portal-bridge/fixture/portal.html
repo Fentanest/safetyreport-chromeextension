@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <title>safetyReport3 fixture</title>
+  <style>
+    .hidden { display: none; }
+  </style>
+</head>
+<body>
+  <form id="frmSafeReport">
+    <input type="hidden" id="uploadId" value="kupload1">
+    <div id="raonkuploader_holder_kupload1">
+      <iframe id="raonkuploader_frame_kupload1" title="upload"></iframe>
+    </div>
+
+    <div class="input-group date develDate">
+      <input type="text" id="DEVEL_DATE" value="">
+    </div>
+    <input type="text" id="DEVEL_TIME_HH" value="">
+    <input type="text" id="DEVEL_TIME_MM" value="">
+    <input type="text" id="DEVEL_TIME" value="">
+
+    <span id="add1"></span>
+    <input type="text" id="C_A_W" value="">
+    <input type="text" id="C_A_E" value="">
+
+    <select id="ssnpcType" name="ssnpcType">
+      <option value="">선택</option>
+      <option value="01">신호위반</option>
+      <option value="02">과속</option>
+      <option value="03">불법주정차</option>
+      <option value="04">난폭운전</option>
+      <option value="05">기타</option>
+    </select>
+
+    <input type="text" id="C_A_TITLE" maxlength="150" value="">
+    <textarea id="C_A_CONTENTS" maxlength="1600"></textarea>
+    <label><input type="checkbox" id="aiCrrctCheck"> AI 자동 교정</label>
+
+    <input type="text" id="VHRNO" maxlength="10" value="">
+    <input type="hidden" id="noVhrNo" value="">
+    <label><input type="checkbox" id="chkNoVhrNo"> 차량 번호 없음</label>
+
+    <span id="sttemntNo"></span>
+    <div class="cntnsRegBtnArea">
+      <button type="button" id="btnRegister">등록</button>
+    </div>
+
+    <div id="aiCrrctPopup" class="ai-correct-popup" style="display: none;">
+      AI 자동 교정 결과를 확인해 주세요.
+    </div>
+  </form>
+  <script src="portal-fixture.js"></script>
+  <script src="../portal-bridge-core.js"></script>
+</body>
+</html>

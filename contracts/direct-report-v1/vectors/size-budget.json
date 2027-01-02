@@ -1,0 +1,255 @@
+{
+  "schema": 1,
+  "kind": "size-budget",
+  "constants": {
+    "maxTotalBytes": 178000000,
+    "maxVideoBytes": 129000000,
+    "maxImageBytes": 28000000,
+    "retryFactor": 0.95,
+    "maxEncodeAttempts": 3,
+    "errorCodeOnExhausted": "dr_size_failed",
+    "bitrateRounding": "floor",
+    "forbidWebp": true
+  },
+  "defaultTable": [
+    {
+      "videoFileCount": 1,
+      "targetMB": 115,
+      "targetBytes": 115000000,
+      "layouts": [
+        "separate"
+      ]
+    },
+    {
+      "videoFileCount": 2,
+      "targetMB": 70,
+      "targetBytes": 70000000,
+      "layouts": [
+        "separate"
+      ]
+    },
+    {
+      "videoFileCount": 3,
+      "targetMB": 46,
+      "targetBytes": 46000000,
+      "layouts": [
+        "separate"
+      ]
+    }
+  ],
+  "combinedLayoutFileCountRule": [
+    {
+      "layout": "separate",
+      "inputVideoChannels": 1,
+      "outputMp4Files": 1
+    },
+    {
+      "layout": "separate",
+      "inputVideoChannels": 2,
+      "outputMp4Files": 2
+    },
+    {
+      "layout": "separate",
+      "inputVideoChannels": 3,
+      "outputMp4Files": 3
+    },
+    {
+      "layout": "vertical",
+      "inputVideoChannels": 2,
+      "outputMp4Files": 1
+    },
+    {
+      "layout": "vertical",
+      "inputVideoChannels": 3,
+      "outputMp4Files": 1
+    },
+    {
+      "layout": "horizontal",
+      "inputVideoChannels": 2,
+      "outputMp4Files": 1
+    },
+    {
+      "layout": "horizontal",
+      "inputVideoChannels": 3,
+      "outputMp4Files": 1
+    },
+    {
+      "layout": "pip",
+      "inputVideoChannels": 2,
+      "outputMp4Files": 1
+    },
+    {
+      "layout": "pip",
+      "inputVideoChannels": 3,
+      "outputMp4Files": 1
+    }
+  ],
+  "hardCapCases": [
+    {
+      "id": "video-at-cap",
+      "role": "video",
+      "bytes": 129000000,
+      "accepted": true
+    },
+    {
+      "id": "video-over-cap",
+      "role": "video",
+      "bytes": 129000001,
+      "accepted": false,
+      "expectedError": "VIDEO_CAP_EXCEEDED"
+    },
+    {
+      "id": "image-at-cap",
+      "role": "collage",
+      "bytes": 28000000,
+      "accepted": true
+    },
+    {
+      "id": "image-over-cap",
+      "role": "collage",
+      "bytes": 28000001,
+      "accepted": false,
+      "expectedError": "IMAGE_CAP_EXCEEDED"
+    },
+    {
+      "id": "total-at-cap",
+      "role": "total",
+      "bytes": 178000000,
+      "accepted": true
+    },
+    {
+      "id": "total-over-cap",
+      "role": "total",
+      "bytes": 178000001,
+      "accepted": false,
+      "expectedError": "TOTAL_CAP_EXCEEDED"
+    }
+  ],
+  "encodeRetryCases": [
+    {
+      "id": "success-after-two-resizes",
+      "initialVideoBps": 16000000,
+      "hardCapBytes": 129000000,
+      "actualBytes": [
+        140000000,
+        132000000,
+        118000000
+      ],
+      "expectedAttempts": [
+        {
+          "attempt": 1,
+          "videoBps": 16000000,
+          "actualBytes": 140000000,
+          "withinCap": false,
+          "nextVideoBps": 14005714
+        },
+        {
+          "attempt": 2,
+          "videoBps": 14005714,
+          "actualBytes": 132000000,
+          "withinCap": false,
+          "nextVideoBps": 13003032
+        },
+        {
+          "attempt": 3,
+          "videoBps": 13003032,
+          "actualBytes": 118000000,
+          "withinCap": true
+        }
+      ],
+      "expected": {
+        "status": "ok",
+        "attempts": 3,
+        "finalBytes": 118000000,
+        "errorCode": null,
+        "finalVideoBps": 13003032
+      }
+    },
+    {
+      "id": "success-first-attempt",
+      "initialVideoBps": 12000000,
+      "hardCapBytes": 129000000,
+      "actualBytes": [
+        118000000
+      ],
+      "expectedAttempts": [
+        {
+          "attempt": 1,
+          "videoBps": 12000000,
+          "actualBytes": 118000000,
+          "withinCap": true
+        }
+      ],
+      "expected": {
+        "status": "ok",
+        "attempts": 1,
+        "finalBytes": 118000000,
+        "errorCode": null,
+        "finalVideoBps": 12000000
+      }
+    },
+    {
+      "id": "fail-after-three-attempts",
+      "initialVideoBps": 10000000,
+      "hardCapBytes": 129000000,
+      "actualBytes": [
+        140000000,
+        140000000,
+        140000000
+      ],
+      "expectedAttempts": [
+        {
+          "attempt": 1,
+          "videoBps": 10000000,
+          "actualBytes": 140000000,
+          "withinCap": false,
+          "nextVideoBps": 8753571
+        },
+        {
+          "attempt": 2,
+          "videoBps": 8753571,
+          "actualBytes": 140000000,
+          "withinCap": false,
+          "nextVideoBps": 7662500
+        },
+        {
+          "attempt": 3,
+          "videoBps": 7662500,
+          "actualBytes": 140000000,
+          "withinCap": false
+        }
+      ],
+      "expected": {
+        "status": "failed",
+        "attempts": 3,
+        "finalBytes": null,
+        "errorCode": "dr_size_failed"
+      }
+    }
+  ],
+  "pngToJpgBudget": {
+    "jpegQuality": 95,
+    "chromaSubsampling": "4:4:4",
+    "rule": "Use JPEG when pngBytes > maxImageBytes or pngBytes + otherBytes > maxTotalBytes; otherwise keep lossless PNG. WebP is always forbidden.",
+    "cases": [
+      {
+        "id": "png-within-budget",
+        "pngBytes": 28000000,
+        "otherBytes": 100000000,
+        "expectedUseJpeg": false
+      },
+      {
+        "id": "png-over-image-cap",
+        "pngBytes": 29800000,
+        "otherBytes": 100000000,
+        "expectedUseJpeg": true
+      },
+      {
+        "id": "png-over-total-budget",
+        "pngBytes": 25000000,
+        "otherBytes": 155000000,
+        "expectedUseJpeg": true
+      }
+    ]
+  }
+}

@@ -1,0 +1,200 @@
+{
+  "schema": 1,
+  "kind": "osd-text",
+  "spec": {
+    "validYears": [
+      2020,
+      2029
+    ],
+    "negativeKeywords": {
+      "saved_time": [
+        "저장일시",
+        "저장시간",
+        "저장 일시",
+        "저장"
+      ],
+      "car365": [
+        "최초 등록일",
+        "최초등록일",
+        "양도연월일",
+        "자동차365",
+        "등록일"
+      ],
+      "roadview": [
+        "로드뷰",
+        "거리뷰",
+        "카카오맵"
+      ]
+    },
+    "validTimeKeywords": [
+      "촬영일시",
+      "촬영시간",
+      "촬영 일시"
+    ],
+    "continuityRule": "Three frames at tEventMs-1000, tEventMs, tEventMs+1000 must each parse and their normTime seconds must advance by exactly +1s between adjacent frames."
+  },
+  "timestampCases": [
+    {
+      "id": "finevu-hms",
+      "raw": "20260901-08h31m27s",
+      "expected": "2026-09-01 08:31:27"
+    },
+    {
+      "id": "finevu-underscore",
+      "raw": "20260901_08h31m27s",
+      "expected": "2026-09-01 08:31:27"
+    },
+    {
+      "id": "dmy-viofo",
+      "raw": "30-12-2026 07:28:01",
+      "expected": "2026-12-30 07:28:01"
+    },
+    {
+      "id": "ymd-colon",
+      "raw": "2026-09-01 08:31:27",
+      "expected": "2026-09-01 08:31:27"
+    },
+    {
+      "id": "ymd-gnet-no-colon",
+      "raw": "2026/09/01 08 31 27",
+      "expected": "2026-09-01 08:31:27"
+    },
+    {
+      "id": "korean-full",
+      "raw": "2026년 9월 1일 (화) 오후 3시 5분 10초",
+      "expected": "2026-09-01 15:05:10"
+    },
+    {
+      "id": "korean-short-year",
+      "raw": "26. 09. 01. 오전 8:00",
+      "expected": "2026-09-01 08:00:00"
+    }
+  ],
+  "coordinateCases": [
+    {
+      "id": "ne",
+      "raw": "N:37.566500 E:126.978000",
+      "expected": {
+        "lat": 37.5665,
+        "lon": 126.978
+      }
+    },
+    {
+      "id": "en",
+      "raw": "E:126.978000 N:37.566500",
+      "expected": {
+        "lat": 37.5665,
+        "lon": 126.978
+      }
+    },
+    {
+      "id": "plain",
+      "raw": "37.5665 126.9780",
+      "expected": {
+        "lat": 37.5665,
+        "lon": 126.978
+      }
+    }
+  ],
+  "negativeCases": [
+    {
+      "id": "saved-time-blocked",
+      "raw": "저장일시 2026-09-01 08:31:27",
+      "expected": {
+        "normTime": null,
+        "rejectedReason": "saved_time"
+      }
+    },
+    {
+      "id": "first-registration-blocked",
+      "raw": "최초등록일 2024-01-01 10:00:00",
+      "expected": {
+        "normTime": null,
+        "rejectedReason": "car365"
+      }
+    },
+    {
+      "id": "roadview-blocked",
+      "raw": "로드뷰 2026년 8월 촬영",
+      "expected": {
+        "normTime": null,
+        "rejectedReason": "roadview"
+      }
+    },
+    {
+      "id": "kakaomap-blocked",
+      "raw": "카카오맵 2026-09-01 08:31:27",
+      "expected": {
+        "normTime": null,
+        "rejectedReason": "roadview"
+      }
+    },
+    {
+      "id": "valid-keyword-rescues-saved-time",
+      "raw": "저장일시 2026-09-01 08:31:27 | 촬영일시 2026-09-01 08:31:27",
+      "expected": {
+        "normTime": "2026-09-01 08:31:27",
+        "rejectedReason": null
+      }
+    }
+  ],
+  "continuityCases": [
+    {
+      "id": "three-frame-plus-one-second-pass",
+      "frameTimesMs": [
+        0,
+        1000,
+        2000
+      ],
+      "ocrTimes": [
+        "2026-09-01 08:31:27",
+        "2026-09-01 08:31:28",
+        "2026-09-01 08:31:29"
+      ],
+      "expected": {
+        "accepted": true,
+        "normTime": "2026-09-01 08:31:27",
+        "deltasSec": [
+          1,
+          1
+        ]
+      }
+    },
+    {
+      "id": "three-frame-delta-2-fail",
+      "frameTimesMs": [
+        0,
+        1000,
+        2000
+      ],
+      "ocrTimes": [
+        "2026-09-01 08:31:27",
+        "2026-09-01 08:31:28",
+        "2026-09-01 08:31:30"
+      ],
+      "expected": {
+        "accepted": false,
+        "normTime": null,
+        "reason": "CONTINUITY_MISMATCH"
+      }
+    },
+    {
+      "id": "three-frame-unreadable-fail",
+      "frameTimesMs": [
+        0,
+        1000,
+        2000
+      ],
+      "ocrTimes": [
+        "2026-09-01 08:31:27",
+        null,
+        "2026-09-01 08:31:29"
+      ],
+      "expected": {
+        "accepted": false,
+        "normTime": null,
+        "reason": "CONTINUITY_UNREADABLE"
+      }
+    }
+  ]
+}

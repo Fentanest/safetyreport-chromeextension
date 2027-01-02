@@ -1,0 +1,45 @@
+{
+  "schema": 1,
+  "kind": "body-text",
+  "spec": {
+    "prefixTemplate": "[동일 일시·장소 다수 위반 차량 중 '{plate}' 차량에 대한 개별 신고입니다]",
+    "missingPlateFallbackPrefix": "[동일 일시·장소 다수 위반 차량 중 선택한 차량에 대한 개별 신고입니다]",
+    "separator": "\n",
+    "insertRule": "Insert bodyPrefix as the first line only when groupSize >= 2; groupSize 1 has bodyPrefix null."
+  },
+  "cases": [
+    {
+      "id": "single-no-prefix",
+      "groupSize": 1,
+      "plate": "12가3456",
+      "body": "신호위반 차량을 신고합니다.",
+      "expected": {
+        "bodyPrefix": null,
+        "body": "신호위반 차량을 신고합니다.",
+        "fullText": "신호위반 차량을 신고합니다."
+      }
+    },
+    {
+      "id": "multi-with-plate",
+      "groupSize": 2,
+      "plate": "12가3456",
+      "body": "신호위반 차량을 신고합니다.",
+      "expected": {
+        "bodyPrefix": "[동일 일시·장소 다수 위반 차량 중 '12가3456' 차량에 대한 개별 신고입니다]",
+        "body": "신호위반 차량을 신고합니다.",
+        "fullText": "[동일 일시·장소 다수 위반 차량 중 '12가3456' 차량에 대한 개별 신고입니다]\n신호위반 차량을 신고합니다."
+      }
+    },
+    {
+      "id": "multi-missing-plate-fallback",
+      "groupSize": 3,
+      "plate": null,
+      "body": "신호위반 차량을 신고합니다.",
+      "expected": {
+        "bodyPrefix": "[동일 일시·장소 다수 위반 차량 중 선택한 차량에 대한 개별 신고입니다]",
+        "body": "신호위반 차량을 신고합니다.",
+        "fullText": "[동일 일시·장소 다수 위반 차량 중 선택한 차량에 대한 개별 신고입니다]\n신호위반 차량을 신고합니다."
+      }
+    }
+  ]
+}

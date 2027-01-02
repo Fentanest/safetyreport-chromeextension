@@ -1,0 +1,107 @@
+{
+  "schema": 1,
+  "kind": "deadline",
+  "spec": {
+    "extensionDays": 2,
+    "deadlineLocalTime": "23:59:59",
+    "timezone": "Asia/Seoul",
+    "timezoneOffsetMin": -540,
+    "rule": "Base due date = KST violation date + 2 days. While the current date is Saturday, Sunday, or a Korean public holiday (statutory, substitute, election, temporary), move to the next day. No fixed business-day count is used.",
+    "throughExceededWarning": "HOLIDAY_DATA_THROUGH_EXCEEDED",
+    "nonKstRule": "Calendar date is always derived from the KST instant; device timezone offset must not change the due date."
+  },
+  "holidaysThrough": "2030-12-31",
+  "cases": [
+    {
+      "violationDate": "2026-09-03",
+      "baseDueDate": "2026-09-05",
+      "dueDate": "2026-09-07",
+      "extended": true,
+      "warning": null,
+      "provisional": false,
+      "id": "thu-vio-to-sat-to-mon",
+      "weekday": "Thursday"
+    },
+    {
+      "violationDate": "2026-09-04",
+      "baseDueDate": "2026-09-06",
+      "dueDate": "2026-09-07",
+      "extended": true,
+      "warning": null,
+      "provisional": false,
+      "id": "fri-to-sun-to-mon",
+      "weekday": "Friday"
+    },
+    {
+      "violationDate": "2026-09-02",
+      "baseDueDate": "2026-09-04",
+      "dueDate": "2026-09-04",
+      "extended": false,
+      "warning": null,
+      "provisional": false,
+      "id": "wed-to-fri-no-extension",
+      "weekday": "Wednesday"
+    },
+    {
+      "violationDate": "2026-09-05",
+      "baseDueDate": "2026-09-07",
+      "dueDate": "2026-09-07",
+      "extended": false,
+      "warning": null,
+      "provisional": false,
+      "id": "sat-to-mon-no-tuesday-extension",
+      "weekday": "Saturday"
+    },
+    {
+      "violationDate": "2026-10-01",
+      "baseDueDate": "2026-10-03",
+      "dueDate": "2026-10-06",
+      "extended": true,
+      "warning": null,
+      "provisional": false,
+      "id": "weekend-substitute-chain",
+      "weekday": "Thursday"
+    },
+    {
+      "violationDate": "2028-09-30",
+      "baseDueDate": "2028-10-02",
+      "dueDate": "2028-10-06",
+      "extended": true,
+      "warning": null,
+      "provisional": false,
+      "id": "chuseok-substitute-chain",
+      "weekday": "Saturday"
+    },
+    {
+      "violationDate": "2026-12-24",
+      "baseDueDate": "2026-12-26",
+      "dueDate": "2026-12-28",
+      "extended": true,
+      "warning": null,
+      "provisional": false,
+      "id": "christmas-weekend-chain",
+      "weekday": "Thursday"
+    },
+    {
+      "violationDate": "2030-12-31",
+      "baseDueDate": "2031-01-02",
+      "dueDate": "2031-01-02",
+      "extended": false,
+      "warning": "HOLIDAY_DATA_THROUGH_EXCEEDED",
+      "provisional": true,
+      "id": "through-exceeded-warning",
+      "weekday": "Tuesday"
+    }
+  ],
+  "nonKstInvarianceCases": [
+    {
+      "id": "utc-device-kst-date-shift",
+      "instantUtc": "2026-08-31T15:30:00Z",
+      "deviceTimezoneOffsetMin": 0,
+      "expectedViolationDateDeviceLocal": "2026-08-31",
+      "expectedViolationDateKst": "2026-09-01",
+      "expectedDueDate": "2026-09-03",
+      "expectedExtended": false
+    }
+  ]
+}
