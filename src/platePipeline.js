@@ -151,6 +151,50 @@ export function detectCollagePanels(rgba, width, height) {
       }
     }
     if (bestK > 1) {
+      const singlePanel = [{ x: 0, y: 0, width, height }];
+      if (!rgba || rgba.length < width * height * 4) return singlePanel;
+      const smallW = 320;
+      const panelSmallH = 90;
+      const smallH = bestK * panelSmallH;
+      const small = resizeRgbaBilinear(rgba, width, height, smallW, smallH);
+      const rowDiff = y => {
+        let sum = 0;
+        for (let x = 0; x < smallW; x++) {
+          const cur = (y * smallW + x) * 4;
+          const prev = ((y - 1) * smallW + x) * 4;
+          for (let c = 0; c < 3; c++) sum += Math.abs(small[cur + c] - small[prev + c]);
+        }
+        return sum / (smallW * 3);
+      };
+      const rowHorizDiff = y => {
+        let sum = 0;
+        for (let x = 1; x < smallW; x++) {
+          const cur = (y * smallW + x) * 4;
+          const prev = (y * smallW + x - 1) * 4;
+          for (let c = 0; c < 3; c++) sum += Math.abs(small[cur + c] - small[prev + c]);
+        }
+        return sum / ((smallW - 1) * 3);
+      };
+      let allSeamsPass = true;
+      for (let i = 1; i < bestK; i++) {
+        const seamY = i * panelSmallH;
+        let hBgSum = 0;
+        for (let y = seamY - 15; y <= seamY - 6; y++) hBgSum += rowDiff(y);
+        for (let y = seamY + 6; y <= seamY + 15; y++) hBgSum += rowDiff(y);
+        const hBg = hBgSum / 20;
+        const threshold = Math.max(18.0, hBg * 2.2);
+        const hSeam = rowDiff(seamY);
+        const hasDirectEdge = hSeam > threshold;
+        const hasDividerBand = rowHorizDiff(seamY - 1) < 3.0
+          && rowHorizDiff(seamY) < 3.0
+          && Math.max(rowDiff(seamY - 1), rowDiff(seamY - 2), rowDiff(seamY - 3)) > threshold
+          && Math.max(rowDiff(seamY + 1), rowDiff(seamY + 2), rowDiff(seamY + 3)) > threshold;
+        if (!hasDirectEdge && !hasDividerBand) {
+          allSeamsPass = false;
+          break;
+        }
+      }
+      if (!allSeamsPass) return singlePanel;
       const step = height / bestK;
       const panels = [];
       for (let i = 0; i < bestK; i++) {
@@ -454,6 +498,13 @@ export async function detectPlatesInBitmap(bitmap, options = {}) {
       if (secondPass === null) return { detections: [], usedSecondPass, roi: null, panelCount: panels.length };
       allDetections.push(...secondPass);
     }
+  }
+  if (panels.length > 1) {
+    if (shouldAbort()) return { detections: [], usedSecondPass, roi: null, panelCount: panels.length };
+    const fullPanel = { x: 0, y: 0, width: bitmap.width, height: bitmap.height };
+    const fullPass = await runPass(fullRgba, fullPanel, DET_INPUT_SIZE);
+    if (fullPass === null) return { detections: [], usedSecondPass, roi: null, panelCount: panels.length };
+    allDetections.push(...fullPass);
   }
   return {
     detections: nmsDetections(allDetections, DET_IOU_TH, DET_MAX_DETECTIONS),

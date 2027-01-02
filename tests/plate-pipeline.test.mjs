@@ -475,23 +475,116 @@ function smoothRgba(width, height) {
   return out;
 }
 
-test('detectCollagePanels: 세로 2·3·4단과 2×2 격자 분할, 단색·부드러운 이미지는 단일 패널', () => {
+// 세로 콜라주 합성: 단마다 색을 달리해 뚜렷한 경계선을 만들고, dividerHalf>0이면 단색 구분선 밴드를 넣는다.
+// seams로 실제 경계선 위치를 고르면 일부 경계선만 있는 경우도 만들 수 있다.
+function verticalCollageRgba(width, height, count, { dividerHalf = 0, seams = null } = {}) {
+  const activeSeams = seams ?? Array.from({ length: count - 1 }, (_, i) => i + 1);
+  const bounds = activeSeams.map(i => Math.round(i * height / count));
+  const colors = [[40, 70, 190], [210, 65, 45], [35, 175, 85], [190, 150, 35], [110, 50, 180]];
+  const texR = new Float32Array(width);
+  const texG = new Float32Array(width);
+  const texB = new Float32Array(width);
+  for (let x = 0; x < width; x++) {
+    texR[x] = 6 * Math.sin(x / 53);
+    texG[x] = 6 * Math.cos(x / 61);
+    texB[x] = 4 * Math.sin(x / 47);
+  }
+  const out = new Uint8ClampedArray(width * height * 4);
+  for (let y = 0; y < height; y++) {
+    let panel = 0;
+    for (const by of bounds) if (y >= by) panel++;
+    const base = colors[panel % colors.length];
+    const lastBound = bounds[panel - 1] ?? 0;
+    const shade = 0.04 * (y - lastBound);
+    const isBand = dividerHalf > 0 && bounds.some(by => Math.abs(y - by) <= dividerHalf);
+    for (let x = 0; x < width; x++) {
+      const at = (y * width + x) * 4;
+      if (isBand) {
+        out[at] = 250;
+        out[at + 1] = 250;
+        out[at + 2] = 250;
+      } else {
+        out[at] = Math.round(base[0] + shade + texR[x]);
+        out[at + 1] = Math.round(base[1] + shade + texG[x]);
+        out[at + 2] = Math.round(base[2] + shade + texB[x]);
+      }
+      out[at + 3] = 255;
+    }
+  }
+  return out;
+}
+
+// 콜라주가 아닌 일반 세로 사진: 급격한 경계선 없이 완만한 그라데이션과 부드러운 텍스처만 있다.
+function naturalPortraitRgba(width, height) {
+  const texR = new Float32Array(width);
+  const texG = new Float32Array(width);
+  const texB = new Float32Array(width);
+  for (let x = 0; x < width; x++) {
+    texR[x] = 6 * Math.sin(x / 60);
+    texG[x] = 6 * Math.cos(x / 73);
+    texB[x] = 4 * Math.sin(x / 50);
+  }
+  const out = new Uint8ClampedArray(width * height * 4);
+  for (let y = 0; y < height; y++) {
+    const t = y / height;
+    for (let x = 0; x < width; x++) {
+      const at = (y * width + x) * 4;
+      out[at] = Math.round(75 + 85 * t + texR[x]);
+      out[at + 1] = Math.round(110 + 55 * t + texG[x]);
+      out[at + 2] = Math.round(150 + 35 * t + texB[x]);
+      out[at + 3] = 255;
+    }
+  }
+  return out;
+}
+
+function makeEmptyDetForInput(inputWidth, inputHeight) {
+  return makeDetOutput([], { inputWidth, inputHeight });
+}
+
+function emptyDetForRgba(rgba, width, height, maxSide) {
+  const meta = buildDynamicDetInputFromRgba(rgba, width, height, maxSide);
+  return makeEmptyDetForInput(meta.inputWidth, meta.inputHeight);
+}
+
+test('detectCollagePanels: 세로 2·3·4단 경계선 검사·단색 구분선, 2×2 격자, 일반 세로 사진은 단일 패널', () => {
   assert.equal(DET_MULTISCALE_MAX_SIDE, 1280);
   assert.equal(DET_MULTISCALE_MIN_PANEL_SIDE, 1000);
   assert.deepEqual(detectCollagePanels(null, 0, 100), []);
   assert.deepEqual(detectCollagePanels(null, 100, -1), []);
 
-  const v2 = detectCollagePanels(null, 1280, 1440);
-  assert.deepEqual(v2, [
-    { x: 0, y: 0, width: 1280, height: 720 },
-    { x: 0, y: 720, width: 1280, height: 720 },
-  ]);
-  const v3 = detectCollagePanels(null, 1280, 2160);
-  assert.deepEqual(v3.map(p => p.y), [0, 720, 1440]);
-  assert.ok(v3.every(p => p.x === 0 && p.width === 1280 && p.height === 720));
-  const v4 = detectCollagePanels(null, 1280, 2880);
-  assert.deepEqual(v4.map(p => p.y), [0, 720, 1440, 2160]);
-  assert.ok(v4.every(p => p.x === 0 && p.width === 1280 && p.height === 720));
+  const single1280x1440 = [{ x: 0, y: 0, width: 1280, height: 1440 }];
+  assert.deepEqual(detectCollagePanels(null, 1280, 1440), single1280x1440, 'rgba가 없으면 단일 패널');
+  assert.deepEqual(detectCollagePanels(new Uint8ClampedArray(16), 1280, 1440), single1280x1440, 'rgba가 짧으면 단일 패널');
+
+  for (const dividerHalf of [0, 16]) {
+    const v2 = detectCollagePanels(verticalCollageRgba(1280, 1440, 2, { dividerHalf }), 1280, 1440);
+    assert.deepEqual(v2, [
+      { x: 0, y: 0, width: 1280, height: 720 },
+      { x: 0, y: 720, width: 1280, height: 720 },
+    ]);
+    const v3 = detectCollagePanels(verticalCollageRgba(1280, 2160, 3, { dividerHalf }), 1280, 2160);
+    assert.deepEqual(v3.map(p => p.y), [0, 720, 1440]);
+    assert.ok(v3.every(p => p.x === 0 && p.width === 1280 && p.height === 720));
+    const v4 = detectCollagePanels(verticalCollageRgba(1280, 2880, 4, { dividerHalf }), 1280, 2880);
+    assert.deepEqual(v4.map(p => p.y), [0, 720, 1440, 2160]);
+    assert.ok(v4.every(p => p.x === 0 && p.width === 1280 && p.height === 720));
+  }
+
+  assert.deepEqual(
+    detectCollagePanels(verticalCollageRgba(1280, 2160, 3, { seams: [1] }), 1280, 2160),
+    [{ x: 0, y: 0, width: 1280, height: 2160 }],
+    '내부 경계선 2개 중 1개만 있으면 분할하지 않는다',
+  );
+
+  for (const [width, height] of [[1080, 1440], [3024, 4032], [1080, 1920]]) {
+    const rgba = naturalPortraitRgba(width, height);
+    assert.deepEqual(
+      detectCollagePanels(rgba, width, height),
+      [{ x: 0, y: 0, width, height }],
+      `${width}×${height} 일반 세로 사진은 분할하지 않는다`,
+    );
+  }
 
   assert.deepEqual(detectCollagePanels(quadrantRgba(1920, 1080), 1920, 1080), [
     { x: 0, y: 0, width: 960, height: 540 },
@@ -584,28 +677,36 @@ test('decodePlateDetections: 비정사각 1280×736 우하단 귀퉁이 복원 +
   assert.ok(Math.abs(square[0].right - 116) < 1e-3);
 });
 
-test('detectPlatesInBitmap: 2단 콜라주 패널별 640+1280 탐지, 1280 전용 귀퉁이 좌표 시프트·병합', async () => {
+test('detectPlatesInBitmap: 2단 콜라주 패널별 640+1280 + 전체 화면 640 병행, 1280 전용 귀퉁이 좌표 시프트·병합', async () => {
+  const width = 1280;
+  const height = 1440;
+  const rgba = verticalCollageRgba(width, height, 2);
+  const bitmap = makeFakeBitmap(width, height, rgba);
   const pass640 = { inputWidth: 640, inputHeight: 384 };
   const pass1280 = { inputWidth: 1280, inputHeight: 736 };
+  const full640 = { inputWidth: 576, inputHeight: 640 };
   const nearLeft = makeDetOutput([{
     stride: 8, gx: 12, gy: 12, cx: 100, cy: 100, w: 40, h: 12,
   }], pass640);
   const corner = makeDetOutput([{
     stride: 8, gx: 149, gy: 85, cx: 1200, cy: 680, w: 80, h: 24,
   }], pass1280);
+  const empty1280 = makeEmptyDetForInput(pass1280.inputWidth, pass1280.inputHeight);
+  const emptyFull = makeEmptyDetForInput(full640.inputWidth, full640.inputHeight);
   const mock = makeMockOrt({
-    detResponses: [nearLeft, makeDetOutput([], pass1280), nearLeft, corner],
+    detResponses: [nearLeft, empty1280, nearLeft, corner, emptyFull],
   });
-  const result = await detectPlatesInBitmap(makeFakeBitmap(1280, 1440), {
+  const result = await detectPlatesInBitmap(bitmap, {
     ortRuntime: makeTestRuntime(mock),
     readBitmapRgba: readFakeBitmapRgba,
   });
-  assert.equal(mock.calls.detRuns.length, 4);
+  assert.equal(mock.calls.detRuns.length, 5);
   assert.deepEqual(mock.calls.detRuns.map(t => t.dims), [
     [1, 3, 384, 640],
     [1, 3, 736, 1280],
     [1, 3, 384, 640],
     [1, 3, 736, 1280],
+    [1, 3, 640, 576],
   ]);
   assert.equal(result.usedSecondPass, true);
   assert.equal(result.roi, null);
@@ -628,7 +729,51 @@ test('detectPlatesInBitmap: 2단 콜라주 패널별 640+1280 탐지, 1280 전�
   assert.ok(Math.abs(nearLeftBottom.left - 160) < 1e-3 && Math.abs(nearLeftBottom.top - 908) < 1e-3);
 });
 
-test('detectPlatesInBitmap: 2×2 격자 4패널은 장변 1000 미만이면 640 1패스만 실행', async () => {
+test('detectPlatesInBitmap: 2단 콜라주 경계선(y=720)에 걸친 번호판은 전체 화면 640 패스로 온전히 검출·NMS 병합', async () => {
+  const width = 1280;
+  const height = 1440;
+  const rgba = verticalCollageRgba(width, height, 2);
+  const bitmap = makeFakeBitmap(width, height, rgba);
+  const panel640 = { inputWidth: 640, inputHeight: 384 };
+  const panel1280 = { inputWidth: 1280, inputHeight: 736 };
+  const full640 = { inputWidth: 576, inputHeight: 640 };
+  const panelPlate = makeDetOutput([{
+    stride: 8, gx: 12, gy: 12, cx: 90, cy: 97, w: 20, h: 6,
+  }], panel640);
+  const empty1280 = makeEmptyDetForInput(panel1280.inputWidth, panel1280.inputHeight);
+  // 전체 화면 640 좌표는 scale = 640/1440 = 4/9.
+  const fullPass = makeDetOutput([
+    // 패널 패스와 같은 번호판 A(원본 160,188)-(200,200) -> NMS로 1건 병합
+    { stride: 8, gx: 0, gy: 0, cx: 80, cy: 86.2222, w: 17.7778, h: 5.3333 },
+    // 패널 패스가 놓친 경계선 걸친 번호판 C(원본 460,700)-(560,740)
+    { stride: 8, gx: 1, gy: 0, cx: 226.6667, cy: 320, w: 44.4444, h: 17.7778 },
+    // 패널 패스와 같은 번호판 B(원본 160,908)-(200,920) -> NMS로 1건 병합
+    { stride: 8, gx: 2, gy: 0, cx: 80, cy: 406.2222, w: 17.7778, h: 5.3333 },
+  ], full640);
+  const mock = makeMockOrt({
+    detResponses: [panelPlate, empty1280, panelPlate, empty1280, fullPass],
+  });
+  const result = await detectPlatesInBitmap(bitmap, {
+    ortRuntime: makeTestRuntime(mock),
+    readBitmapRgba: readFakeBitmapRgba,
+  });
+  assert.equal(mock.calls.detRuns.length, 5);
+  assert.equal(result.panelCount, 2);
+  assert.equal(result.detections.length, 3, '패널·전체 화면 중복 2건은 NMS로 병합되고 경계선 번호판 1건이 추가된다');
+  const straddling = result.detections.filter(d => d.top < 720 && d.bottom > 720);
+  assert.equal(straddling.length, 1, '경계선에 걸친 번호판이 온전히 검출된다');
+  assert.ok(Math.abs(straddling[0].left - 460) < 1e-2);
+  assert.ok(Math.abs(straddling[0].top - 700) < 1e-2);
+  assert.ok(Math.abs(straddling[0].right - 560) < 1e-2);
+  assert.ok(Math.abs(straddling[0].bottom - 740) < 1e-2);
+  assert.deepEqual(
+    result.detections.filter(d => d.left < 300).map(d => Math.round(d.top)),
+    [188, 908],
+    '패널과 전체 화면에서 중복 검출된 번호판은 각각 1건으로 병합된다',
+  );
+});
+
+test('detectPlatesInBitmap: 2×2 격자 4패널은 장변 1000 미만이면 패널 640 + 전체 화면 640 1패스씩 실행', async () => {
   const width = 1920;
   const height = 1080;
   const rgba = quadrantRgba(width, height);
@@ -637,12 +782,13 @@ test('detectPlatesInBitmap: 2×2 격자 4패널은 장변 1000 미만이면 640 
   const plate = makeDetOutput([{
     stride: 8, gx: 12, gy: 12, cx: 100, cy: 100, w: 40, h: 12,
   }], pass640);
-  const mock = makeMockOrt({ detResponses: [plate, plate, plate, plate] });
+  const empty640 = makeEmptyDetForInput(pass640.inputWidth, pass640.inputHeight);
+  const mock = makeMockOrt({ detResponses: [plate, plate, plate, plate, empty640] });
   const result = await detectPlatesInBitmap(bitmap, {
     ortRuntime: makeTestRuntime(mock),
     readBitmapRgba: readFakeBitmapRgba,
   });
-  assert.equal(mock.calls.detRuns.length, 4);
+  assert.equal(mock.calls.detRuns.length, 5);
   assert.ok(mock.calls.detRuns.every(t => t.dims[2] === 384 && t.dims[3] === 640));
   assert.equal(result.usedSecondPass, false);
   assert.equal(result.roi, null);
@@ -653,14 +799,39 @@ test('detectPlatesInBitmap: 2×2 격자 4패널은 장변 1000 미만이면 640 
   ]);
 });
 
-test('detectPlatesInBitmap: 시작·세션 생성 직후·패널/패스 사이 shouldAbort 즉시 중단', async () => {
-  const bitmap = makeFakeBitmap(1280, 1440);
+test('detectPlatesInBitmap: 일반 세로 사진은 분할 없이 640+1280 2패스만 실행', async () => {
+  for (const [width, height] of [[1080, 1440], [3024, 4032], [1080, 1920]]) {
+    const rgba = naturalPortraitRgba(width, height);
+    const bitmap = makeFakeBitmap(width, height, rgba);
+    const mock = makeMockOrt({
+      detResponses: [
+        emptyDetForRgba(rgba, width, height, DET_INPUT_SIZE),
+        emptyDetForRgba(rgba, width, height, DET_MULTISCALE_MAX_SIDE),
+      ],
+    });
+    const result = await detectPlatesInBitmap(bitmap, {
+      ortRuntime: makeTestRuntime(mock),
+      readBitmapRgba: readFakeBitmapRgba,
+    });
+    assert.equal(result.panelCount, 1, `${width}×${height} 일반 세로 사진은 1패널`);
+    assert.equal(mock.calls.detRuns.length, 2, `${width}×${height} 640+1280 2패스`);
+    assert.equal(result.usedSecondPass, true);
+    assert.deepEqual(result.detections, []);
+  }
+});
+
+test('detectPlatesInBitmap: 시작·세션 생성 직후·패널/패스 사이·전체 화면 패스 직전 shouldAbort 즉시 중단', async () => {
+  const rgba = verticalCollageRgba(1280, 1440, 2);
+  const bitmap = makeFakeBitmap(1280, 1440, rgba);
   const pass640 = { inputWidth: 640, inputHeight: 384 };
   const pass1280 = { inputWidth: 1280, inputHeight: 736 };
-  const empty640 = makeDetOutput([], pass640);
-  const empty1280 = makeDetOutput([], pass1280);
+  const full640 = { inputWidth: 576, inputHeight: 640 };
+  const empty640 = makeEmptyDetForInput(pass640.inputWidth, pass640.inputHeight);
+  const empty1280 = makeEmptyDetForInput(pass1280.inputWidth, pass1280.inputHeight);
+  const emptyFull = makeEmptyDetForInput(full640.inputWidth, full640.inputHeight);
+  const responses = [empty640, empty1280, empty640, empty1280, emptyFull];
 
-  const startMock = makeMockOrt({ detResponses: [empty640, empty1280, empty640, empty1280] });
+  const startMock = makeMockOrt({ detResponses: [...responses] });
   assert.deepEqual(await detectPlatesInBitmap(bitmap, {
     ortRuntime: makeTestRuntime(startMock),
     readBitmapRgba: readFakeBitmapRgba,
@@ -670,7 +841,7 @@ test('detectPlatesInBitmap: 시작·세션 생성 직후·패널/패스 사이 s
 
   let aborted = false;
   const sessionMock = makeMockOrt({
-    detResponses: [empty640, empty1280, empty640, empty1280],
+    detResponses: [...responses],
     onSessionCreate: () => { aborted = true; },
   });
   const afterSession = await detectPlatesInBitmap(bitmap, {
@@ -681,7 +852,7 @@ test('detectPlatesInBitmap: 시작·세션 생성 직후·패널/패스 사이 s
   assert.deepEqual(afterSession, { detections: [], usedSecondPass: false, roi: null, panelCount: 0 });
   assert.equal(sessionMock.calls.detRuns.length, 0);
 
-  const passMock = makeMockOrt({ detResponses: [empty640, empty1280, empty640, empty1280] });
+  const passMock = makeMockOrt({ detResponses: [...responses] });
   const afterPass = await detectPlatesInBitmap(bitmap, {
     ortRuntime: makeTestRuntime(passMock),
     readBitmapRgba: readFakeBitmapRgba,
@@ -690,7 +861,7 @@ test('detectPlatesInBitmap: 시작·세션 생성 직후·패널/패스 사이 s
   assert.deepEqual(afterPass, { detections: [], usedSecondPass: false, roi: null, panelCount: 2 });
   assert.equal(passMock.calls.detRuns.length, 1);
 
-  const panelMock = makeMockOrt({ detResponses: [empty640, empty1280, empty640, empty1280] });
+  const panelMock = makeMockOrt({ detResponses: [...responses] });
   const afterPanel = await detectPlatesInBitmap(bitmap, {
     ortRuntime: makeTestRuntime(panelMock),
     readBitmapRgba: readFakeBitmapRgba,
@@ -698,6 +869,24 @@ test('detectPlatesInBitmap: 시작·세션 생성 직후·패널/패스 사이 s
   });
   assert.deepEqual(afterPanel, { detections: [], usedSecondPass: true, roi: null, panelCount: 2 });
   assert.equal(panelMock.calls.detRuns.length, 3);
+
+  const beforeFullMock = makeMockOrt({ detResponses: [...responses] });
+  const beforeFull = await detectPlatesInBitmap(bitmap, {
+    ortRuntime: makeTestRuntime(beforeFullMock),
+    readBitmapRgba: readFakeBitmapRgba,
+    shouldAbort: () => beforeFullMock.calls.detRuns.length >= 4,
+  });
+  assert.deepEqual(beforeFull, { detections: [], usedSecondPass: true, roi: null, panelCount: 2 });
+  assert.equal(beforeFullMock.calls.detRuns.length, 4, '전체 화면 패스 직전에 중단한다');
+
+  const duringFullMock = makeMockOrt({ detResponses: [...responses] });
+  const duringFull = await detectPlatesInBitmap(bitmap, {
+    ortRuntime: makeTestRuntime(duringFullMock),
+    readBitmapRgba: readFakeBitmapRgba,
+    shouldAbort: () => duringFullMock.calls.detRuns.length >= 5,
+  });
+  assert.deepEqual(duringFull, { detections: [], usedSecondPass: true, roi: null, panelCount: 2 });
+  assert.equal(duringFullMock.calls.detRuns.length, 5);
 });
 
 test('4-corner 1.07 확장 + 호모그래피 원근 보정(반시계 정규화) + 퇴화 사각형 bbox 폴백', () => {
