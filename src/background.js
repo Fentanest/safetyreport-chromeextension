@@ -808,6 +808,44 @@ function getDirectReportStore() {
   return drStorePromise;
 }
 
+function sanitizeRelaySaveShotGroupResult(raw) {
+  const sourceShots = Array.isArray(raw)
+    ? raw
+    : (raw && typeof raw === 'object' && Array.isArray(raw.shots) ? raw.shots : []);
+  const existingSkipped = !Array.isArray(raw) && raw && typeof raw === 'object' && Array.isArray(raw.skippedShotIds)
+    ? raw.skippedShotIds
+    : [];
+  const queuedShots = [];
+  const skippedShotIds = [];
+  const seenSkipped = new Set();
+  const addSkipped = id => {
+    if (typeof id !== 'string' || !id || seenSkipped.has(id)) return;
+    seenSkipped.add(id);
+    skippedShotIds.push(id);
+  };
+  for (const id of existingSkipped) addSkipped(id);
+  for (const item of sourceShots) {
+    if (!item || typeof item !== 'object') continue;
+    if (item.state === 'queued') {
+      const copy = { ...item };
+      if (Array.isArray(item.attachments)) {
+        copy.attachments = item.attachments.map(att => (att && typeof att === 'object' ? { ...att } : att));
+      }
+      if (copy.sttemntNo !== undefined && copy.sttemntNo !== null) {
+        copy.sttemntNo = null;
+      }
+      queuedShots.push(copy);
+    } else {
+      addSkipped(item.shotId);
+    }
+  }
+  return {
+    shots: queuedShots,
+    savedCount: queuedShots.length,
+    skippedShotIds,
+  };
+}
+
 async function handleDrStoreRpc(message, role) {
   const method = message.method;
   if (role === 'relay') {
@@ -821,7 +859,11 @@ async function handleDrStoreRpc(message, role) {
   const args = Array.isArray(message.args)
     ? message.args
     : (message.params === undefined ? [] : [message.params]);
-  return store[method](...args);
+  const result = await store[method](...args);
+  if (role === 'relay' && method === 'saveShotGroup') {
+    return sanitizeRelaySaveShotGroupResult(result);
+  }
+  return result;
 }
 
 function decodeBase64(base64) {

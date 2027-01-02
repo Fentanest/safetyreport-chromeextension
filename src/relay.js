@@ -14,6 +14,93 @@ export const RELAY_ALLOWED_STORE_METHODS = Object.freeze(new Set([
   'reorderQueuedShots',
 ]));
 
+export const RELAY_ERROR_CODES = Object.freeze(new Set([
+  'FORBIDDEN_METHOD',
+  'FORBIDDEN_ORIGIN',
+  'INVALID_PAYLOAD',
+  'INVALID_MIME',
+  'SIZE_LIMIT_EXCEEDED',
+  'STORE_QUOTA_EXCEEDED',
+  'BLOB_ALREADY_READY',
+  'BLOB_NOT_FOUND',
+  'BLOB_INCOMPLETE',
+  'SHOT_LOCKED',
+  'SHOT_NOT_FOUND',
+  'INFER_UNAVAILABLE',
+  'INFER_CANCELLED',
+  'INFER_FAILED',
+  'UNKNOWN_MESSAGE',
+  'INTERNAL_ERROR',
+]));
+
+const RELAY_ERROR_CODE_MAP = Object.freeze(Object.assign(Object.create(null), {
+  SHOT_NOT_QUEUED: 'SHOT_LOCKED',
+  INVALID_ARGUMENT: 'INVALID_PAYLOAD',
+  INVALID_SHOT: 'INVALID_PAYLOAD',
+  INVALID_BLOB: 'INVALID_PAYLOAD',
+  INVALID_ATTACHMENT: 'INVALID_PAYLOAD',
+  INVALID_JOURNAL: 'INVALID_PAYLOAD',
+  INVALID_LEASE: 'INVALID_PAYLOAD',
+  INVALID_QUERY: 'INVALID_PAYLOAD',
+  UNSUPPORTED_MEDIA_TYPE: 'INVALID_MIME',
+  UNSUPPORTED_MIME_TYPE: 'INVALID_MIME',
+  PAYLOAD_TOO_LARGE: 'SIZE_LIMIT_EXCEEDED',
+  BLOB_SIZE_EXCEEDED: 'SIZE_LIMIT_EXCEEDED',
+  SHOT_TOTAL_SIZE_EXCEEDED: 'SIZE_LIMIT_EXCEEDED',
+  STORAGE_QUOTA_EXCEEDED: 'STORE_QUOTA_EXCEEDED',
+  STORE_TOTAL_SIZE_EXCEEDED: 'STORE_QUOTA_EXCEEDED',
+  BLOB_NOT_READY: 'BLOB_INCOMPLETE',
+  MISSING_CHUNK: 'BLOB_INCOMPLETE',
+  CHUNK_SIZE_MISMATCH: 'BLOB_INCOMPLETE',
+  SHA256_MISMATCH: 'BLOB_INCOMPLETE',
+  FORBIDDEN: 'FORBIDDEN_METHOD',
+  INFER_FRAME_UNAVAILABLE: 'INFER_UNAVAILABLE',
+}));
+
+export function mapRelayErrorCode(rawCode) {
+  if (typeof rawCode !== 'string' || !rawCode) return 'INTERNAL_ERROR';
+  if (RELAY_ERROR_CODES.has(rawCode)) return rawCode;
+  return RELAY_ERROR_CODE_MAP[rawCode] || 'INTERNAL_ERROR';
+}
+
+export function sanitizeSaveShotGroupWireResult(raw) {
+  const sourceShots = Array.isArray(raw)
+    ? raw
+    : (raw && typeof raw === 'object' && Array.isArray(raw.shots) ? raw.shots : []);
+  const existingSkipped = !Array.isArray(raw) && raw && typeof raw === 'object' && Array.isArray(raw.skippedShotIds)
+    ? raw.skippedShotIds
+    : [];
+  const queuedShots = [];
+  const skippedShotIds = [];
+  const seenSkipped = new Set();
+  const addSkipped = id => {
+    if (typeof id !== 'string' || !id || seenSkipped.has(id)) return;
+    seenSkipped.add(id);
+    skippedShotIds.push(id);
+  };
+  for (const id of existingSkipped) addSkipped(id);
+  for (const item of sourceShots) {
+    if (!item || typeof item !== 'object') continue;
+    if (item.state === 'queued') {
+      const copy = { ...item };
+      if (Array.isArray(item.attachments)) {
+        copy.attachments = item.attachments.map(att => (att && typeof att === 'object' ? { ...att } : att));
+      }
+      if (copy.sttemntNo !== undefined && copy.sttemntNo !== null) {
+        copy.sttemntNo = null;
+      }
+      queuedShots.push(copy);
+    } else {
+      addSkipped(item.shotId);
+    }
+  }
+  return {
+    shots: queuedShots,
+    savedCount: queuedShots.length,
+    skippedShotIds,
+  };
+}
+
 const FORBIDDEN_RELAY_TYPES = Object.freeze(new Set([
   'SR_DR_LEASE_ACQUIRE',
   'SR_DR_LEASE_RELEASE',
@@ -249,8 +336,14 @@ function initRelay() {
   };
 
   const postError = (origin, type, requestId, error) => {
-    const code = error?.code || error?.message || 'REQUEST_FAILED';
-    postToParent(origin, { type: `${type}_RESULT`, requestId, ok: false, error: code, errorCode: code });
+    const rawCode = error?.code || error?.message || 'REQUEST_FAILED';
+    postToParent(origin, {
+      type: `${type}_RESULT`,
+      requestId,
+      ok: false,
+      error: rawCode,
+      errorCode: mapRelayErrorCode(rawCode),
+    });
   };
 
   const removeInferRoute = record => {
@@ -603,7 +696,10 @@ function initRelay() {
           throw forbiddenMethodError();
         }
         const params = Array.isArray(data.args) ? data.args : data.params;
-        const result = await storeRpc(data.method, params);
+        const rawResult = await storeRpc(data.method, params);
+        const result = data.method === 'saveShotGroup'
+          ? sanitizeSaveShotGroupWireResult(rawResult)
+          : rawResult;
         postSuccess(origin, type, requestId, result);
         return;
       }

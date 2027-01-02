@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, readdirSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import { cp, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -419,6 +419,8 @@ test('relay.html isolates studio/local origins, blocks portal relay access, enfo
     });
     assert.deepEqual(synthetic, ['origin-dispatched', 'source-dispatched']);
 
+    const relaySchema = loadRelayMessageSchema();
+
     const forbiddenOutcomes = await studio.evaluate(async () => {
       const checks = [
         { label: 'listShots', msg: { type: 'SR_DR_STORE_RPC', method: 'listShots', params: {} } },
@@ -436,16 +438,19 @@ test('relay.html isolates studio/local origins, blocks portal relay access, enfo
       const results = [];
       for (const item of checks) {
         const raw = await window.__relayRequestRaw(item.msg);
-        results.push({ label: item.label, ok: raw.ok, error: raw.error, errorCode: raw.errorCode });
+        results.push({ label: item.label, raw });
       }
       return results;
     });
     for (const item of forbiddenOutcomes) {
       assert.deepEqual(
-        { ok: item.ok, error: item.error, errorCode: item.errorCode },
+        { ok: item.raw.ok, error: item.raw.error, errorCode: item.raw.errorCode },
         { ok: false, error: 'FORBIDDEN_METHOD', errorCode: 'FORBIDDEN_METHOD' },
         item.label,
       );
+      if (item.raw.type === 'SR_DR_STORE_RPC_RESULT') {
+        assertValidStoreRpcResultEnvelope(relaySchema, item.raw, `forbidden ${item.label}`);
+      }
     }
 
     // Studio duplicate plate query, abortBlobWrite, OPEN_PORTAL_TAB, 9.5 MiB chunk write, saveShotGroup, reorderQueuedShots, deleteQueuedShot.
@@ -542,7 +547,7 @@ test('relay.html isolates studio/local origins, blocks portal relay access, enfo
         blobId: meta.blobId,
         sha256,
       });
-      const shots = await window.__relayRequest({
+      const saveShotGroupEnvelope = await window.__relayRequestRaw({
         type: 'SR_DR_STORE_RPC',
         method: 'saveShotGroup',
         params: {
@@ -588,13 +593,23 @@ test('relay.html isolates studio/local origins, blocks portal relay access, enfo
           ],
         },
       });
-      const reordered = await window.__relayRequest({
+      const reorderRpcEnvelope = await window.__relayRequestRaw({
+        type: 'SR_DR_STORE_RPC',
+        method: 'reorderQueuedShots',
+        params: {
+          shotIds: ['browser-shot-2', 'browser-shot-1'],
+        },
+      });
+      const reorderedDirect = await window.__relayRequest({
         type: 'SR_DR_REORDER_QUEUED_SHOTS',
         shotIds: ['browser-shot-2', 'browser-shot-1'],
       });
-      const deletedQueued = await window.__relayRequest({
-        type: 'SR_DR_DELETE_QUEUED_SHOT',
-        shotId: 'browser-shot-del',
+      const deleteRpcEnvelope = await window.__relayRequestRaw({
+        type: 'SR_DR_STORE_RPC',
+        method: 'deleteQueuedShot',
+        params: {
+          shotId: 'browser-shot-del',
+        },
       });
       return {
         aborted,
@@ -604,9 +619,10 @@ test('relay.html isolates studio/local origins, blocks portal relay access, enfo
         blobId: meta.blobId,
         chunkSizes,
         committed,
-        shots: shots.map(shot => ({ shotId: shot.shotId, state: shot.state, plate: shot.plate })),
-        reordered,
-        deletedQueued: { shotId: deletedQueued.shotId, state: deletedQueued.state, refsReleased: deletedQueued.refsReleased },
+        saveShotGroupEnvelope,
+        reorderRpcEnvelope,
+        reorderedDirect,
+        deleteRpcEnvelope,
       };
     }, TOTAL_BYTES);
 
@@ -616,15 +632,40 @@ test('relay.html isolates studio/local origins, blocks portal relay access, enfo
     assert.equal(studioResult.committed.totalBytes, TOTAL_BYTES);
     assert.equal(studioResult.committed.refCount, 0);
     assert.equal(studioResult.committed.sha256, studioResult.sha256);
-    assert.deepEqual(studioResult.reordered, {
+
+    // Case 1: SR_DR_STORE_RPC saveShotGroup (initial queued load) conforms to SR_DR_STORE_RPC_RESULT.
+    assertValidStoreRpcResultEnvelope(relaySchema, studioResult.saveShotGroupEnvelope, 'case 1: saveShotGroup initial');
+    assert.equal(studioResult.saveShotGroupEnvelope.ok, true);
+    assert.equal(studioResult.saveShotGroupEnvelope.data.savedCount, 3);
+    assert.deepEqual(studioResult.saveShotGroupEnvelope.data.skippedShotIds, []);
+    assert.deepEqual(
+      studioResult.saveShotGroupEnvelope.data.shots.map(shot => ({ shotId: shot.shotId, state: shot.state, plate: shot.plate })),
+      [
+        { shotId: 'browser-shot-1', state: 'queued', plate: '12가3456' },
+        { shotId: 'browser-shot-2', state: 'queued', plate: '34나5678' },
+        { shotId: 'browser-shot-del', state: 'queued', plate: '56다7890' },
+      ],
+    );
+
+    // Case 2: SR_DR_STORE_RPC reorderQueuedShots (and SR_DR_REORDER_QUEUED_SHOTS) conforms to SR_DR_STORE_RPC_RESULT.
+    assertValidStoreRpcResultEnvelope(relaySchema, studioResult.reorderRpcEnvelope, 'case 2: reorderQueuedShots');
+    assert.equal(studioResult.reorderRpcEnvelope.ok, true);
+    assert.deepEqual(studioResult.reorderRpcEnvelope.data, {
       reordered: true,
-      queuedCount: 3,
-      skippedNonQueuedCount: 0,
+      shotIds: ['browser-shot-2', 'browser-shot-1', 'browser-shot-del'],
     });
-    assert.deepEqual(studioResult.deletedQueued, {
+    assert.deepEqual(studioResult.reorderedDirect, {
+      reordered: true,
+      shotIds: ['browser-shot-2', 'browser-shot-1', 'browser-shot-del'],
+    });
+
+    // Case 3: SR_DR_STORE_RPC deleteQueuedShot conforms to SR_DR_STORE_RPC_RESULT.
+    assertValidStoreRpcResultEnvelope(relaySchema, studioResult.deleteRpcEnvelope, 'case 3: deleteQueuedShot');
+    assert.equal(studioResult.deleteRpcEnvelope.ok, true);
+    assert.deepEqual(studioResult.deleteRpcEnvelope.data, {
       shotId: 'browser-shot-del',
-      state: 'deleted',
-      refsReleased: true,
+      deleted: true,
+      releasedBlobIds: [studioResult.deletedBlobId],
     });
 
     // 3. HTTPS portal reads metadata and 9.5 MiB chunks directly from its isolated-world content script (zero relay.html).
@@ -709,8 +750,9 @@ test('relay.html isolates studio/local origins, blocks portal relay access, enfo
     ).digest('hex');
     assert.equal(afterFirstSubmit.chunkSha, firstChunkDigest);
 
-    // Studio attempting to overwrite submitted browser-shot-1 via saveShotGroup must leave it submitted with ST-0001.
-    const overwriteAttempt = await studio.evaluate(({ blobId, totalBytes }) => window.__relayRequest({
+    // Case 4: Studio attempting to overwrite submitted browser-shot-1 via saveShotGroup must receive sanitized wire result
+    // without leaking sttemntNo or submitted state, while leaving browser-shot-1 intact on portal side.
+    const overwriteEnvelope = await studio.evaluate(({ blobId, totalBytes }) => window.__relayRequestRaw({
       type: 'SR_DR_STORE_RPC',
       method: 'saveShotGroup',
       params: [{
@@ -722,9 +764,40 @@ test('relay.html isolates studio/local origins, blocks portal relay access, enfo
         attachments: [{ blobId, role: 'video', name: 'big-1.mp4', mimeType: 'video/mp4', bytes: totalBytes }],
       }],
     }), { blobId: studioResult.blobId, totalBytes: TOTAL_BYTES });
-    assert.equal(overwriteAttempt[0].state, 'submitted');
-    assert.equal(overwriteAttempt[0].sttemntNo, 'ST-0001');
-    assert.equal(overwriteAttempt[0].plate, '12가3456');
+    assertValidStoreRpcResultEnvelope(relaySchema, overwriteEnvelope, 'case 4: saveShotGroup overwrite submitted');
+    assert.equal(overwriteEnvelope.ok, true);
+    assert.deepEqual(overwriteEnvelope.data, {
+      shots: [],
+      savedCount: 0,
+      skippedShotIds: ['browser-shot-1'],
+    });
+    const overwriteWireJson = JSON.stringify(overwriteEnvelope);
+    assert.equal(overwriteWireJson.includes('ST-0001'), false, 'sttemntNo must never leak in relay saveShotGroup result');
+    assert.equal(overwriteWireJson.includes('submitted'), false, 'submitted state must never leak in relay saveShotGroup result');
+    assert.equal(overwriteWireJson.includes('12가3456'), false, 'protected shot plate must never leak in relay saveShotGroup result');
+
+    const preservedOnPortal = await portal.evalInContent(
+      () => window.__portalStoreRpc('getShot', { shotId: 'browser-shot-1' }),
+    );
+    assert.equal(preservedOnPortal.state, 'submitted');
+    assert.equal(preservedOnPortal.sttemntNo, 'ST-0001');
+    assert.equal(preservedOnPortal.plate, '12가3456');
+
+    // Case 5: Studio attempting to delete non-queued browser-shot-1 via SR_DR_STORE_RPC deleteQueuedShot returns
+    // error: 'SHOT_NOT_QUEUED', errorCode: 'SHOT_LOCKED' and passes SR_DR_STORE_RPC_RESULT schema.
+    const deleteLockedEnvelope = await studio.evaluate(() => window.__relayRequestRaw({
+      type: 'SR_DR_STORE_RPC',
+      method: 'deleteQueuedShot',
+      params: { shotId: 'browser-shot-1' },
+    }));
+    assertValidStoreRpcResultEnvelope(relaySchema, deleteLockedEnvelope, 'case 5: deleteQueuedShot non-queued');
+    assert.deepEqual(deleteLockedEnvelope, {
+      type: 'SR_DR_STORE_RPC_RESULT',
+      requestId: deleteLockedEnvelope.requestId,
+      ok: false,
+      error: 'SHOT_NOT_QUEUED',
+      errorCode: 'SHOT_LOCKED',
+    });
 
     const afterSecondSubmit = await portal.evalInContent(async blobId => {
       const shot = await window.__portalStoreRpc('updateShotState', {
@@ -1670,4 +1743,164 @@ function deterministicBytes(length) {
     data[index] = state >>> 24;
   }
   return data;
+}
+
+function loadRelayMessageSchema() {
+  return JSON.parse(readFileSync('contracts/direct-report-v1/schema/relay-message.schema.json', 'utf8'));
+}
+
+function resolveSchemaRef(rootSchema, ref) {
+  if (typeof ref !== 'string') throw new Error(`Invalid $ref: ${String(ref)}`);
+  if (!ref.startsWith('#/')) {
+    return JSON.parse(readFileSync(`contracts/direct-report-v1/schema/${ref}`, 'utf8'));
+  }
+  const parts = ref.slice(2).split('/').map(part => part.replace(/~1/g, '/').replace(/~0/g, '~'));
+  let node = rootSchema;
+  for (const part of parts) {
+    if (!node || typeof node !== 'object' || !Object.hasOwn(node, part)) {
+      throw new Error(`Unresolved schema $ref: ${ref}`);
+    }
+    node = node[part];
+  }
+  return node;
+}
+
+function matchesSchemaType(value, expectedType) {
+  if (expectedType === 'null') return value === null;
+  if (expectedType === 'boolean') return typeof value === 'boolean';
+  if (expectedType === 'string') return typeof value === 'string';
+  if (expectedType === 'integer') return typeof value === 'number' && Number.isInteger(value);
+  if (expectedType === 'number') return typeof value === 'number' && Number.isFinite(value);
+  if (expectedType === 'array') return Array.isArray(value);
+  if (expectedType === 'object') return value !== null && typeof value === 'object' && !Array.isArray(value);
+  return false;
+}
+
+function validateJsonSchema(rootSchema, subSchema, value, path = '$') {
+  if (subSchema.$ref) {
+    const resolved = resolveSchemaRef(rootSchema, subSchema.$ref);
+    const nextRoot = subSchema.$ref.startsWith('#/') ? rootSchema : resolved;
+    return validateJsonSchema(nextRoot, resolved, value, path);
+  }
+  const errors = [];
+  if (subSchema.type !== undefined) {
+    const types = Array.isArray(subSchema.type) ? subSchema.type : [subSchema.type];
+    if (!types.some(t => matchesSchemaType(value, t))) {
+      errors.push(`${path}: expected type ${JSON.stringify(subSchema.type)}, got ${value === null ? 'null' : typeof value}`);
+      return errors;
+    }
+  }
+  if (Object.hasOwn(subSchema, 'const') && !Object.is(value, subSchema.const)) {
+    errors.push(`${path}: expected const ${JSON.stringify(subSchema.const)}, got ${JSON.stringify(value)}`);
+  }
+  if (Array.isArray(subSchema.enum) && !subSchema.enum.some(item => Object.is(item, value))) {
+    errors.push(`${path}: ${JSON.stringify(value)} not in enum ${JSON.stringify(subSchema.enum)}`);
+  }
+  if (typeof value === 'string') {
+    const len = [...value].length;
+    if (typeof subSchema.minLength === 'number' && len < subSchema.minLength) {
+      errors.push(`${path}: length ${len} < minLength ${subSchema.minLength}`);
+    }
+    if (typeof subSchema.maxLength === 'number' && len > subSchema.maxLength) {
+      errors.push(`${path}: length ${len} > maxLength ${subSchema.maxLength}`);
+    }
+    if (typeof subSchema.pattern === 'string' && !(new RegExp(subSchema.pattern).test(value))) {
+      errors.push(`${path}: ${JSON.stringify(value)} failed pattern ${subSchema.pattern}`);
+    }
+  }
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    if (typeof subSchema.minimum === 'number' && value < subSchema.minimum) {
+      errors.push(`${path}: ${value} < minimum ${subSchema.minimum}`);
+    }
+    if (typeof subSchema.maximum === 'number' && value > subSchema.maximum) {
+      errors.push(`${path}: ${value} > maximum ${subSchema.maximum}`);
+    }
+  }
+  if (Array.isArray(value)) {
+    if (typeof subSchema.minItems === 'number' && value.length < subSchema.minItems) {
+      errors.push(`${path}: length ${value.length} < minItems ${subSchema.minItems}`);
+    }
+    if (typeof subSchema.maxItems === 'number' && value.length > subSchema.maxItems) {
+      errors.push(`${path}: length ${value.length} > maxItems ${subSchema.maxItems}`);
+    }
+    if (subSchema.uniqueItems === true) {
+      const seen = new Set();
+      for (const item of value) {
+        const key = JSON.stringify(item);
+        if (seen.has(key)) {
+          errors.push(`${path}: duplicate item ${key}`);
+          break;
+        }
+        seen.add(key);
+      }
+    }
+    if (subSchema.items && typeof subSchema.items === 'object') {
+      for (let i = 0; i < value.length; i += 1) {
+        errors.push(...validateJsonSchema(rootSchema, subSchema.items, value[i], `${path}[${i}]`));
+      }
+    }
+  }
+  if (value !== null && typeof value === 'object' && !Array.isArray(value)) {
+    if (Array.isArray(subSchema.required)) {
+      for (const reqKey of subSchema.required) {
+        if (!Object.hasOwn(value, reqKey) || value[reqKey] === undefined) {
+          errors.push(`${path}: missing required key ${JSON.stringify(reqKey)}`);
+        }
+      }
+    }
+    const props = subSchema.properties || {};
+    if (subSchema.additionalProperties === false) {
+      const allowed = new Set(Object.keys(props));
+      for (const key of Object.keys(value)) {
+        if (!allowed.has(key)) {
+          errors.push(`${path}: additional property ${JSON.stringify(key)} is not allowed`);
+        }
+      }
+    }
+    for (const [key, propSchema] of Object.entries(props)) {
+      if (Object.hasOwn(value, key)) {
+        errors.push(...validateJsonSchema(rootSchema, propSchema, value[key], `${path}.${key}`));
+      }
+    }
+  }
+  if (Array.isArray(subSchema.oneOf)) {
+    const matched = [];
+    const details = [];
+    for (let i = 0; i < subSchema.oneOf.length; i += 1) {
+      const branchErrors = validateJsonSchema(rootSchema, subSchema.oneOf[i], value, `${path}.oneOf[${i}]`);
+      if (branchErrors.length === 0) matched.push(i);
+      else details.push(`[${i}] ${branchErrors.join('; ')}`);
+    }
+    if (matched.length !== 1) {
+      errors.push(`${path}: expected 1 oneOf match, got ${matched.length} (${matched.join(',') || details.join(' | ')})`);
+    }
+  }
+  if (Array.isArray(subSchema.allOf)) {
+    for (let i = 0; i < subSchema.allOf.length; i += 1) {
+      errors.push(...validateJsonSchema(rootSchema, subSchema.allOf[i], value, `${path}.allOf[${i}]`));
+    }
+  }
+  if (Array.isArray(subSchema.anyOf)) {
+    const ok = subSchema.anyOf.some((branch, i) => validateJsonSchema(rootSchema, branch, value, `${path}.anyOf[${i}]`).length === 0);
+    if (!ok) errors.push(`${path}: matched 0 anyOf branches`);
+  }
+  if (subSchema.not && validateJsonSchema(rootSchema, subSchema.not, value, `${path}.not`).length === 0) {
+    errors.push(`${path}: matched forbidden not-schema`);
+  }
+  if (subSchema.if) {
+    const condOk = validateJsonSchema(rootSchema, subSchema.if, value, `${path}.if`).length === 0;
+    if (condOk && subSchema.then) {
+      errors.push(...validateJsonSchema(rootSchema, subSchema.then, value, `${path}.then`));
+    } else if (!condOk && subSchema.else) {
+      errors.push(...validateJsonSchema(rootSchema, subSchema.else, value, `${path}.else`));
+    }
+  }
+  return errors;
+}
+
+function assertValidStoreRpcResultEnvelope(relaySchema, envelope, label = '') {
+  const defErrors = validateJsonSchema(relaySchema, relaySchema.$defs.SR_DR_STORE_RPC_RESULT, envelope, 'SR_DR_STORE_RPC_RESULT');
+  assert.deepEqual(defErrors, [], `${label} SR_DR_STORE_RPC_RESULT schema violation: ${defErrors.join('\n')}`);
+  const rootErrors = validateJsonSchema(relaySchema, relaySchema, envelope, 'relayMessage');
+  assert.deepEqual(rootErrors, [], `${label} root relay-message.schema.json violation: ${rootErrors.join('\n')}`);
 }

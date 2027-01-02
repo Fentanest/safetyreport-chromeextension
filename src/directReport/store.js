@@ -1027,7 +1027,11 @@ export function createDirectReportStore({ dbDriver, binaryBackend, now = () => D
         return applyShotStateTransitionInTx(tx, shotId, 'deleted', { nowMs: now() });
       });
       await deleteReleasedBlobs(transition.deleteBlobs);
-      return clone(transition.shot);
+      return {
+        shotId,
+        deleted: true,
+        releasedBlobIds: [...(transition.deleteBlobIds || [])],
+      };
     },
 
     async reorderQueuedShots(shotIdsOrInput) {
@@ -1048,11 +1052,9 @@ export function createDirectReportStore({ dbDriver, binaryBackend, now = () => D
         const byId = new Map(allShots.map(shot => [shot.shotId, shot]));
         const specified = [];
         const specifiedIds = new Set();
-        let skippedNonQueuedCount = 0;
         for (const id of shotIds) {
           const shot = byId.get(id);
           if (!shot || shot.state !== 'queued') {
-            skippedNonQueuedCount += 1;
             continue;
           }
           specified.push(shot);
@@ -1074,8 +1076,7 @@ export function createDirectReportStore({ dbDriver, binaryBackend, now = () => D
         }
         return {
           reordered: true,
-          queuedCount: orderedQueued.length,
-          skippedNonQueuedCount,
+          shotIds: orderedQueued.map(shot => shot.shotId),
         };
       });
     },

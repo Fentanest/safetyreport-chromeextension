@@ -359,7 +359,7 @@ test('worker: relay and content roles enforce strict DR_* boundaries, HTTPS-only
   });
   assert.equal(committed.state, 'ready');
 
-  await relay({
+  const relaySavedInitial = JSON.parse(JSON.stringify(await relay({
     type: 'DR_STORE_RPC',
     method: 'saveShotGroup',
     params: {
@@ -372,7 +372,13 @@ test('worker: relay and content roles enforce strict DR_* boundaries, HTTPS-only
         attachments: [{ blobId: begun.blobId, role: 'video', name: 'v.mp4', mimeType: 'video/mp4', bytes: payloadBytes.length }],
       }],
     },
-  });
+  })));
+  assert.deepEqual(Object.keys(relaySavedInitial).sort(), ['savedCount', 'shots', 'skippedShotIds']);
+  assert.equal(relaySavedInitial.savedCount, 1);
+  assert.deepEqual(relaySavedInitial.skippedShotIds, []);
+  assert.equal(relaySavedInitial.shots.length, 1);
+  assert.equal(relaySavedInitial.shots[0].shotId, 's-1');
+  assert.equal(relaySavedInitial.shots[0].state, 'queued');
 
   // HTTPS portal cannot write blobs/shots, but can read shots, blob meta, chunks, cleanup and deleteQueuedShot.
   for (const studioOnly of ['beginBlobWrite', 'commitBlobWrite', 'abortBlobWrite', 'saveShotGroup']) {
@@ -397,8 +403,10 @@ test('worker: relay and content roles enforce strict DR_* boundaries, HTTPS-only
   assert.equal(portalRead.ok, true);
   assert.equal(portalRead.dataBase64, payloadBase64);
 
-  await relay({ type: 'DR_STORE_RPC', method: 'reorderQueuedShots', params: { shotIds: ['s-1'] } });
-  await relay({ type: 'DR_STORE_RPC', method: 'deleteQueuedShot', params: { shotId: 's-1' } });
+  const relayReordered = await relay({ type: 'DR_STORE_RPC', method: 'reorderQueuedShots', params: { shotIds: ['s-1'] } });
+  assert.deepEqual(relayReordered, { reordered: true, shotIds: ['s-1'] });
+  const relayDeleted = await relay({ type: 'DR_STORE_RPC', method: 'deleteQueuedShot', params: { shotId: 's-1' } });
+  assert.deepEqual(relayDeleted, { shotId: 's-1', deleted: true, releasedBlobIds: [begun.blobId] });
   assert.equal(await httpsPortal({ type: 'DR_STORE_RPC', method: 'hasBlobBinary', params: { blobId: begun.blobId } }), false);
 
   const chunkStats = app.idbStats('sr-direct-report-blobs', 'chunks');
@@ -844,4 +852,162 @@ test('popup: openStudio fallback shows user-visible failure message when OPEN_ST
   getEl('openStudio').click();
   await new Promise(resolve => setTimeout(resolve, 10));
   assert.equal(getEl('accountState').textContent, '편집 화면을 열지 못했습니다');
+});
+
+test('worker: relay DR_STORE_RPC saveShotGroup sanitizes protected shots so sttemntNo and portal states never leak across worker boundary', async () => {
+  const relaySchema = JSON.parse(readFileSync('contracts/direct-report-v1/schema/relay-message.schema.json', 'utf8'));
+  const safeIdRe = new RegExp(relaySchema.$defs.safeId.pattern);
+  const saveBranch = relaySchema.$defs.SR_DR_STORE_RPC_RESULT.properties.data.oneOf.find(
+    branch => branch.type === 'object' && Array.isArray(branch.required) && branch.required.includes('shots'),
+  );
+  assert.ok(saveBranch, 'SR_DR_STORE_RPC_RESULT saveShotGroup branch exists in relay-message.schema.json');
+
+  const app = await worker({});
+  const relay = msg => app.send(msg, 'relay');
+  const httpsPortal = msg => app.send(msg, 'content', {
+    url: 'https://www.safetyreport.go.kr/#safereport/safereport3',
+    frameId: 0,
+    tab: { id: 303 },
+  });
+
+  const payloadBytes = new TextEncoder().encode('relay-protected-sanitization-video');
+  const payloadBase64 = Buffer.from(payloadBytes).toString('base64');
+  const begun = await relay({
+    type: 'DR_STORE_RPC',
+    method: 'beginBlobWrite',
+    params: { blobId: 'blob-prot-1', path: 'shots/prot.mp4', totalBytes: payloadBytes.length, mimeType: 'video/mp4' },
+  });
+  const relayPort = app.connectPort('relay');
+  assert.equal((await relayPort.request({ op: 'writeChunk', blobId: begun.blobId, index: 0, dataBase64: payloadBase64 })).ok, true);
+  await relay({ type: 'DR_STORE_RPC', method: 'commitBlobWrite', params: { blobId: begun.blobId } });
+
+  const clean = value => JSON.parse(JSON.stringify(value));
+  const initialSave = clean(await relay({
+    type: 'DR_STORE_RPC',
+    method: 'saveShotGroup',
+    params: {
+      groupId: 'g-prot',
+      groupSize: 4,
+      shots: [
+        {
+          shotId: 'prot-sub',
+          order: 1,
+          plate: '11가1111',
+          title: '제출 완료 원본',
+          body: '본문 1',
+          attachments: [{ blobId: begun.blobId, role: 'video', name: '1.mp4', mimeType: 'video/mp4', bytes: payloadBytes.length }],
+        },
+        {
+          shotId: 'prot-ing',
+          order: 2,
+          plate: '22나2222',
+          title: '제출 중 원본',
+          body: '본문 2',
+          attachments: [{ blobId: begun.blobId, role: 'video', name: '2.mp4', mimeType: 'video/mp4', bytes: payloadBytes.length }],
+        },
+        {
+          shotId: 'prot-unk',
+          order: 3,
+          plate: '33다3333',
+          title: '미확정 원본',
+          body: '본문 3',
+          attachments: [{ blobId: begun.blobId, role: 'video', name: '3.mp4', mimeType: 'video/mp4', bytes: payloadBytes.length }],
+        },
+        {
+          shotId: 'prot-que',
+          order: 4,
+          plate: '44라4444',
+          title: '대기 원본',
+          body: '본문 4',
+          attachments: [{ blobId: begun.blobId, role: 'video', name: '4.mp4', mimeType: 'video/mp4', bytes: payloadBytes.length }],
+        },
+      ],
+    },
+  }));
+  assert.equal(initialSave.savedCount, 4);
+  assert.deepEqual(initialSave.skippedShotIds, []);
+
+  await httpsPortal({
+    type: 'DR_STORE_RPC',
+    method: 'updateShotState',
+    params: { shotId: 'prot-sub', state: 'submitted', sttemntNo: 'ST-SECRET-777' },
+  });
+  await httpsPortal({
+    type: 'DR_STORE_RPC',
+    method: 'updateShotState',
+    params: { shotId: 'prot-ing', state: 'submitting' },
+  });
+  await httpsPortal({
+    type: 'DR_STORE_RPC',
+    method: 'updateShotState',
+    params: { shotId: 'prot-unk', state: 'unknown_result' },
+  });
+
+  const sanitizedOverwrite = clean(await relay({
+    type: 'DR_STORE_RPC',
+    method: 'saveShotGroup',
+    params: {
+      groupId: 'g-prot',
+      groupSize: 4,
+      shots: [
+        {
+          shotId: 'prot-sub',
+          order: 10,
+          plate: '99하9991',
+          title: '덮어쓰기 1',
+          body: '덮어쓰기 본문',
+          attachments: [{ blobId: begun.blobId, role: 'video', name: '1.mp4', mimeType: 'video/mp4', bytes: payloadBytes.length }],
+        },
+        {
+          shotId: 'prot-ing',
+          order: 11,
+          plate: '99하9992',
+          title: '덮어쓰기 2',
+          body: '덮어쓰기 본문',
+          attachments: [{ blobId: begun.blobId, role: 'video', name: '2.mp4', mimeType: 'video/mp4', bytes: payloadBytes.length }],
+        },
+        {
+          shotId: 'prot-unk',
+          order: 12,
+          plate: '99하9993',
+          title: '덮어쓰기 3',
+          body: '덮어쓰기 본문',
+          attachments: [{ blobId: begun.blobId, role: 'video', name: '3.mp4', mimeType: 'video/mp4', bytes: payloadBytes.length }],
+        },
+        {
+          shotId: 'prot-que',
+          order: 13,
+          plate: '55마5555',
+          title: '갱신된 대기 탄',
+          body: '갱신된 대기 본문',
+          attachments: [{ blobId: begun.blobId, role: 'video', name: '4.mp4', mimeType: 'video/mp4', bytes: payloadBytes.length }],
+        },
+      ],
+    },
+  }));
+
+  assert.deepEqual(Object.keys(sanitizedOverwrite).sort(), Object.keys(saveBranch.properties).sort());
+  assert.equal(sanitizedOverwrite.savedCount, 1);
+  assert.deepEqual(sanitizedOverwrite.skippedShotIds, ['prot-sub', 'prot-ing', 'prot-unk']);
+  for (const id of sanitizedOverwrite.skippedShotIds) assert.match(id, safeIdRe);
+  assert.equal(sanitizedOverwrite.shots.length, 1);
+  assert.equal(sanitizedOverwrite.shots[0].shotId, 'prot-que');
+  assert.equal(sanitizedOverwrite.shots[0].state, 'queued');
+  assert.equal(sanitizedOverwrite.shots[0].plate, '55마5555');
+
+  const wireJson = JSON.stringify(sanitizedOverwrite);
+  for (const secret of ['ST-SECRET-777', 'submitted', 'submitting', 'unknown_result', '11가1111', '22나2222', '33다3333']) {
+    assert.equal(wireJson.includes(secret), false, `relay saveShotGroup response must not expose ${secret}`);
+  }
+
+  const portalSubmitted = await httpsPortal({ type: 'DR_STORE_RPC', method: 'getShot', params: { shotId: 'prot-sub' } });
+  assert.equal(portalSubmitted.state, 'submitted');
+  assert.equal(portalSubmitted.sttemntNo, 'ST-SECRET-777');
+  assert.equal(portalSubmitted.plate, '11가1111');
+  const portalSubmitting = await httpsPortal({ type: 'DR_STORE_RPC', method: 'getShot', params: { shotId: 'prot-ing' } });
+  assert.equal(portalSubmitting.state, 'submitting');
+  assert.equal(portalSubmitting.plate, '22나2222');
+  const portalUnknown = await httpsPortal({ type: 'DR_STORE_RPC', method: 'getShot', params: { shotId: 'prot-unk' } });
+  assert.equal(portalUnknown.state, 'unknown_result');
+  assert.equal(portalUnknown.plate, '33다3333');
 });
