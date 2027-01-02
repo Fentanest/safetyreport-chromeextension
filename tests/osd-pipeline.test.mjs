@@ -21,6 +21,7 @@ import {
   decodeOsdDetections,
   detectAndReadOsd,
   detectCollagePanels,
+  detectOsdInBitmap,
   extractPanelStrips,
   loadOsdConfig,
   mergeSameLineBoxes,
@@ -803,6 +804,63 @@ test('shouldAbort는 시작·파일·추론 경계에서 즉시 중단한다', a
     assert.equal(calls.detRuns.length, 1, '첫 띠 추론 경계에서 멈춘다');
     assert.equal(calls.recRuns.length, 0);
     assert.equal(bitmap.closed, true);
+  }
+});
+
+test('detectOsdInBitmap: 단일 프레임 OSD 추출·확장 크롭 부정어 거부', async () => {
+  const validText = '2026.12.30 07:28:01';
+  {
+    const { runtime, calls } = makeOsdMockRuntime({
+      detResponses: [makeOsdDetOutput([{ anchor: 0 }])],
+      recResponses: [makeOsdRecLogits(validText), makeOsdRecLogits(validText)],
+    });
+    const bitmap = makeSingleStripBitmap();
+    const result = await detectOsdInBitmap(bitmap, {
+      ortRuntime: runtime,
+      readBitmapRgba: readFakeBitmapRgba,
+    });
+    assert.equal(result.normTime, '2026-12-30 07:28:01');
+    assert.equal(result.datetime.isoLocal, '2026-12-30T07:28:01');
+    assert.equal(result.lat, null);
+    assert.equal(result.lon, null);
+    assert.ok(result.confidence > 0.5);
+    assert.equal(result.rejectedReason, null);
+    assert.deepEqual(result.rejectedReasons, []);
+    assert.equal(calls.detRuns.length, 1);
+    assert.equal(calls.recRuns.length, 2);
+    assert.equal(bitmap.closed, false, '호출자가 맡긴 비트맵은 닫지 않는다');
+  }
+  {
+    const savedText = '저장일시: 2026.12.30 07:28:01';
+    const { runtime, calls } = makeOsdMockRuntime({
+      detResponses: [makeOsdDetOutput([{ anchor: 0 }])],
+      recResponses: [makeOsdRecLogits(savedText)],
+    });
+    const result = await detectOsdInBitmap(makeSingleStripBitmap(), {
+      ortRuntime: runtime,
+      readBitmapRgba: readFakeBitmapRgba,
+    });
+    assert.equal(result.normTime, null);
+    assert.equal(result.datetime, null);
+    assert.equal(result.rejectedReason, 'saved_time');
+    assert.deepEqual(result.rejectedReasons, ['saved_time']);
+    assert.equal(calls.recRuns.length, 1);
+  }
+  {
+    const aborted = await detectOsdInBitmap(makeSingleStripBitmap(), {
+      ortRuntime: makeOsdMockRuntime().runtime,
+      readBitmapRgba: readFakeBitmapRgba,
+      shouldAbort: () => true,
+    });
+    assert.deepEqual(aborted, {
+      normTime: null,
+      datetime: null,
+      lat: null,
+      lon: null,
+      confidence: 0,
+      rejectedReason: null,
+      rejectedReasons: [],
+    });
   }
 });
 

@@ -34,6 +34,7 @@ import {
   decodePlateDetections,
   detectAndRecognizePlates,
   detectCollagePanels,
+  detectPlateObservationsInBitmap,
   detectPlatesInBitmap,
   normalizeKoreanPlate,
   rgbaToRecTensor,
@@ -1476,6 +1477,44 @@ test('infer.js OSD 단계가 실패해도 번호판 단계는 계속 진행한�
     ortRuntime.createTensor = saved.ortCreateTensor;
     ortRuntime.loadSameOriginBytes = saved.ortLoadBytes;
   }
+});
+
+test('detectPlateObservationsInBitmap: 단일 프레임 관측치에 상자·크롭·원문을 담고 비트맵을 닫지 않는다', async () => {
+  const plate = '12가3456';
+  const mock = makeMockOrt({
+    detResponses: [makeDetOutput([{ stride: 8, gx: 0, gy: 0, cx: 320, cy: 320, w: 200, h: 60 }])],
+    recResponses: [makeRecLogits(plate)],
+  });
+  const bitmap = makeFakeBitmap(640, 640);
+  const observations = await detectPlateObservationsInBitmap(bitmap, {
+    ortRuntime: makeTestRuntime(mock),
+    readBitmapRgba: readFakeBitmapRgba,
+  });
+  assert.equal(observations.length, 1);
+  const observation = observations[0];
+  assert.equal(observation.plate, plate);
+  assert.equal(observation.rawText, plate);
+  assert.equal(observation.plateType, 'car');
+  assert.equal(observation.is2Line, false);
+  assert.ok(observation.detScore > 0.8);
+  assert.ok(observation.meanConf > 0.9);
+  assert.equal(observation.imageWidth, 640);
+  assert.equal(observation.imageHeight, 640);
+  assert.ok(observation.right > observation.left);
+  assert.ok(observation.bottom > observation.top);
+  assert.deepEqual(observation.box, {
+    x: observation.left,
+    y: observation.top,
+    width: observation.right - observation.left,
+    height: observation.bottom - observation.top,
+  });
+  assert.equal(observation.keypoints.length, 4);
+  assert.ok(observation.cropRect.width > 0 && observation.cropRect.height > 0);
+  assert.equal(
+    observation.cropRgba.length,
+    observation.cropRect.width * observation.cropRect.height * 4,
+  );
+  assert.equal(bitmap.closed, false, '호출자가 맡긴 비트맵은 닫지 않는다');
 });
 
 test('정적 보안 검사: 금지 토큰 0건', () => {

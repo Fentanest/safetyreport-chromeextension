@@ -42,6 +42,69 @@ function relayOwnerId() {
   return `relay-${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
 }
 
+const INFER_FRAME_TIMEOUT_MS = 15000;
+
+function addTransferableBuffer(target, value) {
+  if (value === null || value === undefined) return;
+  if (value instanceof ArrayBuffer) {
+    if (value.byteLength > 0) target.add(value);
+    return;
+  }
+  if (typeof ArrayBuffer !== 'undefined' && ArrayBuffer.isView(value)) {
+    const buffer = value.buffer;
+    if (buffer instanceof ArrayBuffer && value.byteLength > 0
+      && value.byteOffset === 0 && value.byteLength === buffer.byteLength) {
+      target.add(buffer);
+    }
+  }
+}
+
+function collectFrameTransferables(data) {
+  const transferables = new Set();
+  const frames = Array.isArray(data?.frames) ? data.frames : [];
+  for (const frame of frames) {
+    if (!frame || typeof frame !== 'object') continue;
+    if (typeof ImageBitmap !== 'undefined' && frame.bitmap instanceof ImageBitmap) {
+      transferables.add(frame.bitmap);
+    }
+    addTransferableBuffer(transferables, frame.buffer);
+    addTransferableBuffer(transferables, frame.data);
+    addTransferableBuffer(transferables, frame.arrayBuffer);
+    addTransferableBuffer(transferables, frame.bytes);
+    addTransferableBuffer(transferables, frame.rgba);
+  }
+  return [...transferables];
+}
+
+function collectResultTransferables(data) {
+  const transferables = new Set();
+  const visited = new WeakSet();
+  const visit = value => {
+    if (!value || typeof value !== 'object') return;
+    if (value instanceof ArrayBuffer) {
+      if (value.byteLength > 0) transferables.add(value);
+      return;
+    }
+    if (typeof ImageBitmap !== 'undefined' && value instanceof ImageBitmap) {
+      transferables.add(value);
+      return;
+    }
+    if (ArrayBuffer.isView(value)) {
+      addTransferableBuffer(transferables, value);
+      return;
+    }
+    if (visited.has(value)) return;
+    visited.add(value);
+    if (Array.isArray(value)) {
+      for (const item of value) visit(item);
+      return;
+    }
+    for (const key of Object.keys(value)) visit(value[key]);
+  };
+  visit(data);
+  return [...transferables];
+}
+
 function initRelay() {
   if (window.__srRelayV1Active) return;
   window.__srRelayV1Active = true;
@@ -50,6 +113,15 @@ function initRelay() {
   let port = null;
   let portSeq = 0;
   const pendingPort = new Map();
+
+  let inferFrame = null;
+  let inferReadyPromise = null;
+  let inferReadyResolve = null;
+  let inferReadyReject = null;
+  let inferReadyTimer = null;
+  let inferPingSeq = 0;
+  const inferRoutes = new Map();
+  const inferPingRoutes = new Map();
 
   const postToParent = (origin, payload, transfer = []) => {
     if (!isAllowedRelayOrigin(origin)) return;
@@ -146,6 +218,253 @@ function initRelay() {
     postToParent(origin, { type: `${type}_RESULT`, requestId, ok: false, error: code });
   };
 
+  const removeInferRoute = record => {
+    if (!record) return;
+    for (const key of record.keys) {
+      if (inferRoutes.get(key) === record) inferRoutes.delete(key);
+    }
+  };
+
+  const registerInferRoute = (origin, requestId, jobId) => {
+    const record = { origin, requestId, jobId, keys: [], settled: false };
+    if (requestId !== null && requestId !== undefined) {
+      const key = `r:${String(requestId)}`;
+      record.keys.push(key);
+      inferRoutes.set(key, record);
+    }
+    if (jobId !== null && jobId !== undefined) {
+      const key = `j:${String(jobId)}`;
+      if (!record.keys.includes(key)) {
+        record.keys.push(key);
+        inferRoutes.set(key, record);
+      }
+    }
+    return record;
+  };
+
+  const clearMatchingInferRoutes = (cancelRequestId, cancelJobId) => {
+    const hasRequestId = cancelRequestId !== null && cancelRequestId !== undefined;
+    const hasJobId = cancelJobId !== null && cancelJobId !== undefined;
+    if (!hasRequestId && !hasJobId) {
+      for (const record of new Set(inferRoutes.values())) {
+        record.settled = true;
+      }
+      inferRoutes.clear();
+      return;
+    }
+    const reqKey = hasRequestId ? String(cancelRequestId) : null;
+    const jobKey = hasJobId ? String(cancelJobId) : null;
+    const matched = new Set();
+    if (reqKey !== null) {
+      const byReq = inferRoutes.get(`r:${reqKey}`);
+      if (byReq) matched.add(byReq);
+    }
+    if (jobKey !== null) {
+      const byJob = inferRoutes.get(`j:${jobKey}`);
+      if (byJob) matched.add(byJob);
+    }
+    for (const record of inferRoutes.values()) {
+      if (reqKey !== null && record.requestId !== null && record.requestId !== undefined
+        && String(record.requestId) === reqKey) {
+        matched.add(record);
+      }
+      if (jobKey !== null && record.jobId !== null && record.jobId !== undefined
+        && String(record.jobId) === jobKey) {
+        matched.add(record);
+      }
+    }
+    for (const record of matched) {
+      record.settled = true;
+      removeInferRoute(record);
+    }
+  };
+
+  const failVideoRoute = record => {
+    if (!record || record.settled) return;
+    record.settled = true;
+    removeInferRoute(record);
+    postToParent(record.origin, {
+      type: 'SR_INFER_VIDEO_RESULT',
+      requestId: record.requestId,
+      jobId: record.jobId,
+      ok: false,
+      done: true,
+      errorCode: 'INFER_FRAME_UNAVAILABLE',
+      results: [],
+      tracks: [],
+      resolvedOsd: null,
+      elapsedMs: 0,
+    });
+  };
+
+  const registerInferPingRoute = (origin, requestId) => {
+    const originalRequestId = requestId ?? null;
+    const rawKey = originalRequestId !== null ? String(originalRequestId) : '';
+    const pingKey = rawKey && !inferPingRoutes.has(rawKey)
+      ? rawKey
+      : `sr-infer-ping-${++inferPingSeq}`;
+    const record = { origin, originalRequestId, pingKey, settled: false };
+    inferPingRoutes.set(pingKey, record);
+    return record;
+  };
+
+  const removeInferPingRoute = record => {
+    if (!record) return;
+    if (inferPingRoutes.get(record.pingKey) === record) {
+      inferPingRoutes.delete(record.pingKey);
+    }
+  };
+
+  const failPingRoute = record => {
+    if (!record || record.settled) return;
+    record.settled = true;
+    removeInferPingRoute(record);
+    postToParent(record.origin, {
+      type: 'SR_INFER_PONG',
+      requestId: record.originalRequestId,
+      ok: false,
+      wasmReady: false,
+      errorCode: 'INFER_FRAME_UNAVAILABLE',
+    });
+  };
+
+  const resetInferFrame = () => {
+    if (inferReadyTimer !== null) {
+      clearTimeout(inferReadyTimer);
+      inferReadyTimer = null;
+    }
+    const frame = inferFrame;
+    inferFrame = null;
+    inferReadyPromise = null;
+    inferReadyResolve = null;
+    inferReadyReject = null;
+    if (frame) {
+      try {
+        frame.remove();
+      } catch {
+        // 문서에서 이미 빠졌으면 더 지울 것이 없다.
+      }
+    }
+  };
+
+  const failInferFrame = () => {
+    const reject = inferReadyReject;
+    const pendingVideoRoutes = [...new Set(inferRoutes.values())];
+    const pendingPingRoutes = [...inferPingRoutes.values()];
+    inferRoutes.clear();
+    inferPingRoutes.clear();
+    resetInferFrame();
+    if (typeof reject === 'function') {
+      const error = new Error('INFER_FRAME_UNAVAILABLE');
+      error.code = 'INFER_FRAME_UNAVAILABLE';
+      reject(error);
+    }
+    for (const record of pendingVideoRoutes) failVideoRoute(record);
+    for (const record of pendingPingRoutes) failPingRoute(record);
+  };
+
+  const ensureInferFrame = () => {
+    if (inferFrame && inferReadyPromise) return inferReadyPromise;
+    if (typeof document === 'undefined' || typeof document.createElement !== 'function') {
+      const error = new Error('INFER_FRAME_UNAVAILABLE');
+      error.code = 'INFER_FRAME_UNAVAILABLE';
+      return Promise.reject(error);
+    }
+    let inferUrl = 'infer.html';
+    try {
+      if (typeof chrome !== 'undefined' && chrome.runtime?.getURL) {
+        const resolved = chrome.runtime.getURL('infer.html');
+        if (typeof resolved === 'string' && resolved) inferUrl = resolved;
+      }
+    } catch {
+      // 확장 런타임 주소를 만들 수 없으면 상대 경로로 시도한다.
+    }
+    const iframe = document.createElement('iframe');
+    iframe.setAttribute('src', inferUrl);
+    iframe.setAttribute('data-sr-infer-frame', '1');
+    iframe.setAttribute('aria-hidden', 'true');
+    iframe.tabIndex = -1;
+    iframe.style.display = 'none';
+    const readyPromise = new Promise((resolve, reject) => {
+      inferReadyResolve = resolve;
+      inferReadyReject = reject;
+    });
+    readyPromise.catch(() => {});
+    inferFrame = iframe;
+    inferReadyPromise = readyPromise;
+    inferReadyTimer = setTimeout(() => {
+      inferReadyTimer = null;
+      failInferFrame();
+    }, INFER_FRAME_TIMEOUT_MS);
+    iframe.addEventListener('error', () => {
+      if (inferFrame === iframe) failInferFrame();
+    });
+    const host = document.body || document.documentElement;
+    if (!host) {
+      failInferFrame();
+      return readyPromise;
+    }
+    host.appendChild(iframe);
+    return readyPromise;
+  };
+
+  const markInferFrameReady = () => {
+    if (inferReadyTimer !== null) {
+      clearTimeout(inferReadyTimer);
+      inferReadyTimer = null;
+    }
+    const resolve = inferReadyResolve;
+    inferReadyResolve = null;
+    inferReadyReject = null;
+    if (typeof resolve === 'function') resolve(inferFrame?.contentWindow || null);
+  };
+
+  const handleInferMessage = event => {
+    const data = event.data;
+    if (!data || typeof data !== 'object') return;
+    if (data.type === 'SR_INFER_READY') {
+      markInferFrameReady();
+      return;
+    }
+    if (data.type === 'SR_INFER_PONG') {
+      if (data.requestId === null || data.requestId === undefined) return;
+      const key = String(data.requestId);
+      const record = inferPingRoutes.get(key) || null;
+      if (!record) return;
+      inferPingRoutes.delete(key);
+      record.settled = true;
+      if (!isAllowedRelayOrigin(record.origin)) return;
+      postToParent(record.origin, { ...data, requestId: record.originalRequestId });
+      return;
+    }
+    if (data.type !== 'SR_INFER_VIDEO_RESULT' && data.type !== 'SR_INFER_VIDEO_FRAMES_RESULT') return;
+    const requestId = data.requestId ?? null;
+    const jobId = data.jobId ?? null;
+    let record = null;
+    if (requestId !== null) record = inferRoutes.get(`r:${String(requestId)}`) || null;
+    if (!record && jobId !== null) record = inferRoutes.get(`j:${String(jobId)}`) || null;
+    if (!record) return;
+    if (!isAllowedRelayOrigin(record.origin)) {
+      record.settled = true;
+      removeInferRoute(record);
+      return;
+    }
+    const transfer = collectResultTransferables(data);
+    try {
+      postToParent(record.origin, data, transfer);
+    } catch {
+      try {
+        postToParent(record.origin, data);
+      } catch {
+        // 결과를 전달할 수 없으면 더 시도하지 않는다.
+      }
+    }
+    if (data.done === true || data.cancelled === true) {
+      record.settled = true;
+      removeInferRoute(record);
+    }
+  };
+
   const storeRpc = async (method, params) => {
     const payload = { type: 'DR_STORE_RPC', method };
     if (Array.isArray(params)) payload.args = params;
@@ -160,6 +479,65 @@ function initRelay() {
 
     if (type === 'SR_RELAY_PING') {
       postToParent(origin, { type: 'SR_RELAY_PONG', version: RELAY_VERSION, requestId });
+      return;
+    }
+
+    if (type === 'SR_INFER_PING') {
+      const record = registerInferPingRoute(origin, requestId);
+      try {
+        const target = await ensureInferFrame();
+        if (!target || !inferFrame || inferFrame.contentWindow !== target) {
+          failPingRoute(record);
+          return;
+        }
+        try {
+          target.postMessage({ ...data, type: 'SR_INFER_PING', requestId: record.pingKey }, window.location.origin);
+        } catch {
+          failPingRoute(record);
+        }
+      } catch {
+        failPingRoute(record);
+      }
+      return;
+    }
+
+    if (type === 'SR_INFER_VIDEO_FRAMES') {
+      const jobId = data.jobId ?? null;
+      const record = registerInferRoute(origin, requestId, jobId);
+      try {
+        const target = await ensureInferFrame();
+        if (!target || !inferFrame || inferFrame.contentWindow !== target) {
+          failVideoRoute(record);
+          return;
+        }
+        const transfer = collectFrameTransferables(data);
+        try {
+          target.postMessage({ ...data }, window.location.origin, transfer);
+        } catch {
+          failVideoRoute(record);
+        }
+      } catch {
+        failVideoRoute(record);
+      }
+      return;
+    }
+
+    if (type === 'SR_INFER_CANCEL') {
+      const jobId = data.jobId ?? null;
+      if (!inferFrame && !inferReadyPromise) {
+        clearMatchingInferRoutes(requestId, jobId);
+        return;
+      }
+      try {
+        const target = await ensureInferFrame();
+        if (!target || !inferFrame || inferFrame.contentWindow !== target) {
+          clearMatchingInferRoutes(requestId, jobId);
+          return;
+        }
+        target.postMessage({ ...data }, window.location.origin);
+      } catch {
+        clearMatchingInferRoutes(requestId, jobId);
+      }
       return;
     }
 
@@ -264,6 +642,11 @@ function initRelay() {
   };
 
   window.addEventListener('message', event => {
+    const childWindow = inferFrame?.contentWindow || null;
+    if (childWindow && event.source === childWindow && event.origin === window.location.origin) {
+      handleInferMessage(event);
+      return;
+    }
     if (event.source !== window.parent) return;
     if (!isAllowedRelayOrigin(event.origin)) return;
     const data = event.data;
