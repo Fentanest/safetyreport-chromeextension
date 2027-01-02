@@ -499,6 +499,11 @@ test('relay.html lazily mounts infer.html for studio and bridges real ONNX frame
     assert.deepEqual(inferWar.matches, PORTAL_MATCHES);
     assert.equal(inferWar.use_dynamic_url, true);
     assert.deepEqual(builtManifest.web_accessible_resources, sourceManifest.web_accessible_resources);
+    assert.equal(
+      execFileSync('git', ['diff', '--', 'manifest.json'], { cwd: root, encoding: 'utf8' }),
+      '',
+      'manifest.json must remain unchanged (0 lines modified)',
+    );
 
     context = await chromium.launchPersistentContext(profileDir, {
       executablePath: executable,
@@ -538,9 +543,20 @@ test('relay.html lazily mounts infer.html for studio and bridges real ONNX frame
       const relayWin = document.getElementById('relay').contentWindow;
       const seen = [];
       const listener = event => {
-        if (event.data && event.data.requestId === 'evil-infer-frames') seen.push(event.data);
+        if (!event.data) return;
+        if (event.data.requestId === 'evil-infer-ping'
+          || event.data.requestId === 'evil-infer-frames'
+          || event.data.type === 'SR_INFER_PONG') {
+          seen.push(event.data);
+        }
       };
       window.addEventListener('message', listener);
+      try {
+        relayWin.postMessage({
+          type: 'SR_INFER_PING',
+          requestId: 'evil-infer-ping',
+        }, '*');
+      } catch {}
       try {
         relayWin.postMessage({
           type: 'SR_INFER_VIDEO_FRAMES',
@@ -553,9 +569,13 @@ test('relay.html lazily mounts infer.html for studio and bridges real ONNX frame
       } catch {}
       await new Promise(resolvePromise => setTimeout(resolvePromise, 900));
       window.removeEventListener('message', listener);
-      return { ready: (window.__relayEvents || []).filter(event => event.data?.type === 'SR_RELAY_READY').length, responseCount: seen.length };
+      return {
+        ready: (window.__relayEvents || []).filter(event => event.data?.type === 'SR_RELAY_READY').length,
+        pingResponseCount: seen.filter(data => data.requestId === 'evil-infer-ping' || data.type === 'SR_INFER_PONG').length,
+        responseCount: seen.length,
+      };
     });
-    assert.deepEqual(evilResult, { ready: 0, responseCount: 0 });
+    assert.deepEqual(evilResult, { ready: 0, pingResponseCount: 0, responseCount: 0 });
     const evilRelayFrame = findRelayFrame(evil);
     if (evilRelayFrame) {
       assert.equal(
@@ -585,6 +605,14 @@ test('relay.html lazily mounts infer.html for studio and bridges real ONNX frame
     await relayFrame.evaluate(() => {
       window.dispatchEvent(new MessageEvent('message', {
         data: {
+          type: 'SR_INFER_PING',
+          requestId: 'synthetic-evil-ping',
+        },
+        origin: 'https://evil.example',
+        source: window.parent,
+      }));
+      window.dispatchEvent(new MessageEvent('message', {
+        data: {
           type: 'SR_INFER_VIDEO_FRAMES',
           requestId: 'synthetic-evil-infer',
           jobId: 'synthetic-evil-job',
@@ -603,10 +631,86 @@ test('relay.html lazily mounts infer.html for studio and bridges real ONNX frame
       'disallowed origin message must not create the infer child frame',
     );
     assert.equal(
-      await studio.evaluate(() => (window.__relayEvents || []).filter(event => event.data?.requestId === 'synthetic-evil-infer').length),
+      await studio.evaluate(() => (window.__relayEvents || []).filter(
+        event => event.data?.requestId === 'synthetic-evil-infer'
+          || event.data?.requestId === 'synthetic-evil-ping'
+          || event.data?.type === 'SR_INFER_PONG',
+      ).length),
       0,
       'disallowed origin message must receive no response',
     );
+
+    const inferPingResult = await studio.evaluate(() => new Promise((resolvePromise, rejectPromise) => {
+      const relayWin = document.getElementById('relay').contentWindow;
+      const timer = setTimeout(() => {
+        window.removeEventListener('message', onMessage);
+        rejectPromise(new Error('TIMEOUT SR_INFER_PING'));
+      }, 30000);
+      const onMessage = event => {
+        if (event.source !== relayWin) return;
+        const data = event.data;
+        if (!data || data.type !== 'SR_INFER_PONG' || data.requestId !== 'studio-infer-ping-1') return;
+        clearTimeout(timer);
+        window.removeEventListener('message', onMessage);
+        resolvePromise({ origin: event.origin, data });
+      };
+      window.addEventListener('message', onMessage);
+      relayWin.postMessage({ type: 'SR_INFER_PING', requestId: 'studio-infer-ping-1' }, '*');
+    }));
+    assert.equal(inferPingResult.origin, `chrome-extension://${extensionId}`);
+    assert.deepEqual(inferPingResult.data, {
+      type: 'SR_INFER_PONG',
+      requestId: 'studio-infer-ping-1',
+      ok: true,
+      wasmReady: true,
+    });
+
+    const frameInfoAfterPing = await relayFrame.evaluate(() => {
+      const frames = [...document.querySelectorAll('iframe')];
+      window.__mountedInferFrame = frames[0] || null;
+      return {
+        total: frames.length,
+        inferCount: frames.filter(frame => (frame.getAttribute('src') || '').includes('infer.html')).length,
+        details: frames.map(frame => ({
+          src: frame.getAttribute('src'),
+          ariaHidden: frame.getAttribute('aria-hidden'),
+          tabIndex: frame.tabIndex,
+          dataFlag: frame.getAttribute('data-sr-infer-frame'),
+          display: frame.style.display,
+        })),
+      };
+    });
+    assert.equal(frameInfoAfterPing.total, 1);
+    assert.equal(frameInfoAfterPing.inferCount, 1);
+    assert.equal(frameInfoAfterPing.details[0].src.includes('infer.html'), true);
+    assert.equal(frameInfoAfterPing.details[0].ariaHidden, 'true');
+    assert.equal(frameInfoAfterPing.details[0].tabIndex, -1);
+    assert.equal(frameInfoAfterPing.details[0].dataFlag, '1');
+    assert.equal(frameInfoAfterPing.details[0].display, 'none');
+
+    const keylessPingResult = await studio.evaluate(() => new Promise((resolvePromise, rejectPromise) => {
+      const relayWin = document.getElementById('relay').contentWindow;
+      const timer = setTimeout(() => {
+        window.removeEventListener('message', onMessage);
+        rejectPromise(new Error('TIMEOUT keyless SR_INFER_PING'));
+      }, 15000);
+      const onMessage = event => {
+        if (event.source !== relayWin) return;
+        const data = event.data;
+        if (!data || data.type !== 'SR_INFER_PONG' || data.requestId !== null) return;
+        clearTimeout(timer);
+        window.removeEventListener('message', onMessage);
+        resolvePromise(data);
+      };
+      window.addEventListener('message', onMessage);
+      relayWin.postMessage({ type: 'SR_INFER_PING' }, '*');
+    }));
+    assert.deepEqual(keylessPingResult, {
+      type: 'SR_INFER_PONG',
+      requestId: null,
+      ok: true,
+      wasmReady: true,
+    });
 
     await studio.evaluate(() => {
       window.__inferEvents = [];
@@ -819,6 +923,7 @@ test('relay.html lazily mounts infer.html for studio and bridges real ONNX frame
       return {
         total: frames.length,
         inferCount: frames.filter(frame => (frame.getAttribute('src') || '').includes('infer.html')).length,
+        sameAsAfterPing: frames.length === 1 && frames[0] === window.__mountedInferFrame,
         details: frames.map(frame => ({
           src: frame.getAttribute('src'),
           ariaHidden: frame.getAttribute('aria-hidden'),
@@ -830,6 +935,7 @@ test('relay.html lazily mounts infer.html for studio and bridges real ONNX frame
     });
     assert.equal(frameInfoAfterFirst.total, 1);
     assert.equal(frameInfoAfterFirst.inferCount, 1);
+    assert.equal(frameInfoAfterFirst.sameAsAfterPing, true, 'SR_INFER_VIDEO_FRAMES must reuse the iframe mounted by SR_INFER_PING');
     assert.equal(frameInfoAfterFirst.details[0].src.includes('infer.html'), true);
     assert.equal(frameInfoAfterFirst.details[0].ariaHidden, 'true');
     assert.equal(frameInfoAfterFirst.details[0].tabIndex, -1);
@@ -939,6 +1045,11 @@ test('relay.html lazily mounts infer.html for studio and bridges real ONNX frame
       true,
       `cancel result must reach studio: ${JSON.stringify(cancelSummary)}`,
     );
+    const frameAfterCancel = await relayFrame.evaluate(() => {
+      const frames = [...document.querySelectorAll('iframe[src*="infer.html"]')];
+      return { count: frames.length, sameAsAfterPing: frames.length === 1 && frames[0] === window.__mountedInferFrame };
+    });
+    assert.deepEqual(frameAfterCancel, { count: 1, sameAsAfterPing: true });
 
     // 5. Only the allowed mock studio host may see HTTP(S) traffic; inference assets stay on the extension origin.
     const externalHttp = studioRequests.filter(url => /^https?:\/\//.test(url) && !url.startsWith('https://safemap.worklazy.net/'));
@@ -968,6 +1079,238 @@ test('relay.html lazily mounts infer.html for studio and bridges real ONNX frame
     if (context) await context.close().catch(() => {});
     await rm(baseDir, { recursive: true, force: true });
   }
+});
+
+test('relay.js handles SR_INFER_PING failure and prevents SR_INFER_CANCEL and failInferFrame route leaks', async () => {
+  const savedWindow = globalThis.window;
+  const savedDocument = globalThis.document;
+  const savedChrome = globalThis.chrome;
+  const EXT_ORIGIN = 'chrome-extension://abcdefghijklmnopabcdefghijklmnop';
+  const STUDIO_ORIGIN = 'https://safemap.worklazy.net';
+
+  let importSeq = 0;
+  async function withMockRelay(fn) {
+    const parentMessages = [];
+    const childMessages = [];
+    const windowListeners = [];
+    const createdIframes = [];
+    const parentWindow = {
+      postMessage(payload, targetOrigin) {
+        parentMessages.push({ payload, targetOrigin });
+      },
+    };
+    const mockWindow = {
+      parent: parentWindow,
+      location: { origin: EXT_ORIGIN },
+      addEventListener(type, listener) {
+        if (type === 'message') windowListeners.push(listener);
+      },
+    };
+    const mockDocument = {
+      referrer: `${STUDIO_ORIGIN}/studio`,
+      body: {
+        appendChild(node) {
+          createdIframes.push(node);
+        },
+      },
+      createElement(tag) {
+        assert.equal(tag, 'iframe');
+        const attrs = new Map();
+        const errorListeners = [];
+        const childWin = {
+          postMessage(payload, targetOrigin) {
+            childMessages.push({ payload, targetOrigin });
+          },
+        };
+        return {
+          tabIndex: 0,
+          style: {},
+          contentWindow: childWin,
+          removed: false,
+          setAttribute(key, value) { attrs.set(key, String(value)); },
+          getAttribute(key) { return attrs.get(key) ?? null; },
+          addEventListener(type, listener) {
+            if (type === 'error') errorListeners.push(listener);
+          },
+          triggerError() {
+            for (const listener of errorListeners) listener();
+          },
+          remove() {
+            this.removed = true;
+          },
+        };
+      },
+    };
+    globalThis.window = mockWindow;
+    globalThis.document = mockDocument;
+    globalThis.chrome = {
+      runtime: {
+        getURL: path => `${EXT_ORIGIN}/${path}`,
+      },
+    };
+    const emitFromParent = async (data, origin = STUDIO_ORIGIN) => {
+      for (const listener of windowListeners) {
+        listener({ source: parentWindow, origin, data });
+      }
+      await new Promise(resolvePromise => setImmediate(resolvePromise));
+    };
+    const emitFromChild = async (iframe, data, origin = EXT_ORIGIN) => {
+      for (const listener of windowListeners) {
+        listener({ source: iframe.contentWindow, origin, data });
+      }
+      await new Promise(resolvePromise => setImmediate(resolvePromise));
+    };
+    try {
+      await import(`../src/relay.js?unit-ping-cancel=${++importSeq}`);
+      await fn({ parentMessages, childMessages, createdIframes, emitFromParent, emitFromChild });
+    } finally {
+      for (const iframe of createdIframes) {
+        if (!iframe.removed) iframe.triggerError();
+      }
+      globalThis.window = savedWindow;
+      globalThis.document = savedDocument;
+      globalThis.chrome = savedChrome;
+    }
+  }
+
+  // 1. failInferFrame cleans up pending SR_INFER_PING (with and without requestId) and SR_INFER_VIDEO_FRAMES once.
+  await withMockRelay(async ({ parentMessages, createdIframes, emitFromParent }) => {
+    parentMessages.length = 0;
+    await emitFromParent({ type: 'SR_INFER_PING', requestId: 'ping-fail-1' });
+    await emitFromParent({ type: 'SR_INFER_PING' });
+    await emitFromParent({
+      type: 'SR_INFER_VIDEO_FRAMES',
+      requestId: 'vid-fail-1',
+      jobId: 'job-fail-1',
+      frames: [],
+    });
+    assert.equal(createdIframes.length, 1);
+    createdIframes[0].triggerError();
+    await new Promise(resolvePromise => setImmediate(resolvePromise));
+
+    const pongs = parentMessages.filter(entry => entry.payload.type === 'SR_INFER_PONG').map(entry => entry.payload);
+    assert.deepEqual(pongs, [
+      {
+        type: 'SR_INFER_PONG',
+        requestId: 'ping-fail-1',
+        ok: false,
+        wasmReady: false,
+        errorCode: 'INFER_FRAME_UNAVAILABLE',
+      },
+      {
+        type: 'SR_INFER_PONG',
+        requestId: null,
+        ok: false,
+        wasmReady: false,
+        errorCode: 'INFER_FRAME_UNAVAILABLE',
+      },
+    ]);
+    const videoErrors = parentMessages.filter(entry => entry.payload.type === 'SR_INFER_VIDEO_RESULT').map(entry => entry.payload);
+    assert.equal(videoErrors.length, 1);
+    assert.equal(videoErrors[0].requestId, 'vid-fail-1');
+    assert.equal(videoErrors[0].jobId, 'job-fail-1');
+    assert.equal(videoErrors[0].ok, false);
+    assert.equal(videoErrors[0].done, true);
+    assert.equal(videoErrors[0].errorCode, 'INFER_FRAME_UNAVAILABLE');
+  });
+
+  // 2. SR_INFER_CANCEL cleans matching inferRoutes (by jobId, by requestId, and clear-all) when child contentWindow is gone.
+  await withMockRelay(async ({ parentMessages, childMessages, createdIframes, emitFromParent, emitFromChild }) => {
+    parentMessages.length = 0;
+    await emitFromParent({ type: 'SR_INFER_PING' });
+    assert.equal(createdIframes.length, 1);
+    const iframe = createdIframes[0];
+    const savedChildWin = iframe.contentWindow;
+    await emitFromChild(iframe, { type: 'SR_INFER_READY' });
+    assert.equal(childMessages.length, 1);
+    assert.equal(childMessages[0].payload.type, 'SR_INFER_PING');
+    assert.match(childMessages[0].payload.requestId, /^sr-infer-ping-\d+$/);
+    await emitFromChild(iframe, {
+      type: 'SR_INFER_PONG',
+      requestId: childMessages[0].payload.requestId,
+      ok: true,
+      wasmReady: true,
+    });
+    assert.deepEqual(parentMessages[0].payload, {
+      type: 'SR_INFER_PONG',
+      requestId: null,
+      ok: true,
+      wasmReady: true,
+    });
+    // Replay of the same SR_INFER_PONG must be ignored because the route was deleted on first pong.
+    parentMessages.length = 0;
+    await emitFromChild(iframe, {
+      type: 'SR_INFER_PONG',
+      requestId: childMessages[0].payload.requestId,
+      ok: true,
+      wasmReady: true,
+    });
+    assert.equal(parentMessages.length, 0);
+
+    // Register three video routes, then drop contentWindow so SR_INFER_CANCEL cannot forward to child.
+    await emitFromParent({ type: 'SR_INFER_VIDEO_FRAMES', requestId: 'r-by-job', jobId: 'j-by-job', frames: [] });
+    await emitFromParent({ type: 'SR_INFER_VIDEO_FRAMES', requestId: 'r-by-req', jobId: 'j-by-req', frames: [] });
+    await emitFromParent({ type: 'SR_INFER_VIDEO_FRAMES', requestId: 'r-all', jobId: 'j-all', frames: [] });
+    iframe.contentWindow = null;
+
+    await emitFromParent({ type: 'SR_INFER_CANCEL', jobId: 'j-by-job' });
+    await emitFromParent({ type: 'SR_INFER_CANCEL', requestId: 'r-by-req' });
+
+    // Restore contentWindow to prove those two routes were completely removed (both r: and j: keys), while r-all remains until clear-all.
+    iframe.contentWindow = savedChildWin;
+    await emitFromChild(iframe, { type: 'SR_INFER_VIDEO_RESULT', requestId: 'r-by-job', done: false, ok: true });
+    await emitFromChild(iframe, { type: 'SR_INFER_VIDEO_RESULT', jobId: 'j-by-req', done: false, ok: true });
+    assert.equal(parentMessages.length, 0, 'cancelled routes with missing contentWindow must not remain in inferRoutes');
+
+    // Clear-all SR_INFER_CANCEL (no requestId and no jobId) removes remaining routes when contentWindow is gone.
+    iframe.contentWindow = null;
+    await emitFromParent({ type: 'SR_INFER_CANCEL' });
+    iframe.contentWindow = savedChildWin;
+    await emitFromChild(iframe, { type: 'SR_INFER_VIDEO_RESULT', requestId: 'r-all', jobId: 'j-all', done: false, ok: true });
+    assert.equal(parentMessages.length, 0, 'omitted requestId/jobId SR_INFER_CANCEL must clear all inferRoutes');
+
+    // Throwing postMessage on SR_INFER_PING and SR_INFER_CANCEL cleans up routes immediately.
+    await emitFromParent({ type: 'SR_INFER_VIDEO_FRAMES', requestId: 'r-throw', jobId: 'j-throw', frames: [] });
+    parentMessages.length = 0;
+    const origPostMessage = savedChildWin.postMessage;
+    savedChildWin.postMessage = () => {
+      throw new Error('CHILD_POST_FAILED');
+    };
+    await emitFromParent({ type: 'SR_INFER_PING', requestId: 'ping-throw' });
+    await emitFromParent({ type: 'SR_INFER_CANCEL', requestId: 'r-throw' });
+    savedChildWin.postMessage = origPostMessage;
+    assert.deepEqual(parentMessages.map(entry => entry.payload), [{
+      type: 'SR_INFER_PONG',
+      requestId: 'ping-throw',
+      ok: false,
+      wasmReady: false,
+      errorCode: 'INFER_FRAME_UNAVAILABLE',
+    }]);
+    parentMessages.length = 0;
+    await emitFromChild(iframe, { type: 'SR_INFER_VIDEO_RESULT', requestId: 'r-throw', jobId: 'j-throw', done: false, ok: true });
+    assert.equal(parentMessages.length, 0, 'throwing SR_INFER_CANCEL postMessage must clean matching inferRoutes');
+
+    // Post-ready failInferFrame cleans in-flight ping and video routes.
+    await emitFromParent({ type: 'SR_INFER_PING', requestId: 'ping-inflight' });
+    await emitFromParent({ type: 'SR_INFER_VIDEO_FRAMES', requestId: 'r-inflight', jobId: 'j-inflight', frames: [] });
+    parentMessages.length = 0;
+    iframe.triggerError();
+    await new Promise(resolvePromise => setImmediate(resolvePromise));
+    assert.equal(
+      parentMessages.some(entry => entry.payload.type === 'SR_INFER_PONG'
+        && entry.payload.requestId === 'ping-inflight'
+        && entry.payload.ok === false
+        && entry.payload.wasmReady === false
+        && entry.payload.errorCode === 'INFER_FRAME_UNAVAILABLE'),
+      true,
+    );
+    assert.equal(
+      parentMessages.some(entry => entry.payload.type === 'SR_INFER_VIDEO_RESULT'
+        && entry.payload.requestId === 'r-inflight'
+        && entry.payload.errorCode === 'INFER_FRAME_UNAVAILABLE'),
+      true,
+    );
+  });
 });
 
 function deterministicBytes(length) {
