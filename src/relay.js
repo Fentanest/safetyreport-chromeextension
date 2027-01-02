@@ -42,6 +42,69 @@ function relayOwnerId() {
   return `relay-${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
 }
 
+const INFER_FRAME_TIMEOUT_MS = 15000;
+
+function addTransferableBuffer(target, value) {
+  if (value === null || value === undefined) return;
+  if (value instanceof ArrayBuffer) {
+    if (value.byteLength > 0) target.add(value);
+    return;
+  }
+  if (typeof ArrayBuffer !== 'undefined' && ArrayBuffer.isView(value)) {
+    const buffer = value.buffer;
+    if (buffer instanceof ArrayBuffer && value.byteLength > 0
+      && value.byteOffset === 0 && value.byteLength === buffer.byteLength) {
+      target.add(buffer);
+    }
+  }
+}
+
+function collectFrameTransferables(data) {
+  const transferables = new Set();
+  const frames = Array.isArray(data?.frames) ? data.frames : [];
+  for (const frame of frames) {
+    if (!frame || typeof frame !== 'object') continue;
+    if (typeof ImageBitmap !== 'undefined' && frame.bitmap instanceof ImageBitmap) {
+      transferables.add(frame.bitmap);
+    }
+    addTransferableBuffer(transferables, frame.buffer);
+    addTransferableBuffer(transferables, frame.data);
+    addTransferableBuffer(transferables, frame.arrayBuffer);
+    addTransferableBuffer(transferables, frame.bytes);
+    addTransferableBuffer(transferables, frame.rgba);
+  }
+  return [...transferables];
+}
+
+function collectResultTransferables(data) {
+  const transferables = new Set();
+  const visited = new WeakSet();
+  const visit = value => {
+    if (!value || typeof value !== 'object') return;
+    if (value instanceof ArrayBuffer) {
+      if (value.byteLength > 0) transferables.add(value);
+      return;
+    }
+    if (typeof ImageBitmap !== 'undefined' && value instanceof ImageBitmap) {
+      transferables.add(value);
+      return;
+    }
+    if (ArrayBuffer.isView(value)) {
+      addTransferableBuffer(transferables, value);
+      return;
+    }
+    if (visited.has(value)) return;
+    visited.add(value);
+    if (Array.isArray(value)) {
+      for (const item of value) visit(item);
+      return;
+    }
+    for (const key of Object.keys(value)) visit(value[key]);
+  };
+  visit(data);
+  return [...transferables];
+}
+
 function initRelay() {
   if (window.__srRelayV1Active) return;
   window.__srRelayV1Active = true;
@@ -50,6 +113,13 @@ function initRelay() {
   let port = null;
   let portSeq = 0;
   const pendingPort = new Map();
+
+  let inferFrame = null;
+  let inferReadyPromise = null;
+  let inferReadyResolve = null;
+  let inferReadyReject = null;
+  let inferReadyTimer = null;
+  const inferRoutes = new Map();
 
   const postToParent = (origin, payload, transfer = []) => {
     if (!isAllowedRelayOrigin(origin)) return;
@@ -146,6 +216,144 @@ function initRelay() {
     postToParent(origin, { type: `${type}_RESULT`, requestId, ok: false, error: code });
   };
 
+  const removeInferRoute = record => {
+    if (!record) return;
+    for (const key of record.keys) {
+      if (inferRoutes.get(key) === record) inferRoutes.delete(key);
+    }
+  };
+
+  const registerInferRoute = (origin, requestId, jobId) => {
+    const record = { origin, requestId, jobId, keys: [] };
+    if (requestId !== null && requestId !== undefined) {
+      const key = `r:${String(requestId)}`;
+      record.keys.push(key);
+      inferRoutes.set(key, record);
+    }
+    if (jobId !== null && jobId !== undefined) {
+      const key = `j:${String(jobId)}`;
+      if (!record.keys.includes(key)) {
+        record.keys.push(key);
+        inferRoutes.set(key, record);
+      }
+    }
+    return record;
+  };
+
+  const resetInferFrame = () => {
+    if (inferReadyTimer !== null) {
+      clearTimeout(inferReadyTimer);
+      inferReadyTimer = null;
+    }
+    const frame = inferFrame;
+    inferFrame = null;
+    inferReadyPromise = null;
+    inferReadyResolve = null;
+    inferReadyReject = null;
+    if (frame) {
+      try {
+        frame.remove();
+      } catch {
+        // 문서에서 이미 빠졌으면 더 지울 것이 없다.
+      }
+    }
+  };
+
+  const failInferFrame = () => {
+    const reject = inferReadyReject;
+    resetInferFrame();
+    if (typeof reject === 'function') {
+      const error = new Error('INFER_FRAME_UNAVAILABLE');
+      error.code = 'INFER_FRAME_UNAVAILABLE';
+      reject(error);
+    }
+  };
+
+  const ensureInferFrame = () => {
+    if (inferFrame && inferReadyPromise) return inferReadyPromise;
+    if (typeof document === 'undefined' || typeof document.createElement !== 'function') {
+      const error = new Error('INFER_FRAME_UNAVAILABLE');
+      error.code = 'INFER_FRAME_UNAVAILABLE';
+      return Promise.reject(error);
+    }
+    let inferUrl = 'infer.html';
+    try {
+      if (typeof chrome !== 'undefined' && chrome.runtime?.getURL) {
+        const resolved = chrome.runtime.getURL('infer.html');
+        if (typeof resolved === 'string' && resolved) inferUrl = resolved;
+      }
+    } catch {
+      // 확장 런타임 주소를 만들 수 없으면 상대 경로로 시도한다.
+    }
+    const iframe = document.createElement('iframe');
+    iframe.setAttribute('src', inferUrl);
+    iframe.setAttribute('data-sr-infer-frame', '1');
+    iframe.setAttribute('aria-hidden', 'true');
+    iframe.tabIndex = -1;
+    iframe.style.display = 'none';
+    const readyPromise = new Promise((resolve, reject) => {
+      inferReadyResolve = resolve;
+      inferReadyReject = reject;
+    });
+    readyPromise.catch(() => {});
+    inferFrame = iframe;
+    inferReadyPromise = readyPromise;
+    inferReadyTimer = setTimeout(() => {
+      inferReadyTimer = null;
+      failInferFrame();
+    }, INFER_FRAME_TIMEOUT_MS);
+    iframe.addEventListener('error', () => failInferFrame());
+    const host = document.body || document.documentElement;
+    if (!host) {
+      failInferFrame();
+      return readyPromise;
+    }
+    host.appendChild(iframe);
+    return readyPromise;
+  };
+
+  const markInferFrameReady = () => {
+    if (inferReadyTimer !== null) {
+      clearTimeout(inferReadyTimer);
+      inferReadyTimer = null;
+    }
+    const resolve = inferReadyResolve;
+    inferReadyResolve = null;
+    inferReadyReject = null;
+    if (typeof resolve === 'function') resolve(inferFrame?.contentWindow || null);
+  };
+
+  const handleInferMessage = event => {
+    const data = event.data;
+    if (!data || typeof data !== 'object') return;
+    if (data.type === 'SR_INFER_READY') {
+      markInferFrameReady();
+      return;
+    }
+    if (data.type !== 'SR_INFER_VIDEO_RESULT' && data.type !== 'SR_INFER_VIDEO_FRAMES_RESULT') return;
+    const requestId = data.requestId ?? null;
+    const jobId = data.jobId ?? null;
+    let record = null;
+    if (jobId !== null) record = inferRoutes.get(`j:${String(jobId)}`) || null;
+    if (!record && requestId !== null) record = inferRoutes.get(`r:${String(requestId)}`) || null;
+    if (!record) return;
+    if (!isAllowedRelayOrigin(record.origin)) {
+      removeInferRoute(record);
+      return;
+    }
+    const transfer = collectResultTransferables(data);
+    try {
+      postToParent(record.origin, data, transfer);
+    } catch {
+      try {
+        postToParent(record.origin, data);
+      } catch {
+        // 결과를 전달할 수 없으면 더 시도하지 않는다.
+      }
+    }
+    if (data.done === true || data.cancelled === true) removeInferRoute(record);
+  };
+
   const storeRpc = async (method, params) => {
     const payload = { type: 'DR_STORE_RPC', method };
     if (Array.isArray(params)) payload.args = params;
@@ -160,6 +368,54 @@ function initRelay() {
 
     if (type === 'SR_RELAY_PING') {
       postToParent(origin, { type: 'SR_RELAY_PONG', version: RELAY_VERSION, requestId });
+      return;
+    }
+
+    if (type === 'SR_INFER_VIDEO_FRAMES') {
+      const jobId = data.jobId ?? null;
+      const record = registerInferRoute(origin, requestId, jobId);
+      const failUnavailable = () => {
+        removeInferRoute(record);
+        postToParent(origin, {
+          type: 'SR_INFER_VIDEO_RESULT',
+          requestId,
+          jobId,
+          ok: false,
+          done: true,
+          errorCode: 'INFER_FRAME_UNAVAILABLE',
+          results: [],
+          tracks: [],
+          resolvedOsd: null,
+          elapsedMs: 0,
+        });
+      };
+      try {
+        const target = await ensureInferFrame();
+        if (!target || !inferFrame || inferFrame.contentWindow !== target) {
+          failUnavailable();
+          return;
+        }
+        const transfer = collectFrameTransferables(data);
+        try {
+          target.postMessage({ ...data }, window.location.origin, transfer);
+        } catch {
+          failUnavailable();
+        }
+      } catch {
+        failUnavailable();
+      }
+      return;
+    }
+
+    if (type === 'SR_INFER_CANCEL') {
+      if (!inferFrame && !inferReadyPromise) return;
+      try {
+        const target = await ensureInferFrame();
+        if (!target || !inferFrame || inferFrame.contentWindow !== target) return;
+        target.postMessage({ ...data }, window.location.origin);
+      } catch {
+        // 추론 프레임이 준비되지 않으면 취소할 작업도 없다.
+      }
       return;
     }
 
@@ -264,6 +520,11 @@ function initRelay() {
   };
 
   window.addEventListener('message', event => {
+    const childWindow = inferFrame?.contentWindow || null;
+    if (childWindow && event.source === childWindow && event.origin === window.location.origin) {
+      handleInferMessage(event);
+      return;
+    }
     if (event.source !== window.parent) return;
     if (!isAllowedRelayOrigin(event.origin)) return;
     const data = event.data;

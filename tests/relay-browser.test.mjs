@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, readdirSync } from 'node:fs';
-import { cp, mkdir, mkdtemp, readdir, rm, symlink, writeFile } from 'node:fs/promises';
+import { cp, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { chromium } from 'playwright-core';
@@ -469,6 +469,500 @@ test('relay.html rejects unlisted origins and streams multi-chunk blobs across p
 
     await portal2.close();
     await portal.close();
+    await studio.close();
+  } finally {
+    if (context) await context.close().catch(() => {});
+    await rm(baseDir, { recursive: true, force: true });
+  }
+});
+
+test('relay.html lazily mounts infer.html for studio and bridges real ONNX frame inference, frame reuse, cancel, and origin rejection', { timeout: 240000 }, async () => {
+  const executable = findChromiumExecutable();
+  const baseDir = await mkdtemp(join(tmpdir(), 'sr-relay-infer-'));
+  const profileDir = join(baseDir, 'profile');
+  await mkdir(profileDir, { recursive: true });
+  let context = null;
+  try {
+    const extensionDir = await prepareExtension(baseDir);
+    const sourceManifest = JSON.parse(await readFile(join(root, 'manifest.json'), 'utf8'));
+    const builtManifest = JSON.parse(await readFile(join(extensionDir, 'manifest.json'), 'utf8'));
+    const PORTAL_MATCHES = [
+      'http://www.safetyreport.go.kr/*',
+      'https://www.safetyreport.go.kr/*',
+      'http://safetyreport.go.kr/*',
+      'https://safetyreport.go.kr/*',
+    ];
+    assert.deepEqual(sourceManifest.permissions, ['storage', 'identity', 'clipboardWrite']);
+    assert.deepEqual(builtManifest.permissions, ['storage', 'identity', 'clipboardWrite']);
+    const inferWar = sourceManifest.web_accessible_resources[1];
+    assert.deepEqual(inferWar.resources.includes('infer.html'), true);
+    assert.deepEqual(inferWar.matches, PORTAL_MATCHES);
+    assert.equal(inferWar.use_dynamic_url, true);
+    assert.deepEqual(builtManifest.web_accessible_resources, sourceManifest.web_accessible_resources);
+
+    context = await chromium.launchPersistentContext(profileDir, {
+      executablePath: executable,
+      headless: true,
+      viewport: { width: 1280, height: 800 },
+      args: [
+        '--no-sandbox',
+        '--window-size=1280,800',
+        `--disable-extensions-except=${extensionDir}`,
+        `--load-extension=${extensionDir}`,
+      ],
+    });
+    const registered = context.waitForEvent('serviceworker');
+    registered.catch(() => {});
+    const worker = context.serviceWorkers()[0] || await registered;
+    const extensionId = new URL(worker.url()).host;
+    const html = pageHtml(extensionId);
+    await context.route('https://safemap.worklazy.net/**', route => route.fulfill({
+      status: 200, contentType: 'text/html; charset=utf-8', body: html,
+    }));
+    await context.route('https://evil.example/**', route => route.fulfill({
+      status: 200, contentType: 'text/html; charset=utf-8', body: html,
+    }));
+
+    const relayFrameUrl = `chrome-extension://${extensionId}/relay.html`;
+    const findRelayFrame = page => page.frames().find(frame => frame.url() === relayFrameUrl);
+
+    // 1. Unlisted origin cannot create the child infer frame or receive any response.
+    const evil = await context.newPage();
+    await evil.addInitScript(() => {
+      window.__relayEvents = [];
+      window.addEventListener('message', event => window.__relayEvents.push({ origin: event.origin, data: event.data }));
+    });
+    await evil.goto('https://evil.example/', { waitUntil: 'domcontentloaded' });
+    await evil.waitForTimeout(1200);
+    const evilResult = await evil.evaluate(async () => {
+      const relayWin = document.getElementById('relay').contentWindow;
+      const seen = [];
+      const listener = event => {
+        if (event.data && event.data.requestId === 'evil-infer-frames') seen.push(event.data);
+      };
+      window.addEventListener('message', listener);
+      try {
+        relayWin.postMessage({
+          type: 'SR_INFER_VIDEO_FRAMES',
+          requestId: 'evil-infer-frames',
+          jobId: 'evil-infer-job',
+          mode: 'plates',
+          priorityTMs: 0,
+          frames: [{ frameId: 'e0', tMs: 0, dataBase64: 'AAAA', mime: 'image/jpeg' }],
+        }, '*');
+      } catch {}
+      await new Promise(resolvePromise => setTimeout(resolvePromise, 900));
+      window.removeEventListener('message', listener);
+      return { ready: (window.__relayEvents || []).filter(event => event.data?.type === 'SR_RELAY_READY').length, responseCount: seen.length };
+    });
+    assert.deepEqual(evilResult, { ready: 0, responseCount: 0 });
+    const evilRelayFrame = findRelayFrame(evil);
+    if (evilRelayFrame) {
+      assert.equal(
+        await evilRelayFrame.evaluate(() => document.querySelectorAll('iframe[src*="infer.html"]').length),
+        0,
+        'evil origin must not create the infer child frame',
+      );
+    }
+    assert.equal(
+      evil.frames().filter(frame => frame.url().includes('infer.html')).length,
+      0,
+      'evil page must not hold an infer child frame',
+    );
+    await evil.close();
+
+    // 2. Studio origin: lazy mount, Transferable frames, progressive results, reuse, cancel, network isolation.
+    const studioRequests = [];
+    context.on('request', request => studioRequests.push(request.url()));
+    const studio = await openPage(context, 'https://safemap.worklazy.net/studio', extensionId);
+    const relayFrame = findRelayFrame(studio);
+    assert.ok(relayFrame, 'relay frame exists on studio page');
+    const initialInferFrameCount = await relayFrame.evaluate(
+      () => document.querySelectorAll('iframe[src*="infer.html"]').length,
+    );
+    assert.equal(initialInferFrameCount, 0, 'infer child frame must not exist before the first request');
+
+    await relayFrame.evaluate(() => {
+      window.dispatchEvent(new MessageEvent('message', {
+        data: {
+          type: 'SR_INFER_VIDEO_FRAMES',
+          requestId: 'synthetic-evil-infer',
+          jobId: 'synthetic-evil-job',
+          mode: 'plates',
+          priorityTMs: 0,
+          frames: [],
+        },
+        origin: 'https://evil.example',
+        source: window.parent,
+      }));
+    });
+    await studio.waitForTimeout(300);
+    assert.equal(
+      await relayFrame.evaluate(() => document.querySelectorAll('iframe[src*="infer.html"]').length),
+      0,
+      'disallowed origin message must not create the infer child frame',
+    );
+    assert.equal(
+      await studio.evaluate(() => (window.__relayEvents || []).filter(event => event.data?.requestId === 'synthetic-evil-infer').length),
+      0,
+      'disallowed origin message must receive no response',
+    );
+
+    await studio.evaluate(() => {
+      window.__inferEvents = [];
+      const relayWin = document.getElementById('relay').contentWindow;
+      window.addEventListener('message', event => {
+        if (event.source !== relayWin) return;
+        const data = event.data;
+        if (!data || (data.type !== 'SR_INFER_VIDEO_RESULT' && data.type !== 'SR_INFER_VIDEO_FRAMES_RESULT')) return;
+        window.__inferEvents.push({
+          requestId: data.requestId,
+          jobId: data.jobId,
+          type: data.type,
+          ok: data.ok,
+          done: data.done,
+          cancelled: data.cancelled,
+          errorCode: data.errorCode,
+          progress: data.progress,
+          processedFrames: data.processedFrames,
+          totalFrames: data.totalFrames,
+          results: data.results,
+          tracks: data.tracks,
+        });
+      });
+    });
+
+    await studio.evaluate(async () => {
+      await document.fonts.ready;
+      const canvas = document.createElement('canvas');
+      canvas.width = 1280;
+      canvas.height = 720;
+      const ctx = canvas.getContext('2d');
+      const rounded = (x, y, w, h, r) => {
+        ctx.beginPath();
+        ctx.moveTo(x + r, y);
+        ctx.lineTo(x + w - r, y);
+        ctx.quadraticCurveTo(x + w, y, x + w, y + r);
+        ctx.lineTo(x + w, y + h - r);
+        ctx.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
+        ctx.lineTo(x + r, y + h);
+        ctx.quadraticCurveTo(x, y + h, x, y + h - r);
+        ctx.lineTo(x, y + r);
+        ctx.quadraticCurveTo(x, y, x + r, y);
+        ctx.closePath();
+      };
+      const sky = ctx.createLinearGradient(0, 0, 0, 720);
+      sky.addColorStop(0, '#a9bdd0');
+      sky.addColorStop(0.52, '#dfe6ec');
+      sky.addColorStop(0.53, '#73777c');
+      sky.addColorStop(1, '#3d4145');
+      ctx.fillStyle = sky;
+      ctx.fillRect(0, 0, 1280, 720);
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.35)';
+      ctx.fillRect(0, 376, 1280, 8);
+      ctx.fillStyle = 'rgba(0, 0, 0, 0.32)';
+      ctx.beginPath();
+      ctx.ellipse(640, 650, 470, 44, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      const body = ctx.createLinearGradient(0, 200, 0, 610);
+      body.addColorStop(0, '#4a5662');
+      body.addColorStop(0.45, '#2f3842');
+      body.addColorStop(1, '#1b2026');
+      ctx.fillStyle = body;
+      rounded(220, 205, 840, 395, 42);
+      ctx.fill();
+
+      ctx.fillStyle = '#161b21';
+      ctx.beginPath();
+      ctx.moveTo(355, 238);
+      ctx.lineTo(925, 238);
+      ctx.lineTo(875, 345);
+      ctx.lineTo(405, 345);
+      ctx.closePath();
+      ctx.fill();
+      ctx.fillStyle = 'rgba(210, 228, 242, 0.22)';
+      ctx.beginPath();
+      ctx.moveTo(380, 248);
+      ctx.lineTo(900, 248);
+      ctx.lineTo(870, 292);
+      ctx.lineTo(410, 292);
+      ctx.closePath();
+      ctx.fill();
+
+      ctx.fillStyle = '#9f1f24';
+      rounded(242, 390, 180, 68, 15);
+      ctx.fill();
+      rounded(858, 390, 180, 68, 15);
+      ctx.fill();
+      ctx.fillStyle = 'rgba(255, 170, 160, 0.45)';
+      rounded(260, 400, 100, 18, 8);
+      ctx.fill();
+      rounded(920, 400, 100, 18, 8);
+      ctx.fill();
+
+      ctx.fillStyle = '#262c33';
+      rounded(240, 520, 800, 68, 24);
+      ctx.fill();
+      ctx.fillStyle = '#181c20';
+      rounded(408, 425, 464, 124, 18);
+      ctx.fill();
+
+      ctx.fillStyle = '#f7f7f4';
+      rounded(430, 440, 420, 96, 10);
+      ctx.fill();
+      ctx.lineWidth = 4;
+      ctx.strokeStyle = '#151515';
+      rounded(430, 440, 420, 96, 10);
+      ctx.stroke();
+
+      ctx.fillStyle = '#6f757b';
+      ctx.beginPath();
+      ctx.arc(462, 452, 6, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.beginPath();
+      ctx.arc(818, 452, 6, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.fillStyle = '#0b0b0b';
+      ctx.font = '700 62px "Noto Sans CJK KR", "Noto Sans KR", sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText('123가4568', 640, 491);
+      window.__srTestCanvas = canvas;
+
+      const bitmap = await createImageBitmap(canvas);
+      const jpegBuffer = await new Promise((resolvePromise, rejectPromise) => {
+        canvas.toBlob(blob => {
+          if (!blob) {
+            rejectPromise(new Error('toBlob failed'));
+            return;
+          }
+          blob.arrayBuffer().then(resolvePromise, rejectPromise);
+        }, 'image/jpeg', 0.95);
+      });
+      const relayWin = document.getElementById('relay').contentWindow;
+      relayWin.postMessage({
+        type: 'SR_INFER_VIDEO_FRAMES',
+        requestId: 'studio-infer-req-1',
+        jobId: 'studio-infer-job-1',
+        mode: 'plates',
+        priorityTMs: 1000,
+        frames: [
+          { frameId: 'f0', tMs: 0, bitmap },
+          { frameId: 'f1', tMs: 1000, buffer: jpegBuffer, mime: 'image/jpeg' },
+        ],
+      }, '*', [bitmap, jpegBuffer]);
+    });
+
+    await studio.waitForFunction(
+      () => (window.__inferEvents || []).some(event => event.requestId === 'studio-infer-req-1' && event.done === true),
+      null,
+      { timeout: 120000 },
+    );
+    const firstSummary = await studio.evaluate(() => {
+      const events = (window.__inferEvents || []).filter(event => event.requestId === 'studio-infer-req-1');
+      return events.map(event => ({
+        type: event.type,
+        requestId: event.requestId,
+        jobId: event.jobId,
+        ok: event.ok,
+        done: event.done,
+        cancelled: event.cancelled,
+        errorCode: event.errorCode,
+        progress: event.progress,
+        processedFrames: event.processedFrames,
+        totalFrames: event.totalFrames,
+        results: Array.isArray(event.results)
+          ? event.results.map(result => ({
+            frameId: result.frameId,
+            plates: Array.isArray(result.plates) ? result.plates.map(plate => plate.text) : [],
+          }))
+          : [],
+        tracks: Array.isArray(event.tracks)
+          ? event.tracks.map(track => ({
+            plate: track.plate,
+            frameCount: track.frameCount,
+            bestCropRgbaLength: track.bestCrop?.rgba ? track.bestCrop.rgba.length : 0,
+            bestCropRgbaType: track.bestCrop?.rgba ? Object.prototype.toString.call(track.bestCrop.rgba) : '',
+          }))
+          : [],
+      }));
+    });
+    assert.ok(firstSummary.length >= 2, `expected progressive and final results, got ${firstSummary.length}: ${JSON.stringify(firstSummary.map(event => ({ done: event.done, progress: event.progress, ok: event.ok, errorCode: event.errorCode, type: event.type })))}`);
+    const intermediate = firstSummary.find(event => event.done === false);
+    assert.ok(intermediate, 'intermediate progressive result must reach the studio');
+    assert.equal(intermediate.type, 'SR_INFER_VIDEO_RESULT');
+    assert.equal(intermediate.progress, 0.5);
+    assert.equal(intermediate.processedFrames, 1);
+    assert.equal(intermediate.totalFrames, 2);
+    assert.equal(intermediate.ok, true);
+    const finalEvent = firstSummary.find(event => event.done === true);
+    assert.ok(finalEvent, 'final result must reach the studio');
+    assert.equal(finalEvent.type, 'SR_INFER_VIDEO_RESULT');
+    assert.equal(finalEvent.ok, true);
+    assert.equal(finalEvent.errorCode, null);
+    assert.equal(finalEvent.results.length, 2);
+    const plates = finalEvent.results.flatMap(result => result.plates);
+    assert.equal(plates.includes('123가4568'), true, `expected real plate 123가4568, got ${JSON.stringify(plates)}`);
+    assert.ok(finalEvent.tracks.length >= 1, 'vehicle track must be produced');
+    assert.equal(finalEvent.tracks.some(track => track.plate === '123가4568'), true);
+    assert.equal(finalEvent.tracks.some(track => track.bestCropRgbaLength > 0), true, 'transferred track crop rgba must arrive');
+    assert.equal(
+      finalEvent.tracks.some(track => track.bestCropRgbaLength > 0 && track.bestCropRgbaType === '[object Uint8ClampedArray]'),
+      true,
+      'track crop rgba must stay a Uint8ClampedArray after transfer',
+    );
+
+    const frameInfoAfterFirst = await relayFrame.evaluate(() => {
+      const frames = [...document.querySelectorAll('iframe')];
+      return {
+        total: frames.length,
+        inferCount: frames.filter(frame => (frame.getAttribute('src') || '').includes('infer.html')).length,
+        details: frames.map(frame => ({
+          src: frame.getAttribute('src'),
+          ariaHidden: frame.getAttribute('aria-hidden'),
+          tabIndex: frame.tabIndex,
+          dataFlag: frame.getAttribute('data-sr-infer-frame'),
+          display: frame.style.display,
+        })),
+      };
+    });
+    assert.equal(frameInfoAfterFirst.total, 1);
+    assert.equal(frameInfoAfterFirst.inferCount, 1);
+    assert.equal(frameInfoAfterFirst.details[0].src.includes('infer.html'), true);
+    assert.equal(frameInfoAfterFirst.details[0].ariaHidden, 'true');
+    assert.equal(frameInfoAfterFirst.details[0].tabIndex, -1);
+    assert.equal(frameInfoAfterFirst.details[0].dataFlag, '1');
+    assert.equal(frameInfoAfterFirst.details[0].display, 'none');
+
+    // 3. A second request reuses the same hidden infer frame.
+    await studio.evaluate(async () => {
+      const canvas = document.createElement('canvas');
+      canvas.width = 320;
+      canvas.height = 240;
+      const ctx = canvas.getContext('2d');
+      ctx.fillStyle = '#4a5662';
+      ctx.fillRect(0, 0, 320, 240);
+      const jpegBuffer = await new Promise((resolvePromise, rejectPromise) => {
+        canvas.toBlob(blob => {
+          if (!blob) {
+            rejectPromise(new Error('toBlob failed'));
+            return;
+          }
+          blob.arrayBuffer().then(resolvePromise, rejectPromise);
+        }, 'image/jpeg', 0.9);
+      });
+      const relayWin = document.getElementById('relay').contentWindow;
+      relayWin.postMessage({
+        type: 'SR_INFER_VIDEO_FRAMES',
+        requestId: 'studio-infer-req-2',
+        jobId: 'studio-infer-job-2',
+        mode: 'plates',
+        priorityTMs: 0,
+        frames: [{ frameId: 's0', tMs: 0, buffer: jpegBuffer, mime: 'image/jpeg' }],
+      }, '*', [jpegBuffer]);
+    });
+    await studio.waitForFunction(
+      () => (window.__inferEvents || []).some(event => event.requestId === 'studio-infer-req-2' && event.done === true),
+      null,
+      { timeout: 120000 },
+    );
+    const secondSummary = await studio.evaluate(() => (
+      (window.__inferEvents || [])
+        .filter(event => event.requestId === 'studio-infer-req-2')
+        .map(event => ({ ok: event.ok, done: event.done, errorCode: event.errorCode, resultsCount: Array.isArray(event.results) ? event.results.length : -1 }))
+    ));
+    assert.equal(secondSummary.length >= 1, true);
+    assert.deepEqual(secondSummary[secondSummary.length - 1], { ok: true, done: true, errorCode: null, resultsCount: 1 });
+    const countAfterSecond = await relayFrame.evaluate(
+      () => document.querySelectorAll('iframe[src*="infer.html"]').length,
+    );
+    assert.equal(countAfterSecond, 1, 'second request must reuse the existing infer frame');
+
+    // 4. Cancel right after a multi-frame request and confirm the cancel result is relayed to studio.
+    await studio.evaluate(async () => {
+      const canvas = window.__srTestCanvas;
+      const base = await new Promise((resolvePromise, rejectPromise) => {
+        canvas.toBlob(blob => {
+          if (!blob) {
+            rejectPromise(new Error('toBlob failed'));
+            return;
+          }
+          blob.arrayBuffer().then(resolvePromise, rejectPromise);
+        }, 'image/jpeg', 0.9);
+      });
+      const frames = [];
+      for (let index = 0; index < 6; index += 1) {
+        frames.push({
+          frameId: `k${index}`,
+          tMs: index * 500,
+          buffer: base.slice(0),
+          mime: 'image/jpeg',
+        });
+      }
+      const relayWin = document.getElementById('relay').contentWindow;
+      relayWin.postMessage({
+        type: 'SR_INFER_VIDEO_FRAMES',
+        requestId: 'studio-infer-cancel-1',
+        jobId: 'studio-infer-cancel-job-1',
+        mode: 'plates',
+        priorityTMs: 0,
+        frames,
+      }, '*', frames.map(frame => frame.buffer));
+      await new Promise(resolvePromise => setTimeout(resolvePromise, 100));
+      relayWin.postMessage({
+        type: 'SR_INFER_CANCEL',
+        requestId: 'studio-infer-cancel-1',
+        jobId: 'studio-infer-cancel-job-1',
+      }, '*');
+    });
+    await studio.waitForFunction(
+      () => (window.__inferEvents || []).some(event => event.requestId === 'studio-infer-cancel-1' && event.cancelled === true),
+      null,
+      { timeout: 60000 },
+    );
+    const cancelSummary = await studio.evaluate(() => (
+      (window.__inferEvents || [])
+        .filter(event => event.requestId === 'studio-infer-cancel-1')
+        .map(event => ({
+          type: event.type,
+          ok: event.ok,
+          done: event.done,
+          cancelled: event.cancelled,
+          errorCode: event.errorCode,
+        }))
+    ));
+    assert.equal(
+      cancelSummary.some(event => event.type === 'SR_INFER_VIDEO_RESULT'
+        && event.done === true && event.ok === false && event.cancelled === true && event.errorCode === 'CANCELLED'),
+      true,
+      `cancel result must reach studio: ${JSON.stringify(cancelSummary)}`,
+    );
+
+    // 5. Only the allowed mock studio host may see HTTP(S) traffic; inference assets stay on the extension origin.
+    const externalHttp = studioRequests.filter(url => /^https?:\/\//.test(url) && !url.startsWith('https://safemap.worklazy.net/'));
+    assert.deepEqual(externalHttp, [], `external HTTP requests must be zero: ${JSON.stringify(externalHttp)}`);
+    const extensionPrefix = `chrome-extension://${extensionId}/`;
+    assert.ok(
+      studioRequests.some(url => url === `${extensionPrefix}ort/ort-wasm-simd-threaded.wasm`),
+      'real ORT wasm must load from the extension origin',
+    );
+    assert.ok(
+      studioRequests.some(url => url === `${extensionPrefix}models/plate_det_r6_fp32.onnx`),
+      'plate detector model must load from the extension origin',
+    );
+    assert.ok(
+      studioRequests.some(url => url === `${extensionPrefix}models/plate_rec_hd_v8_fp32.onnx`),
+      'plate recognizer model must load from the extension origin',
+    );
+    for (const url of studioRequests) {
+      assert.ok(
+        url.startsWith('https://safemap.worklazy.net/') || url.startsWith(extensionPrefix),
+        `unexpected request during studio scenario: ${url}`,
+      );
+    }
+
     await studio.close();
   } finally {
     if (context) await context.close().catch(() => {});
