@@ -226,6 +226,39 @@ async function saveShotGroupViaStudio(studio, groupParams) {
   ), groupParams);
 }
 
+async function createReportShots(studio, { groupId, shots, mp4Bytes, eventMs }) {
+  const blob = await seedBlobViaStudio(studio, {
+    path: `shots/${groupId}.mp4`,
+    mimeType: 'video/mp4',
+    bytesArray: mp4Bytes,
+  });
+  await saveShotGroupViaStudio(studio, {
+    groupId,
+    groupSize: shots.length,
+    shots: shots.map((shot, index) => ({
+      shotId: shot.shotId,
+      order: index + 1,
+      deadlineWallMs: 1000 + index * 100,
+      plate: shot.plate,
+      violationAtMs: shot.violationAtMs ?? eventMs,
+      lat: 37.5665,
+      lon: 126.978,
+      ssnpcType: '01',
+      title: shot.title || `검증 신고 ${index + 1}`,
+      body: shot.body || '교통법규 위반 차량을 신고합니다.',
+      attachments: [{
+        blobId: blob.blobId,
+        role: 'video',
+        name: `SR_20261220_103015_${shot.plate}.mp4`,
+        mimeType: 'video/mp4',
+        bytes: mp4Bytes.length,
+        lastModifiedMs: shot.violationAtMs ?? eventMs,
+      }],
+    })),
+  });
+  return blob;
+}
+
 function findHostInTree(node, hostId) {
   if (!node) return null;
   if (node.attributes?.some((v, idx) => v === 'id' && node.attributes[idx + 1] === hostId)) return node;
@@ -715,36 +748,18 @@ test('direct-report E2E: direct runtime without portal relay, semi/auto 62s cool
     await autoPage.close();
 
     // =========================================================================
-    // Scenario 3: Pre-submit pauses, 2nd tab lease exclusion, and restart SUBMIT_INTENT recovery
+    // Scenario 3: Pre-submit pauses, semi postSubmit unknown dialogs and correction popup, lease exclusion, restart recovery
     // =========================================================================
     await probe.resetStore();
-    const guardBlob = await seedBlobViaStudio(studio, {
-      path: 'shots/guard.mp4',
-      mimeType: 'video/mp4',
-      bytesArray: mp4Bytes,
-    });
-    await saveShotGroupViaStudio(studio, {
+    await createReportShots(studio, {
       groupId: 'guard-group',
-      groupSize: 1,
+      mp4Bytes,
+      eventMs,
       shots: [{
         shotId: 'guard-1',
-        order: 1,
-        deadlineWallMs: 5000,
         plate: '77라7777',
-        violationAtMs: eventMs,
-        lat: 37.5665,
-        lon: 126.978,
-        ssnpcType: '01',
         title: '안전 정지 검증 신고',
         body: '모르는 확인창과 교정 안내 정지 시험입니다.',
-        attachments: [{
-          blobId: guardBlob.blobId,
-          role: 'video',
-          name: 'SR_20261220_103015_77라7777.mp4',
-          mimeType: 'video/mp4',
-          bytes: mp4Bytes.length,
-          lastModifiedMs: eventMs,
-        }],
       }],
     });
 
@@ -767,39 +782,206 @@ test('direct-report E2E: direct runtime without portal relay, semi/auto 62s cool
     assert.equal(shotAfterSessionLost.state, 'queued', 'pre-submit SESSION_LOST must not turn shot into unknown_result');
     await guardPage.evaluate(() => {
       window.__portalLoggedIn = true;
+      window.__origConfirmRef = window.confirm;
     });
 
-    // Pre-submit unknown confirm in semi mode pauses with UNKNOWN_DIALOG and restores window.confirm.
-    await guardPage.evaluate(() => {
-      window.__origConfirmRef = window.confirm;
-      window.__portalConfig.unknownDialogOnGoNext = { kind: 'confirm', text: '예상치 못한 확인창입니다' };
-    });
+    // Pre-submit unknown confirm before fnGoNext pauses with UNKNOWN_DIALOG and restores window.confirm.
     await clickClosedHudRole(guardClock.cdp, 'mode-semi');
     await clickClosedHudRole(guardClock.cdp, 'resume');
     await waitForHudText(guardPage, guardClock.cdp, '신고서를 모두 채웠습니다');
-    await guardPage.click('#btnRegister');
+    const preSubmitConfirmResult = await guardPage.evaluate(() => window.confirm('예상치 못한 확인창입니다'));
+    assert.equal(preSubmitConfirmResult, false);
     await waitForHudText(guardPage, guardClock.cdp, '확인하지 않은 안내 창이 나타났습니다');
     await waitForHudText(guardPage, guardClock.cdp, '이어서 보내기');
     assert.equal(await guardPage.evaluate(() => window.confirm === window.__origConfirmRef), true, 'window.confirm must be restored');
     assert.equal((await probe.storeRpc('getShot', { shotId: 'guard-1' })).state, 'paused');
-
-    // Advance 62,000ms past the previous attempt and verify AI_CORRECT_POPUP pauses immediately in auto mode.
-    await guardClock.advanceClock(62_000, 62_000);
-    await guardPage.evaluate(() => {
-      window.__portalConfig.unknownDialogOnGoNext = null;
-      window.__portalConfig.aiCorrectPopupOnGoNext = true;
-    });
-    await clickClosedHudRole(guardClock.cdp, 'mode-auto');
-    await clickClosedHudRole(guardClock.cdp, 'resume');
-    await waitForHudText(guardPage, guardClock.cdp, '문장 자동 교정 안내 창이 열렸습니다');
-    await waitForHudText(guardPage, guardClock.cdp, '이어서 보내기');
-
-    await guardPage.evaluate(() => {
-      window.__portalConfig.aiCorrectPopupOnGoNext = false;
-      document.getElementById('aiCrrctPopup').style.display = 'none';
-    });
+    assert.equal(await guardPage.evaluate(() => window.__e2eSubmissions.length), 0);
     await guardClock.cdp.detach();
     await guardPage.close();
+
+    // 3-a: Semi user submit -> unknown alert -> SUBMIT_SUCCESS never arrives: unknown_result, no resume, no refire, resolve-retry releases.
+    await probe.resetStore();
+    await createReportShots(studio, {
+      groupId: 'semi-ud-nosuccess-group',
+      mp4Bytes,
+      eventMs,
+      shots: [
+        {
+          shotId: 'semi-ud-nosuccess-1',
+          plate: '21나2121',
+          title: '반자동 안내창 미수렴 1',
+          body: '추가 안내창 뒤 성공 응답이 오지 않는 시험입니다.',
+        },
+        {
+          shotId: 'semi-ud-nosuccess-2',
+          plate: '22나2222',
+          title: '반자동 안내창 미수렴 2',
+          body: '두 번째 대기 신고입니다.',
+        },
+      ],
+    });
+
+    const udNoPage = await context.newPage();
+    const udNoClock = await attachExtensionWorldClock(context, udNoPage, extensionId);
+    await udNoPage.goto('https://www.safetyreport.go.kr/#safereport/safereport3', { waitUntil: 'domcontentloaded' });
+    await udNoPage.waitForFunction(() => window.__srAutofillBridgeV1Active === true, null, { timeout: 10_000 });
+    await udNoClock.installClock(100_000, 1_797_810_000_000);
+    await waitForHudText(udNoPage, udNoClock.cdp, '보낼 신고 2건');
+    await udNoPage.evaluate(() => {
+      window.__portalConfig.customOnGoNext = step => {
+        if (Number(step) !== 2) return;
+        const accepted = window.confirm('유형, 사진·동영상, 위치, 내용이 맞는지 확인해 주세요.');
+        if (!accepted) return;
+        window.alert('추가 안내');
+      };
+    });
+    await clickClosedHudRole(udNoClock.cdp, 'start');
+    await waitForHudText(udNoPage, udNoClock.cdp, '신고서를 모두 채웠습니다');
+    await udNoPage.click('#btnRegister');
+    await waitForHudText(udNoPage, udNoClock.cdp, '직전 신고의 접수 여부를 확인해 주세요');
+    assert.equal(await hasClosedHudRole(udNoClock.cdp, 'resume'), false, 'resume must be hidden on postSubmit unknown_result');
+    assert.equal((await probe.storeRpc('getShot', { shotId: 'semi-ud-nosuccess-1' })).state, 'unknown_result');
+    assert.equal(await udNoPage.evaluate(() => window.__e2eSubmissions.length), 1);
+    await udNoClock.advanceClock(180_000, 180_000);
+    await udNoPage.waitForTimeout(450);
+    assert.equal(await udNoPage.evaluate(() => window.__e2eSubmissions.length), 1, 'postSubmit unknown alert must never auto-refire');
+    assert.equal((await probe.storeRpc('getShot', { shotId: 'semi-ud-nosuccess-1' })).state, 'unknown_result');
+    await clickClosedHudRole(udNoClock.cdp, 'resolve-retry');
+    await waitForHudText(udNoPage, udNoClock.cdp, '확인이 완료되었습니다');
+    assert.equal((await probe.storeRpc('getShot', { shotId: 'semi-ud-nosuccess-1' })).state, 'queued');
+    assert.equal(await hasClosedHudRole(udNoClock.cdp, 'resolve-retry'), false);
+    await udNoClock.cdp.detach();
+    await udNoPage.close();
+
+    // 3-b: Semi user submit -> unknown alert -> trailing SUBMIT_SUCCESS reconciles to submitted and prepares next shot after 62s.
+    await probe.resetStore();
+    await createReportShots(studio, {
+      groupId: 'semi-ud-success-group',
+      mp4Bytes,
+      eventMs,
+      shots: [
+        {
+          shotId: 'semi-ud-success-1',
+          plate: '23나2323',
+          title: '반자동 안내창 수렴 1',
+          body: '추가 안내창 뒤 성공 응답으로 수렴하는 시험입니다.',
+        },
+        {
+          shotId: 'semi-ud-success-2',
+          plate: '24나2424',
+          title: '반자동 안내창 수렴 2',
+          body: '62초 뒤 준비되는 두 번째 신고입니다.',
+        },
+      ],
+    });
+
+    const udOkPage = await context.newPage();
+    const udOkClock = await attachExtensionWorldClock(context, udOkPage, extensionId);
+    await udOkPage.goto('https://www.safetyreport.go.kr/#safereport/safereport3', { waitUntil: 'domcontentloaded' });
+    await udOkPage.waitForFunction(() => window.__srAutofillBridgeV1Active === true, null, { timeout: 10_000 });
+    await udOkClock.installClock(200_000, 1_797_820_000_000);
+    await waitForHudText(udOkPage, udOkClock.cdp, '보낼 신고 2건');
+    await udOkPage.evaluate(() => {
+      window.__deliverTrailingSuccess = () => {
+        window.__portalFixture.triggerAjaxComplete({
+          status: 200,
+          response: { result: 'success', STTEMNT_NO: '1270000101' },
+        });
+      };
+      window.__portalConfig.customOnGoNext = step => {
+        if (Number(step) !== 2) return;
+        const accepted = window.confirm('유형, 사진·동영상, 위치, 내용이 맞는지 확인해 주세요.');
+        if (!accepted) return;
+        window.alert('추가 안내');
+      };
+    });
+    await clickClosedHudRole(udOkClock.cdp, 'start');
+    await waitForHudText(udOkPage, udOkClock.cdp, '신고서를 모두 채웠습니다');
+    await udOkPage.click('#btnRegister');
+    await waitForHudText(udOkPage, udOkClock.cdp, '직전 신고의 접수 여부를 확인해 주세요');
+    assert.equal(await hasClosedHudRole(udOkClock.cdp, 'resume'), false);
+    assert.equal((await probe.storeRpc('getShot', { shotId: 'semi-ud-success-1' })).state, 'unknown_result');
+    await udOkPage.evaluate(() => window.__deliverTrailingSuccess());
+    await waitForHudText(udOkPage, udOkClock.cdp, '접수 완료 (1270000101)');
+    const udOkShot = await probe.storeRpc('getShot', { shotId: 'semi-ud-success-1' });
+    assert.equal(udOkShot.state, 'submitted');
+    assert.equal(udOkShot.sttemntNo, '1270000101');
+    await waitForHudText(udOkPage, udOkClock.cdp, '다음 신고까지');
+    await udOkClock.advanceClock(62_000, 62_000);
+    await waitForHudText(udOkPage, udOkClock.cdp, '신고서를 모두 채웠습니다');
+    assert.equal(await udOkPage.locator('#VHRNO').inputValue(), '24나2424');
+    assert.equal(await udOkPage.evaluate(() => window.__e2eSubmissions.length), 1);
+    await udOkClock.cdp.detach();
+    await udOkPage.close();
+
+    // 3-c: Post-submit AI_CORRECT_POPUP during fnGoNext blocks resend and reconciles direct portal SUBMIT_SUCCESS.
+    await probe.resetStore();
+    await createReportShots(studio, {
+      groupId: 'ai-post-group',
+      mp4Bytes,
+      eventMs,
+      shots: [
+        {
+          shotId: 'ai-post-1',
+          plate: '31마3131',
+          title: '교정 안내 시험 1',
+          body: '제출 시도 중 교정 안내가 열리는 시험입니다.',
+        },
+        {
+          shotId: 'ai-post-2',
+          plate: '32마3232',
+          title: '교정 안내 시험 2',
+          body: '두 번째 대기 신고입니다.',
+        },
+      ],
+    });
+
+    const aiPostPage = await context.newPage();
+    const aiPostClock = await attachExtensionWorldClock(context, aiPostPage, extensionId);
+    await aiPostPage.goto('https://www.safetyreport.go.kr/#safereport/safereport3', { waitUntil: 'domcontentloaded' });
+    await aiPostPage.waitForFunction(() => window.__srAutofillBridgeV1Active === true, null, { timeout: 10_000 });
+    await aiPostClock.installClock(300_000, 1_797_830_000_000);
+    await waitForHudText(aiPostPage, aiPostClock.cdp, '보낼 신고 2건');
+    await aiPostPage.evaluate(() => {
+      window.__portalConfig.aiCorrectPopupOnGoNext = true;
+      window.__deliverAiPostSubmitSuccess = () => {
+        window.__portalFixture.triggerAjaxComplete({
+          status: 200,
+          response: { result: 'success', STTEMNT_NO: '1270000201' },
+        });
+      };
+    });
+    await clickClosedHudRole(aiPostClock.cdp, 'start');
+    await waitForHudText(aiPostPage, aiPostClock.cdp, '신고서를 모두 채웠습니다');
+    await aiPostPage.click('#btnRegister');
+    await waitForHudText(aiPostPage, aiPostClock.cdp, '직전 신고의 접수 여부를 확인해 주세요');
+    assert.equal(await hasClosedHudRole(aiPostClock.cdp, 'resume'), false, 'AI popup postSubmit must hide resume');
+    assert.equal((await probe.storeRpc('getShot', { shotId: 'ai-post-1' })).state, 'unknown_result');
+    assert.equal(await aiPostPage.evaluate(() => window.__e2eSubmissions.length), 1);
+    await aiPostClock.advanceClock(180_000, 180_000);
+    await aiPostPage.waitForTimeout(450);
+    assert.equal(await aiPostPage.evaluate(() => window.__e2eSubmissions.length), 1, 'AI popup postSubmit must block resend');
+    await aiPostPage.evaluate(() => window.__deliverAiPostSubmitSuccess());
+    await waitForHudText(aiPostPage, aiPostClock.cdp, '접수 완료 (1270000201)');
+    const aiPostShot = await probe.storeRpc('getShot', { shotId: 'ai-post-1' });
+    assert.equal(aiPostShot.state, 'submitted');
+    assert.equal(aiPostShot.sttemntNo, '1270000201');
+    await aiPostClock.cdp.detach();
+    await aiPostPage.close();
+
+    // Lease exclusion and restart SUBMIT_INTENT recovery.
+    await probe.resetStore();
+    const guardBlob = await createReportShots(studio, {
+      groupId: 'guard-lease-group',
+      mp4Bytes,
+      eventMs,
+      shots: [{
+        shotId: 'guard-1',
+        plate: '77라7777',
+        title: '안전 정지 검증 신고',
+        body: '다른 탭 임대 제외와 재시작 복구 시험입니다.',
+      }],
+    });
 
     const tab1 = await context.newPage();
     const tab1Clock = await attachExtensionWorldClock(context, tab1, extensionId);

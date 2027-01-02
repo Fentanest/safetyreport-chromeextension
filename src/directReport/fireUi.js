@@ -1317,17 +1317,41 @@ export function mountDirectReportHud({ callBridge, onBridgeEvent, getTheme }) {
     setStatus('error', desc.title, desc.body);
   }
 
+  async function queryReadyPortalState() {
+    const maxWaitMs = 1_500;
+    const intervalMs = 50;
+    const deadline = Date.now() + maxWaitMs;
+    let queried = await callBridge('QUERY_STATE', {});
+    for (;;) {
+      if (!queried || !queried.ok) {
+        return { ok: false, reason: 'FORM_CHANGED' };
+      }
+      if (queried.loggedIn === false || queried.loginState === 'logged_out') {
+        return { ok: false, reason: 'SESSION_LOST' };
+      }
+      const pending = queried.pageReady === false
+        || queried.loggedIn === null
+        || queried.loginState === 'unknown';
+      if (!pending) {
+        return { ok: true, queried };
+      }
+      if (Date.now() >= deadline) {
+        return { ok: false, reason: 'FORM_CHANGED' };
+      }
+      await new Promise(resolvePromise => setTimeout(resolvePromise, intervalMs));
+      queried = await callBridge('QUERY_STATE', {});
+    }
+  }
+
   async function prepareAndVerifyShot(shot) {
     if (hasVisibleCaptcha()) {
       return { ok: false, reason: 'CAPTCHA_REQUIRED' };
     }
-    const queried = await callBridge('QUERY_STATE', {});
-    if (!queried || !queried.ok) {
-      return { ok: false, reason: 'FORM_CHANGED' };
+    const stateRes = await queryReadyPortalState();
+    if (!stateRes.ok) {
+      return { ok: false, reason: stateRes.reason };
     }
-    if (queried.loggedIn === false) {
-      return { ok: false, reason: 'SESSION_LOST' };
-    }
+    const queried = stateRes.queried;
     if (Number.isFinite(queried.timezoneOffsetMin) && queried.timezoneOffsetMin !== -540) {
       return { ok: false, reason: 'TIMEZONE_NOT_KST' };
     }

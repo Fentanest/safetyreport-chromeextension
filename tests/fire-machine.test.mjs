@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { resolve } from 'node:path';
 import {
   COOLDOWN_MS,
@@ -27,6 +28,11 @@ import {
   createMemoryBinaryBackend,
   createMemoryDbDriver,
 } from '../src/directReport/store.js';
+
+const require = createRequire(import.meta.url);
+const { createPortalBridgeCore } = require(
+  resolve('contracts/direct-report-v1/portal-bridge/portal-bridge-core.js'),
+);
 
 const vectorPath = resolve('contracts/direct-report-v1/vectors/fire-machine.json');
 const vectorFile = JSON.parse(readFileSync(vectorPath, 'utf8'));
@@ -1258,6 +1264,8 @@ function createBridgeMock(onSubmit) {
       return {
         ok: true,
         loggedIn: true,
+        pageReady: true,
+        loginState: 'logged_in',
         timezoneOffsetMin: -540,
         features: {
           hasForm: true,
@@ -2091,6 +2099,680 @@ test('fireUi: storage write failure during SUBMIT_SUCCESS persistence halts imme
       await new Promise(r => setTimeout(r, 300));
       await flushAsync(10);
       assert.equal(submitCalls, 1, 'second shot must never fire after storage halt');
+    } finally {
+      hud.dispose();
+    }
+  });
+});
+
+function createPortalCoreHarness() {
+  const dom = createMockDom();
+  const { win, doc } = dom;
+  doc.readyState = 'complete';
+  win.location = {
+    hash: '#safereport/safereport3',
+    pathname: '/',
+    origin: 'https://www.safetyreport.go.kr',
+  };
+  win.__portalLoggedIn = true;
+  win.Event = globalThis.Event;
+  win.setTimeout = setTimeout;
+  win.clearTimeout = clearTimeout;
+  win.confirm = () => true;
+  win.alert = () => {};
+
+  const elements = {};
+  function addElement(id, tag = 'input', value = '') {
+    const el = doc.createElement(tag);
+    el.id = id;
+    if (tag === 'input') el.value = value;
+    el.dispatchEvent = () => {};
+    doc.body.appendChild(el);
+    elements[id] = el;
+    return el;
+  }
+  addElement('DEVEL_DATE', 'input', '');
+  addElement('DEVEL_TIME_HH', 'input', '');
+  addElement('DEVEL_TIME_MM', 'input', '');
+  addElement('DEVEL_TIME', 'input', '');
+  addElement('C_A_W', 'input', '');
+  addElement('C_A_E', 'input', '');
+  addElement('add1', 'div', '');
+  addElement('VHRNO', 'input', '');
+  addElement('C_A_TITLE', 'input', '');
+  addElement('C_A_CONTENTS', 'input', '');
+  addElement('uploadId', 'input', 'kupload1');
+  addElement('ssnpcType', 'input', '01');
+  const chkNoVhrNo = addElement('chkNoVhrNo', 'input', '');
+  chkNoVhrNo.checked = false;
+  const aiCorrectCheck = addElement('aiCrrctCheck', 'input', '');
+  aiCorrectCheck.checked = false;
+  const sttemntNoEl = addElement('sttemntNo', 'span', '');
+  sttemntNoEl.textContent = '';
+  const aiPopup = addElement('aiCrrctPopup', 'div', '');
+  aiPopup.style.display = 'none';
+  aiPopup.hidden = false;
+
+  const mutationCallbacks = new Set();
+  win.MutationObserver = class {
+    constructor(callback) {
+      this.callback = callback;
+    }
+    observe() {
+      mutationCallbacks.add(this.callback);
+    }
+    disconnect() {
+      mutationCallbacks.delete(this.callback);
+    }
+  };
+  function notifyMutation() {
+    for (const callback of [...mutationCallbacks]) callback();
+  }
+  function showAiCorrectPopup() {
+    aiPopup.style.display = 'block';
+    notifyMutation();
+  }
+  function hideAiCorrectPopup() {
+    aiPopup.style.display = 'none';
+    notifyMutation();
+  }
+
+  doc.querySelector = selector => {
+    const text = String(selector);
+    if (text.includes('#aiCrrctPopup')) return aiPopup;
+    if (text.includes('.cntnsRegBtnArea')) return null;
+    if (text.includes('login') || text.includes('logout') || text.includes('password')) return null;
+    return null;
+  };
+
+  const ajaxCompleteHandlers = [];
+  const ajaxSendHandlers = [];
+  function jq() {
+    return {
+      datepicker(command, value) {
+        if (command === 'setDate' && elements.DEVEL_DATE) elements.DEVEL_DATE.value = value;
+        return this;
+      },
+      trigger() {
+        return this;
+      },
+      ajaxComplete(handler) {
+        if (typeof handler === 'function' && !ajaxCompleteHandlers.includes(handler)) {
+          ajaxCompleteHandlers.push(handler);
+        }
+        return this;
+      },
+      ajaxSend(handler) {
+        if (typeof handler === 'function' && !ajaxSendHandlers.includes(handler)) {
+          ajaxSendHandlers.push(handler);
+        }
+        return this;
+      },
+      on(name, handler) {
+        if (name === 'ajaxComplete' && typeof handler === 'function' && !ajaxCompleteHandlers.includes(handler)) {
+          ajaxCompleteHandlers.push(handler);
+        }
+        if (name === 'ajaxSend' && typeof handler === 'function' && !ajaxSendHandlers.includes(handler)) {
+          ajaxSendHandlers.push(handler);
+        }
+        return this;
+      },
+      off(name, handler) {
+        const list = name === 'ajaxComplete' ? ajaxCompleteHandlers : ajaxSendHandlers;
+        const index = list.indexOf(handler);
+        if (index >= 0) list.splice(index, 1);
+        return this;
+      },
+    };
+  }
+  win.$ = jq;
+  win.jQuery = jq;
+
+  const uploadedFiles = [];
+  let fnGoNextCalls = 0;
+  let goNextHandler = null;
+  let continueCalls = 0;
+  win.$$ = {
+    loadFiles() {
+      return undefined;
+    },
+    clickOnePlace(lat, lon) {
+      elements.C_A_W.value = String(lat);
+      elements.C_A_E.value = String(lon);
+      elements.add1.textContent = '서울특별시 테스트로 1';
+    },
+    fnGoNext(step) {
+      fnGoNextCalls += 1;
+      if (Number(step) === 2 && typeof goNextHandler === 'function') {
+        return goNextHandler(step);
+      }
+      return undefined;
+    },
+    fnCntnsSafeReport() {
+      continueCalls += 1;
+      uploadedFiles.length = 0;
+      elements.sttemntNo.textContent = '';
+    },
+    alertDevelDtmChanged() {
+      return undefined;
+    },
+  };
+
+  win.RAONKUPLOAD = {
+    AddLocalFileObjectWithCallback(payload, callback) {
+      const entries = payload && Array.isArray(payload.fileDataArray) ? payload.fileDataArray : [];
+      for (const item of entries) {
+        const file = item && item.object;
+        if (!file) continue;
+        uploadedFiles.push(file);
+        if (win.$$ && typeof win.$$.loadFiles === 'function') {
+          win.$$.loadFiles(file, entries);
+        }
+      }
+      if (typeof callback === 'function') callback(null);
+    },
+    GetListInfo() {
+      return {
+        newFile: uploadedFiles.map(file => ({ name: file.name, size: file.size, file })),
+        webFile: [],
+      };
+    },
+  };
+
+  function triggerAjaxComplete({ status = 200, response = null, responseURL } = {}) {
+    const url = responseURL || 'https://www.safetyreport.go.kr/api/v1/portal/safereport/safereport';
+    if (status >= 200 && status < 300 && response && response.result === 'success') {
+      const raw = response.STTEMNT_NO !== undefined ? response.STTEMNT_NO : response.sttemntNo;
+      elements.sttemntNo.textContent = raw === null || raw === undefined ? '' : String(raw);
+    }
+    const xhr = {
+      status,
+      readyState: 4,
+      responseText: response === null || response === undefined ? '' : JSON.stringify(response),
+      responseJSON: response,
+      responseURL: url,
+    };
+    const settings = { url, type: 'POST' };
+    for (const handler of [...ajaxCompleteHandlers]) {
+      handler({ type: 'ajaxComplete' }, xhr, settings);
+    }
+  }
+
+  const core = createPortalBridgeCore(win, { injectTimeoutMs: 500 });
+  const listeners = new Set();
+  const events = [];
+  core.onEvent(evt => {
+    events.push(evt);
+    for (const listener of [...listeners]) listener(evt);
+  });
+  const bridgeCalls = [];
+  async function callBridge(command, payload) {
+    bridgeCalls.push({ command, payload });
+    return Promise.resolve(core.handleCommand(command, payload));
+  }
+  function onBridgeEvent(listener) {
+    listeners.add(listener);
+    return () => listeners.delete(listener);
+  }
+
+  return {
+    dom,
+    win,
+    doc,
+    elements,
+    core,
+    events,
+    bridgeCalls,
+    callBridge,
+    onBridgeEvent,
+    triggerAjaxComplete,
+    showAiCorrectPopup,
+    hideAiCorrectPopup,
+    notifyMutation,
+    setGoNextHandler(handler) {
+      goNextHandler = handler;
+    },
+    getFnGoNextCalls: () => fnGoNextCalls,
+    getContinueCalls: () => continueCalls,
+  };
+}
+
+test('fireUi: QUERY_STATE pending loading state retries and proceeds without SESSION_LOST', async () => {
+  const env = await createMockRuntimeEnvironment();
+  await env.seedShots([{ shotId: 'ready-1', plate: '71가7171' }]);
+  const dom = createMockDom();
+
+  await withInstalledGlobals({ ...dom, chromeMock: env.chromeMock, clockState: env.clockState }, async () => {
+    let queryCount = 0;
+    let submitCount = 0;
+    const base = createBridgeMock(({ emitBridgeEvent }) => {
+      submitCount += 1;
+      emitBridgeEvent({ event: 'SUBMIT_SUCCESS', sttemntNo: '1270000911' });
+      return { ok: true, fired: true };
+    });
+    const callBridge = async (command, payload) => {
+      if (command === 'QUERY_STATE') {
+        queryCount += 1;
+        if (queryCount === 1) {
+          return {
+            ok: true,
+            pageReady: false,
+            loggedIn: null,
+            loginState: 'unknown',
+            timezoneOffsetMin: -540,
+            features: { hasForm: false },
+          };
+        }
+      }
+      return base.callBridge(command, payload);
+    };
+    const hud = mountDirectReportHud({
+      callBridge,
+      onBridgeEvent: base.onBridgeEvent,
+      getTheme: () => 'light',
+    });
+    try {
+      await flushAsync();
+      const sr = dom.doc.getElementById('sr-direct-report-hud-host').shadowRootRef;
+      sr.querySelector('[data-role="mode-auto"]').click();
+      sr.querySelector('[data-role="start"]').click();
+      sr.querySelector('[data-role="confirm-auto-start"]').click();
+      await new Promise(resolvePromise => setTimeout(resolvePromise, 120));
+      await flushAsync(25);
+
+      assert.ok(queryCount >= 2, 'must re-query QUERY_STATE until page becomes ready');
+      assert.equal(submitCount, 1);
+      assert.equal((await env.store.getShot('ready-1')).state, 'submitted');
+      assert.notEqual(hud.getState().machine.pausedReason, 'SESSION_LOST');
+      assert.equal(sr.querySelector('[data-role="resume"]'), null);
+    } finally {
+      hud.dispose();
+    }
+  });
+});
+
+test('fireUi: QUERY_STATE stuck loading pauses with FORM_CHANGED instead of SESSION_LOST', async () => {
+  const env = await createMockRuntimeEnvironment();
+  await env.seedShots([{ shotId: 'stuck-1', plate: '72가7272' }]);
+  const dom = createMockDom();
+
+  await withInstalledGlobals({ ...dom, chromeMock: env.chromeMock, clockState: env.clockState }, async () => {
+    let queryCount = 0;
+    let submitCount = 0;
+    const base = createBridgeMock(() => {
+      submitCount += 1;
+      return { ok: true, fired: true };
+    });
+    const callBridge = async (command, payload) => {
+      if (command === 'QUERY_STATE') {
+        queryCount += 1;
+        return {
+          ok: true,
+          pageReady: false,
+          loggedIn: null,
+          loginState: 'unknown',
+          features: { hasForm: false },
+        };
+      }
+      return base.callBridge(command, payload);
+    };
+    const hud = mountDirectReportHud({
+      callBridge,
+      onBridgeEvent: base.onBridgeEvent,
+      getTheme: () => 'light',
+    });
+    try {
+      await flushAsync();
+      const sr = dom.doc.getElementById('sr-direct-report-hud-host').shadowRootRef;
+      sr.querySelector('[data-role="mode-auto"]').click();
+      sr.querySelector('[data-role="start"]').click();
+      sr.querySelector('[data-role="confirm-auto-start"]').click();
+      await new Promise(resolvePromise => setTimeout(resolvePromise, 1_700));
+      await flushAsync(20);
+
+      assert.ok(queryCount >= 2, 'must poll QUERY_STATE while page is not ready');
+      assert.equal(submitCount, 0);
+      assert.equal(hud.getState().machine.pausedReason, 'FORM_CHANGED');
+      assert.equal(hud.getState().statusTitle, describePauseReason('FORM_CHANGED').title);
+      assert.equal((await env.store.getShot('stuck-1')).state, 'queued');
+    } finally {
+      hud.dispose();
+    }
+  });
+});
+
+test('fireUi: explicit logged out QUERY_STATE pauses with SESSION_LOST without polling', async () => {
+  const env = await createMockRuntimeEnvironment();
+  await env.seedShots([{ shotId: 'logout-1', plate: '73가7373' }]);
+  const dom = createMockDom();
+
+  await withInstalledGlobals({ ...dom, chromeMock: env.chromeMock, clockState: env.clockState }, async () => {
+    let queryCount = 0;
+    const base = createBridgeMock();
+    const callBridge = async (command, payload) => {
+      if (command === 'QUERY_STATE') {
+        queryCount += 1;
+        return {
+          ok: true,
+          pageReady: true,
+          loggedIn: false,
+          loginState: 'logged_out',
+          timezoneOffsetMin: -540,
+          features: { hasForm: true },
+        };
+      }
+      return base.callBridge(command, payload);
+    };
+    const hud = mountDirectReportHud({
+      callBridge,
+      onBridgeEvent: base.onBridgeEvent,
+      getTheme: () => 'light',
+    });
+    try {
+      await flushAsync();
+      const sr = dom.doc.getElementById('sr-direct-report-hud-host').shadowRootRef;
+      sr.querySelector('[data-role="mode-auto"]').click();
+      sr.querySelector('[data-role="start"]').click();
+      sr.querySelector('[data-role="confirm-auto-start"]').click();
+      await flushAsync(20);
+
+      assert.equal(queryCount, 1);
+      assert.equal(hud.getState().machine.pausedReason, 'SESSION_LOST');
+      assert.equal(hud.getState().statusTitle, describePauseReason('SESSION_LOST').title);
+      assert.equal((await env.store.getShot('logout-1')).state, 'queued');
+      assert.ok(sr.querySelector('[data-role="resume"]'));
+    } finally {
+      hud.dispose();
+    }
+  });
+});
+
+test('fireUi+portalBridgeCore: semi user submit unknown alert emits postSubmit UNKNOWN_DIALOG and reconciles trailing SUBMIT_SUCCESS', async () => {
+  const env = await createMockRuntimeEnvironment();
+  await env.seedShots([
+    { shotId: 'core-semi-1', plate: '74가7474' },
+    { shotId: 'core-semi-2', plate: '75가7575' },
+  ]);
+  const portal = createPortalCoreHarness();
+
+  await withInstalledGlobals({
+    win: portal.win,
+    doc: portal.doc,
+    chromeMock: env.chromeMock,
+    clockState: env.clockState,
+  }, async () => {
+    portal.setGoNextHandler(() => {
+      const accepted = portal.win.confirm('유형, 사진·동영상, 위치, 내용이 맞는지 확인해 주세요.');
+      if (!accepted) return;
+      portal.win.alert('추가 안내');
+    });
+    const hud = mountDirectReportHud({
+      callBridge: portal.callBridge,
+      onBridgeEvent: portal.onBridgeEvent,
+      getTheme: () => 'light',
+    });
+    try {
+      await flushAsync();
+      const sr = portal.doc.getElementById('sr-direct-report-hud-host').shadowRootRef;
+      sr.querySelector('[data-role="start"]').click();
+      await flushAsync(30);
+      assert.ok(sr.textContent.includes('신고서를 모두 채웠습니다'));
+      assert.deepEqual(
+        portal.bridgeCalls.filter(call => call.command === 'SUBMIT').map(call => call.payload.mode),
+        ['semi'],
+      );
+
+      portal.win.$$.fnGoNext(2);
+      await flushAsync(30);
+
+      const coreUnknown = portal.events.find(evt => evt.event === 'UNKNOWN_DIALOG');
+      assert.ok(coreUnknown);
+      assert.equal(coreUnknown.postSubmit, true);
+      assert.equal((await env.store.getShot('core-semi-1')).state, 'unknown_result');
+      const paused = hud.getState().machine;
+      assert.equal(paused.phase, 'paused');
+      assert.deepEqual(paused.unknownResultShotIds, ['core-semi-1']);
+      assert.equal(paused.pendingOutcomeShotId, 'core-semi-1');
+      assert.equal(portal.bridgeCalls.some(call => call.command === 'OBSERVE_STOP'), false);
+      assert.equal(sr.querySelector('[data-role="resume"]'), null);
+
+      env.clockState.mono += 25;
+      env.clockState.wall += 25;
+      portal.triggerAjaxComplete({
+        status: 200,
+        response: { result: 'success', STTEMNT_NO: '1270000901' },
+      });
+      await flushAsync(30);
+
+      const reconciledShot = await env.store.getShot('core-semi-1');
+      assert.equal(reconciledShot.state, 'submitted');
+      assert.equal(reconciledShot.sttemntNo, '1270000901');
+      const reconciled = hud.getState().machine;
+      assert.equal(reconciled.phase, 'waiting_confirm');
+      assert.equal(reconciled.pausedReason, null);
+      assert.equal(reconciled.pendingOutcomeShotId, null);
+      assert.deepEqual(reconciled.unknownResultShotIds, []);
+      assert.deepEqual(reconciled.submittedSttemntNos, ['1270000901']);
+      assert.equal(reconciled.cooldownUntilMonoMs - env.clockState.mono, COOLDOWN_MS);
+      assert.equal(portal.bridgeCalls.some(call => call.command === 'OBSERVE_STOP'), true);
+      assert.equal(portal.bridgeCalls.some(call => call.command === 'CONTINUE'), true);
+    } finally {
+      hud.dispose();
+    }
+  });
+});
+
+test('fireUi+portalBridgeCore: semi unknown alert without SUBMIT_SUCCESS keeps unknown_result and blocks RESUME refire', async () => {
+  const env = await createMockRuntimeEnvironment();
+  await env.seedShots([
+    { shotId: 'core-nosuccess-1', plate: '76가7676' },
+    { shotId: 'core-nosuccess-2', plate: '77가7777' },
+  ]);
+  const portal = createPortalCoreHarness();
+
+  await withInstalledGlobals({
+    win: portal.win,
+    doc: portal.doc,
+    chromeMock: env.chromeMock,
+    clockState: env.clockState,
+  }, async () => {
+    portal.setGoNextHandler(() => {
+      const accepted = portal.win.confirm('유형, 사진·동영상, 위치, 내용이 맞는지 확인해 주세요.');
+      if (!accepted) return;
+      portal.win.alert('추가 안내');
+    });
+    const hud = mountDirectReportHud({
+      callBridge: portal.callBridge,
+      onBridgeEvent: portal.onBridgeEvent,
+      getTheme: () => 'light',
+    });
+    try {
+      await flushAsync();
+      const sr = portal.doc.getElementById('sr-direct-report-hud-host').shadowRootRef;
+      sr.querySelector('[data-role="start"]').click();
+      await flushAsync(30);
+      portal.win.$$.fnGoNext(2);
+      await flushAsync(30);
+
+      assert.equal(portal.getFnGoNextCalls(), 1);
+      assert.equal((await env.store.getShot('core-nosuccess-1')).state, 'unknown_result');
+      assert.equal(portal.bridgeCalls.some(call => call.command === 'OBSERVE_STOP'), false);
+      assert.equal(sr.querySelector('[data-role="resume"]'), null);
+      assert.equal(sr.querySelector('[data-role="start"]'), null);
+      const machineState = hud.getState().machine;
+      assert.equal(machineState.phase, 'paused');
+      assert.deepEqual(machineState.unknownResultShotIds, ['core-nosuccess-1']);
+      assert.equal(machineState.pendingOutcomeShotId, 'core-nosuccess-1');
+      assert.deepEqual(machineState.firedShotIds, ['core-nosuccess-1']);
+
+      const coreUnknown = portal.events.find(evt => evt.event === 'UNKNOWN_DIALOG');
+      assert.ok(coreUnknown);
+      assert.equal(coreUnknown.postSubmit, true);
+      const gate = createFireMachine({ mode: 'semi', shotIds: ['core-nosuccess-1', 'core-nosuccess-2'] });
+      gate.step({ event: 'START', monoMs: 0, wallMs: 0 });
+      const gatePaused = gate.step({
+        event: 'PORTAL_RESULT',
+        kind: coreUnknown.event,
+        postSubmit: coreUnknown.postSubmit,
+        monoMs: 1_000,
+        wallMs: 1_000,
+      });
+      assert.equal(gatePaused.unknownResult, true);
+      const blockedResume = gate.step({ event: 'RESUME', monoMs: 100_000, wallMs: 100_000 });
+      assert.equal(blockedResume.action, 'NONE');
+      assert.equal(blockedResume.reason, SUBMIT_INTENT_INTERRUPTED_CODE);
+
+      env.clockState.mono += 180_000;
+      env.clockState.wall += 180_000;
+      await new Promise(resolvePromise => setTimeout(resolvePromise, 320));
+      await flushAsync(15);
+
+      assert.equal(portal.getFnGoNextCalls(), 1);
+      assert.equal((await env.store.getShot('core-nosuccess-1')).state, 'unknown_result');
+      assert.equal(hud.getState().machine.phase, 'paused');
+      assert.deepEqual(hud.getState().machine.firedShotIds, ['core-nosuccess-1']);
+      assert.equal(sr.querySelector('[data-role="resume"]'), null);
+    } finally {
+      hud.dispose();
+    }
+  });
+});
+
+test('fireUi+portalBridgeCore: postSubmit AI_CORRECT_POPUP during fnGoNext blocks refire and reconciles direct SUBMIT_SUCCESS', async () => {
+  const env = await createMockRuntimeEnvironment();
+  await env.seedShots([
+    { shotId: 'core-ai-post-1', plate: '78가7878' },
+    { shotId: 'core-ai-post-2', plate: '79가7979' },
+  ]);
+  const portal = createPortalCoreHarness();
+
+  await withInstalledGlobals({
+    win: portal.win,
+    doc: portal.doc,
+    chromeMock: env.chromeMock,
+    clockState: env.clockState,
+  }, async () => {
+    portal.setGoNextHandler(() => {
+      portal.showAiCorrectPopup();
+    });
+    const hud = mountDirectReportHud({
+      callBridge: portal.callBridge,
+      onBridgeEvent: portal.onBridgeEvent,
+      getTheme: () => 'light',
+    });
+    try {
+      await flushAsync();
+      const sr = portal.doc.getElementById('sr-direct-report-hud-host').shadowRootRef;
+      sr.querySelector('[data-role="start"]').click();
+      await flushAsync(30);
+      portal.win.$$.fnGoNext(2);
+      await flushAsync(30);
+
+      const corePopup = portal.events.find(evt => evt.event === 'AI_CORRECT_POPUP');
+      assert.ok(corePopup);
+      assert.equal(corePopup.postSubmit, true);
+      assert.equal((await env.store.getShot('core-ai-post-1')).state, 'unknown_result');
+      assert.equal(portal.bridgeCalls.some(call => call.command === 'OBSERVE_STOP'), false);
+      assert.equal(sr.querySelector('[data-role="resume"]'), null);
+      const paused = hud.getState().machine;
+      assert.equal(paused.phase, 'paused');
+      assert.deepEqual(paused.unknownResultShotIds, ['core-ai-post-1']);
+      assert.equal(paused.pendingOutcomeShotId, 'core-ai-post-1');
+
+      env.clockState.mono += 180_000;
+      env.clockState.wall += 180_000;
+      await new Promise(resolvePromise => setTimeout(resolvePromise, 320));
+      await flushAsync(15);
+      assert.equal(portal.getFnGoNextCalls(), 1);
+      assert.equal((await env.store.getShot('core-ai-post-1')).state, 'unknown_result');
+      assert.deepEqual(hud.getState().machine.firedShotIds, ['core-ai-post-1']);
+
+      env.clockState.mono += 25;
+      env.clockState.wall += 25;
+      portal.triggerAjaxComplete({
+        status: 200,
+        response: { result: 'success', STTEMNT_NO: '1270000902' },
+      });
+      await flushAsync(30);
+
+      const reconciledShot = await env.store.getShot('core-ai-post-1');
+      assert.equal(reconciledShot.state, 'submitted');
+      assert.equal(reconciledShot.sttemntNo, '1270000902');
+      const reconciled = hud.getState().machine;
+      assert.equal(reconciled.phase, 'waiting_confirm');
+      assert.equal(reconciled.pausedReason, null);
+      assert.equal(reconciled.pendingOutcomeShotId, null);
+      assert.deepEqual(reconciled.unknownResultShotIds, []);
+      assert.deepEqual(reconciled.submittedSttemntNos, ['1270000902']);
+      assert.equal(reconciled.cooldownUntilMonoMs - env.clockState.mono, COOLDOWN_MS);
+      assert.equal(portal.bridgeCalls.some(call => call.command === 'OBSERVE_STOP'), true);
+      assert.equal(portal.bridgeCalls.some(call => call.command === 'CONTINUE'), true);
+    } finally {
+      hud.dispose();
+    }
+  });
+});
+
+test('fireUi+portalBridgeCore: preSubmit AI_CORRECT_POPUP keeps observer and reconciles direct SUBMIT_SUCCESS', async () => {
+  const env = await createMockRuntimeEnvironment();
+  await env.seedShots([
+    { shotId: 'core-ai-pre-1', plate: '80가8080' },
+    { shotId: 'core-ai-pre-2', plate: '81가8181' },
+  ]);
+  const portal = createPortalCoreHarness();
+
+  await withInstalledGlobals({
+    win: portal.win,
+    doc: portal.doc,
+    chromeMock: env.chromeMock,
+    clockState: env.clockState,
+  }, async () => {
+    const hud = mountDirectReportHud({
+      callBridge: portal.callBridge,
+      onBridgeEvent: portal.onBridgeEvent,
+      getTheme: () => 'light',
+    });
+    try {
+      await flushAsync();
+      const sr = portal.doc.getElementById('sr-direct-report-hud-host').shadowRootRef;
+      sr.querySelector('[data-role="start"]').click();
+      await flushAsync(30);
+      assert.ok(sr.textContent.includes('신고서를 모두 채웠습니다'));
+
+      portal.showAiCorrectPopup();
+      await flushAsync(30);
+
+      const corePopup = portal.events.find(evt => evt.event === 'AI_CORRECT_POPUP');
+      assert.ok(corePopup);
+      assert.equal(corePopup.postSubmit, false);
+      assert.equal((await env.store.getShot('core-ai-pre-1')).state, 'paused');
+      assert.equal(portal.bridgeCalls.some(call => call.command === 'OBSERVE_STOP'), false);
+      assert.ok(sr.querySelector('[data-role="resume"]'));
+      const paused = hud.getState().machine;
+      assert.equal(paused.phase, 'paused');
+      assert.deepEqual(paused.unknownResultShotIds, []);
+      assert.equal(paused.pendingOutcomeShotId, 'core-ai-pre-1');
+
+      env.clockState.mono += 25;
+      env.clockState.wall += 25;
+      portal.triggerAjaxComplete({
+        status: 200,
+        response: { result: 'success', STTEMNT_NO: '1270000903' },
+      });
+      await flushAsync(30);
+
+      const submittedShot = await env.store.getShot('core-ai-pre-1');
+      assert.equal(submittedShot.state, 'submitted');
+      assert.equal(submittedShot.sttemntNo, '1270000903');
+      const reconciled = hud.getState().machine;
+      assert.equal(reconciled.phase, 'waiting_confirm');
+      assert.equal(reconciled.pausedReason, null);
+      assert.equal(reconciled.pendingOutcomeShotId, null);
+      assert.deepEqual(reconciled.unknownResultShotIds, []);
+      assert.deepEqual(reconciled.submittedSttemntNos, ['1270000903']);
+      assert.equal(reconciled.cooldownUntilMonoMs - env.clockState.mono, COOLDOWN_MS);
+      assert.equal(portal.bridgeCalls.some(call => call.command === 'OBSERVE_STOP'), true);
+      assert.equal(portal.bridgeCalls.some(call => call.command === 'CONTINUE'), true);
     } finally {
       hud.dispose();
     }
