@@ -2116,6 +2116,15 @@ function createPortalCoreHarness() {
   };
   win.__portalLoggedIn = true;
   win.Event = globalThis.Event;
+  class KstDate extends Date {
+    getTimezoneOffset() {
+      return -540;
+    }
+  }
+  KstDate.now = Date.now;
+  KstDate.UTC = Date.UTC;
+  KstDate.parse = Date.parse;
+  win.Date = KstDate;
   win.setTimeout = setTimeout;
   win.clearTimeout = clearTimeout;
   win.confirm = () => true;
