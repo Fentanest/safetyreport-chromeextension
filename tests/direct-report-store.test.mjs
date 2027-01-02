@@ -457,7 +457,7 @@ test('beginBlobWrite blocks overwriting ready blobId and abortBlobWrite cleans u
 });
 
 test('deleteQueuedShot and reorderQueuedShots operate strictly on queued shots and release refCount immediately', async () => {
-  const { store, binaryBackend } = await makeStore();
+  const { store, binaryBackend, setNow } = await makeStore();
   const shared = await saveBlob(store, { bytes: enc('shared-video-data') });
   const solo = await saveBlob(store, { bytes: enc('solo-video-data') });
 
@@ -489,7 +489,9 @@ test('deleteQueuedShot and reorderQueuedShots operate strictly on queued shots a
   ]);
 
   const reordered = await store.reorderQueuedShots(['q-3', 'q-1']);
-  assert.deepEqual(reordered.map(shot => [shot.shotId, shot.order]), [
+  assert.deepEqual(reordered, { reordered: true, queuedCount: 4, skippedNonQueuedCount: 0 });
+  const listedAfterReorder = await store.listShots({ sort: 'order' });
+  assert.deepEqual(listedAfterReorder.map(shot => [shot.shotId, shot.order]), [
     ['q-3', 1],
     ['q-1', 2],
     ['q-2', 3],
@@ -497,7 +499,17 @@ test('deleteQueuedShot and reorderQueuedShots operate strictly on queued shots a
   ]);
 
   await assert.rejects(store.reorderQueuedShots(['q-1', 'q-1']), /INVALID_ARGUMENT/);
-  await assert.rejects(store.reorderQueuedShots(['missing-shot']), /SHOT_NOT_FOUND/);
+  await assert.rejects(store.reorderQueuedShots(['']), /INVALID_ARGUMENT/);
+  await assert.rejects(store.reorderQueuedShots(null), /INVALID_ARGUMENT/);
+
+  const missingSkip = await store.reorderQueuedShots(['missing-shot']);
+  assert.deepEqual(missingSkip, { reordered: true, queuedCount: 4, skippedNonQueuedCount: 1 });
+  assert.deepEqual((await store.listShots({ sort: 'order' })).map(shot => [shot.shotId, shot.order]), [
+    ['q-3', 1],
+    ['q-1', 2],
+    ['q-2', 3],
+    ['q-4', 4],
+  ]);
 
   const deletedSolo = await store.deleteQueuedShot('q-3');
   assert.equal(deletedSolo.state, 'deleted');
@@ -513,11 +525,203 @@ test('deleteQueuedShot and reorderQueuedShots operate strictly on queued shots a
   await assert.rejects(store.deleteQueuedShot('missing-shot'), /SHOT_NOT_FOUND/);
   await assert.rejects(store.deleteQueuedShot('q-3'), /SHOT_NOT_QUEUED/);
 
-  for (const nonQueuedState of ['paused', 'submitting', 'unknown_result', 'submitted']) {
+  let stepMs = 1_800_000_005_000;
+  for (const nonQueuedState of ['paused', 'failed', 'source_lost', 'submitting', 'unknown_result', 'submitted']) {
+    setNow(stepMs);
+    stepMs += 1_000;
     await store.updateShotState('q-2', nonQueuedState);
+    const snapshotQ2 = await store.getShot('q-2');
     await assert.rejects(store.deleteQueuedShot('q-2'), /SHOT_NOT_QUEUED/, nonQueuedState);
-    await assert.rejects(store.reorderQueuedShots(['q-2', 'q-4']), /SHOT_NOT_QUEUED/, nonQueuedState);
+
+    setNow(stepMs);
+    stepMs += 1_000;
+    const skipRes = await store.reorderQueuedShots(['q-2', 'q-4', 'q-3', 'missing-shot']);
+    assert.deepEqual(skipRes, { reordered: true, queuedCount: 1, skippedNonQueuedCount: 3 }, nonQueuedState);
+    assert.deepEqual(await store.getShot('q-2'), snapshotQ2, `${nonQueuedState} shot must not be modified by reorderQueuedShots`);
+    assert.equal((await store.getShot('q-4')).order, 1);
   }
+});
+
+test('saveShotGroup appends new order-0 or omitted-order shots behind existing shots and reorderQueuedShots skips submitted or deleted IDs without mutating them', async () => {
+  const { store, setNow } = await makeStore(1_800_000_000_000);
+  const firstVideo = await saveBlob(store, { bytes: enc('video-shot-1'), path: 'shots/1.mp4' });
+  const sharedVideo = await saveBlob(store, { bytes: enc('video-queued-rest'), path: 'shots/rest.mp4' });
+
+  // 1. Load 3 initial shots (shot-1, shot-2, shot-3), then transition shot-1 to submitted.
+  await store.saveShotGroup([
+    {
+      shotId: 'shot-1',
+      order: 1,
+      plate: '11가1111',
+      title: '1번 탄',
+      body: '본문 1',
+      attachments: [{ blobId: firstVideo.blobId, role: 'video', name: '1.mp4', mimeType: 'video/mp4', bytes: 12 }],
+    },
+    {
+      shotId: 'shot-2',
+      order: 2,
+      plate: '22나2222',
+      title: '2번 탄',
+      body: '본문 2',
+      attachments: [{ blobId: sharedVideo.blobId, role: 'video', name: '2.mp4', mimeType: 'video/mp4', bytes: 17 }],
+    },
+    {
+      shotId: 'shot-3',
+      order: 3,
+      plate: '33다3333',
+      title: '3번 탄',
+      body: '본문 3',
+      attachments: [{ blobId: sharedVideo.blobId, role: 'video', name: '3.mp4', mimeType: 'video/mp4', bytes: 17 }],
+    },
+  ]);
+
+  setNow(1_800_000_010_000);
+  await store.updateShotState({ shotId: 'shot-1', state: 'submitted', sttemntNo: '1270000001' });
+  const shot1SubmittedSnapshot = await store.getShot('shot-1');
+  assert.equal(shot1SubmittedSnapshot.state, 'submitted');
+  assert.equal(shot1SubmittedSnapshot.sttemntNo, '1270000001');
+  assert.equal(shot1SubmittedSnapshot.refsReleased, true);
+  assert.equal(shot1SubmittedSnapshot.order, 1);
+  assert.equal(shot1SubmittedSnapshot.updatedAtMs, 1_800_000_010_000);
+
+  // 2. Add shot-4 with order: 0 and shot-5 with order omitted; verify both append behind existing queued shots.
+  setNow(1_800_000_020_000);
+  const saved4 = await store.saveShotGroup([{
+    shotId: 'shot-4',
+    order: 0,
+    plate: '44라4444',
+    title: '4번 탄',
+    body: '본문 4',
+    attachments: [{ blobId: sharedVideo.blobId, role: 'video', name: '4.mp4', mimeType: 'video/mp4', bytes: 17 }],
+  }]);
+  assert.equal(saved4[0].order, 4);
+
+  setNow(1_800_000_030_000);
+  const saved5 = await store.saveShotGroup([{
+    shotId: 'shot-5',
+    plate: '55마5555',
+    title: '5번 탄',
+    body: '본문 5',
+    attachments: [{ blobId: sharedVideo.blobId, role: 'video', name: '5.mp4', mimeType: 'video/mp4', bytes: 17 }],
+  }]);
+  assert.equal(saved5[0].order, 5);
+
+  const queuedBeforeReorder = (await store.listShots({ sort: 'order' })).filter(shot => shot.state === 'queued');
+  assert.deepEqual(
+    queuedBeforeReorder.map(shot => [shot.shotId, shot.order]),
+    [
+      ['shot-2', 2],
+      ['shot-3', 3],
+      ['shot-4', 4],
+      ['shot-5', 5],
+    ],
+  );
+  assert.deepEqual(await store.getShot('shot-1'), shot1SubmittedSnapshot);
+
+  // 3. Reorder with submitted shot-1 included (and shot-5 omitted to verify remaining queued order preservation).
+  setNow(1_800_000_040_000);
+  const reorderRes1 = await store.reorderQueuedShots(['shot-1', 'shot-4', 'shot-3', 'shot-2']);
+  assert.deepEqual(reorderRes1, {
+    reordered: true,
+    queuedCount: 4,
+    skippedNonQueuedCount: 1,
+  });
+
+  const queuedAfterReorder1 = (await store.listShots({ sort: 'order' })).filter(shot => shot.state === 'queued');
+  assert.deepEqual(
+    queuedAfterReorder1.map(shot => [shot.shotId, shot.order]),
+    [
+      ['shot-4', 1],
+      ['shot-3', 2],
+      ['shot-2', 3],
+      ['shot-5', 4],
+    ],
+  );
+  assert.deepEqual(await store.getShot('shot-1'), shot1SubmittedSnapshot);
+
+  // Delete shot-5 on portal side, then reorder passing submitted shot-1, deleted shot-5, and a nonexistent ID.
+  setNow(1_800_000_050_000);
+  await store.deleteQueuedShot('shot-5');
+  const shot5DeletedSnapshot = await store.getShot('shot-5');
+  const shot3BeforeSecondReorder = await store.getShot('shot-3');
+
+  setNow(1_800_000_060_000);
+  const reorderRes2 = await store.reorderQueuedShots({
+    shotIds: ['shot-1', 'shot-5', 'missing-from-store', 'shot-2', 'shot-3', 'shot-4'],
+  });
+  assert.deepEqual(reorderRes2, {
+    reordered: true,
+    queuedCount: 3,
+    skippedNonQueuedCount: 3,
+  });
+
+  const queuedAfterReorder2 = (await store.listShots({ sort: 'order' })).filter(shot => shot.state === 'queued');
+  assert.deepEqual(
+    queuedAfterReorder2.map(shot => [shot.shotId, shot.order]),
+    [
+      ['shot-2', 1],
+      ['shot-3', 2],
+      ['shot-4', 3],
+    ],
+  );
+  assert.equal((await store.getShot('shot-3')).updatedAtMs, shot3BeforeSecondReorder.updatedAtMs, 'unchanged order must not rewrite updatedAtMs');
+  assert.equal((await store.getShot('shot-2')).updatedAtMs, 1_800_000_060_000);
+  assert.equal((await store.getShot('shot-4')).updatedAtMs, 1_800_000_060_000);
+  assert.deepEqual(await store.getShot('shot-1'), shot1SubmittedSnapshot);
+  assert.deepEqual(await store.getShot('shot-5'), shot5DeletedSnapshot);
+
+  // Explicit order > maxExistingOrder on a new shot and order: 0 on an empty store keep existing behavior.
+  const explicitHigh = await store.saveShotGroup([{
+    shotId: 'shot-explicit-10',
+    order: 10,
+    plate: '66바6666',
+    attachments: [{ blobId: sharedVideo.blobId, role: 'video', name: '10.mp4', mimeType: 'video/mp4', bytes: 17 }],
+  }]);
+  assert.equal(explicitHigh[0].order, 10);
+
+  // Mixed batch (submitted protected + existing queued update + two new shots with order: 0 and omitted order).
+  const mixedSaved = await store.saveShotGroup([
+    {
+      shotId: 'shot-1',
+      order: 0,
+      plate: '99하9999',
+      title: '덮어쓰기 차단 확인',
+      attachments: [{ blobId: sharedVideo.blobId, role: 'video', name: '1.mp4', mimeType: 'video/mp4', bytes: 17 }],
+    },
+    {
+      shotId: 'shot-2',
+      order: 1,
+      plate: '22나2222',
+      title: '2번 탄 수정',
+      attachments: [{ blobId: sharedVideo.blobId, role: 'video', name: '2.mp4', mimeType: 'video/mp4', bytes: 17 }],
+    },
+    {
+      shotId: 'shot-6',
+      order: 0,
+      plate: '60거6060',
+      attachments: [{ blobId: sharedVideo.blobId, role: 'video', name: '6.mp4', mimeType: 'video/mp4', bytes: 17 }],
+    },
+    {
+      shotId: 'shot-7',
+      plate: '70너7070',
+      attachments: [{ blobId: sharedVideo.blobId, role: 'video', name: '7.mp4', mimeType: 'video/mp4', bytes: 17 }],
+    },
+  ]);
+  assert.deepEqual(mixedSaved[0], shot1SubmittedSnapshot);
+  assert.equal(mixedSaved[1].order, 1);
+  assert.equal(mixedSaved[1].title, '2번 탄 수정');
+  assert.equal(mixedSaved[2].order, 11);
+  assert.equal(mixedSaved[3].order, 12);
+
+  const { store: emptyStore } = await makeStore();
+  const emptyBlob = await saveBlob(emptyStore, { bytes: enc('empty-store-video') });
+  const emptySaved = await emptyStore.saveShotGroup([{
+    shotId: 'empty-zero',
+    order: 0,
+    plate: '77사7777',
+    attachments: [{ blobId: emptyBlob.blobId, role: 'video', name: '0.mp4', mimeType: 'video/mp4', bytes: 17 }],
+  }]);
+  assert.equal(emptySaved[0].order, 0);
 });
 
 test('media MIME allowlist, .webp rejection, byte caps and store quota enforcement', async () => {

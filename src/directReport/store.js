@@ -874,17 +874,50 @@ export function createDirectReportStore({ dbDriver, binaryBackend, now = () => D
         : (Number.isInteger(drafts[0]?.groupSize) ? drafts[0].groupSize : drafts.length);
       if (groupSize < 1) throw new Error('INVALID_ARGUMENT');
       const nowMs = now();
-      const shots = drafts.map((draft, index) => normalizeShotDraft(draft, index, { groupId, groupSize }, nowMs));
-      for (const shot of shots) {
+      const entries = drafts.map((draft, index) => ({
+        draft,
+        shot: normalizeShotDraft(draft, index, { groupId, groupSize }, nowMs),
+      }));
+      for (const { shot } of entries) {
         if (!SHOT_STATES.includes(shot.state)) throw new Error('INVALID_SHOT');
         validateShot(shot);
       }
       const saved = await dbDriver.transaction(['blobs', 'shots'], 'readwrite', async tx => {
+        const existingShots = await tx.getAll('shots');
+        const existingById = new Map(existingShots.map(item => [item.shotId, item]));
+        let maxExistingOrder = -Infinity;
+        for (const item of existingShots) {
+          if (Number.isFinite(item?.order) && item.order > maxExistingOrder) {
+            maxExistingOrder = item.order;
+          }
+        }
+        if (!Number.isFinite(maxExistingOrder)) {
+          maxExistingOrder = 0;
+        }
+
+        const preparedEntries = entries.map(({ draft, shot }) => ({
+          draft,
+          shot: clone(shot),
+          existing: existingById.get(shot.shotId) ?? null,
+        }));
+
+        if (existingShots.length > 0) {
+          const newEntries = preparedEntries.filter(entry => !entry.existing);
+          const shouldAppendNewOrders = newEntries.some(
+            entry => !Number.isFinite(entry.draft?.order) || entry.shot.order <= maxExistingOrder,
+          );
+          if (shouldAppendNewOrders) {
+            for (let newIdx = 0; newIdx < newEntries.length; newIdx += 1) {
+              newEntries[newIdx].shot.order = maxExistingOrder + 1 + newIdx;
+              validateShot(newEntries[newIdx].shot);
+            }
+          }
+        }
+
         const resultShots = [];
         const writableShots = [];
         const previousBlobIds = new Set();
-        for (const shot of shots) {
-          const existing = await tx.get('shots', shot.shotId);
+        for (const { shot, existing } of preparedEntries) {
           if (existing && PROTECTED_SHOT_STATES.has(existing.state)) {
             resultShots.push(existing);
             continue;
@@ -1010,21 +1043,26 @@ export function createDirectReportStore({ dbDriver, binaryBackend, now = () => D
         seen.add(id);
       }
       const nowMs = now();
-      const reordered = await dbDriver.transaction(['shots'], 'readwrite', async tx => {
+      return dbDriver.transaction(['shots'], 'readwrite', async tx => {
         const allShots = await tx.getAll('shots');
         const byId = new Map(allShots.map(shot => [shot.shotId, shot]));
+        const specified = [];
+        const specifiedIds = new Set();
+        let skippedNonQueuedCount = 0;
         for (const id of shotIds) {
           const shot = byId.get(id);
-          if (!shot) throw new Error('SHOT_NOT_FOUND');
-          if (shot.state !== 'queued') throw new Error('SHOT_NOT_QUEUED');
+          if (!shot || shot.state !== 'queued') {
+            skippedNonQueuedCount += 1;
+            continue;
+          }
+          specified.push(shot);
+          specifiedIds.add(id);
         }
-        const specified = shotIds.map(id => byId.get(id));
         const remaining = sortShots(
-          allShots.filter(shot => shot.state === 'queued' && !seen.has(shot.shotId)),
+          allShots.filter(shot => shot.state === 'queued' && !specifiedIds.has(shot.shotId)),
           'order',
         );
         const orderedQueued = [...specified, ...remaining];
-        const updated = [];
         for (let index = 0; index < orderedQueued.length; index += 1) {
           const current = orderedQueued[index];
           const nextOrder = index + 1;
@@ -1032,14 +1070,14 @@ export function createDirectReportStore({ dbDriver, binaryBackend, now = () => D
             const next = { ...current, order: nextOrder, updatedAtMs: nowMs };
             validateShot(next);
             await tx.put('shots', next);
-            updated.push(next);
-          } else {
-            updated.push(current);
           }
         }
-        return updated;
+        return {
+          reordered: true,
+          queuedCount: orderedQueued.length,
+          skippedNonQueuedCount,
+        };
       });
-      return reordered.map(clone);
     },
 
     async appendJournal(entry = {}) {

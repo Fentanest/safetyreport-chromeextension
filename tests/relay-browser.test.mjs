@@ -605,7 +605,7 @@ test('relay.html isolates studio/local origins, blocks portal relay access, enfo
         chunkSizes,
         committed,
         shots: shots.map(shot => ({ shotId: shot.shotId, state: shot.state, plate: shot.plate })),
-        reordered: reordered.map(shot => ({ shotId: shot.shotId, order: shot.order })),
+        reordered,
         deletedQueued: { shotId: deletedQueued.shotId, state: deletedQueued.state, refsReleased: deletedQueued.refsReleased },
       };
     }, TOTAL_BYTES);
@@ -616,11 +616,11 @@ test('relay.html isolates studio/local origins, blocks portal relay access, enfo
     assert.equal(studioResult.committed.totalBytes, TOTAL_BYTES);
     assert.equal(studioResult.committed.refCount, 0);
     assert.equal(studioResult.committed.sha256, studioResult.sha256);
-    assert.deepEqual(studioResult.reordered, [
-      { shotId: 'browser-shot-2', order: 1 },
-      { shotId: 'browser-shot-1', order: 2 },
-      { shotId: 'browser-shot-del', order: 3 },
-    ]);
+    assert.deepEqual(studioResult.reordered, {
+      reordered: true,
+      queuedCount: 3,
+      skippedNonQueuedCount: 0,
+    });
     assert.deepEqual(studioResult.deletedQueued, {
       shotId: 'browser-shot-del',
       state: 'deleted',
