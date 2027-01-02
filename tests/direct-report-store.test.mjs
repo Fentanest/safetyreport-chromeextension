@@ -42,11 +42,11 @@ import {
 
 const enc = text => new TextEncoder().encode(text);
 
-async function makeStore(initialNow = 1_800_000_000_000, customBinaryBackend = null) {
+async function makeStore(initialNow = 1_800_000_000_000, customBinaryBackend = null, estimateStorage = undefined) {
   let nowMs = initialNow;
   const dbDriver = createMemoryDbDriver();
   const binaryBackend = customBinaryBackend || createMemoryBinaryBackend();
-  const store = createDirectReportStore({ dbDriver, binaryBackend, now: () => nowMs });
+  const store = createDirectReportStore({ dbDriver, binaryBackend, now: () => nowMs, estimateStorage });
   await store.init();
   return {
     store,
@@ -83,7 +83,7 @@ test('schema constants, media caps, storageBackend validation and sortShots dead
   assert.equal(MAX_VIDEO_BYTES, 129_000_000);
   assert.equal(MAX_IMAGE_BYTES, 28_000_000);
   assert.equal(MAX_SHOT_TOTAL_BYTES, 178_000_000);
-  assert.equal(MAX_STORE_TOTAL_BYTES, 180_000_000);
+  assert.equal(MAX_STORE_TOTAL_BYTES, 2_000_000_000);
   assert.deepEqual([...ALLOWED_MEDIA_MIMES].sort(), ['image/jpeg', 'image/png', 'video/mp4']);
   assert.deepEqual(STORAGE_BACKENDS, ['opfs', 'idb', 'memory']);
   assert.deepEqual(SHOT_STATES, ['queued', 'submitting', 'submitted', 'failed', 'unknown_result', 'paused', 'source_lost', 'deleted']);
@@ -783,21 +783,29 @@ test('media MIME allowlist, .webp rejection, byte caps and store quota enforceme
     /PAYLOAD_TOO_LARGE/,
   );
 
-  // Store total quota: 129,000,000 + 28,000,000 + 23,000,000 = 180,000,000 allowed; +1 B rejected.
-  const b1 = await store.beginBlobWrite({ blobId: 'q-v1', path: 'shots/v1.mp4', bytes: 129_000_000, mimeType: 'video/mp4' });
-  const b2 = await store.beginBlobWrite({ blobId: 'q-i1', path: 'shots/i1.png', bytes: 28_000_000, mimeType: 'image/png' });
+  // Store total quota: 15 * 129,000,000 + 28,000,000 + 28,000,000 = 1,991,000,000 of 2,000,000,000 used.
+  const quotaBlobs = [];
+  for (let index = 0; index < 15; index += 1) {
+    quotaBlobs.push(await store.beginBlobWrite({
+      blobId: `q-v${index}`,
+      path: `shots/v${index}.mp4`,
+      bytes: 129_000_000,
+      mimeType: 'video/mp4',
+    }));
+  }
+  quotaBlobs.push(await store.beginBlobWrite({ blobId: 'q-i1', path: 'shots/i1.png', bytes: 28_000_000, mimeType: 'image/png' }));
+  quotaBlobs.push(await store.beginBlobWrite({ blobId: 'q-i2', path: 'shots/i2.jpg', bytes: 28_000_000, mimeType: 'image/jpeg' }));
   await assert.rejects(
-    store.beginBlobWrite({ blobId: 'q-i2-over', path: 'shots/i2.jpg', bytes: 23_000_001, mimeType: 'image/jpeg' }),
+    store.beginBlobWrite({ blobId: 'q-last-over', path: 'shots/last.jpg', bytes: 9_000_001, mimeType: 'image/jpeg' }),
     /STORAGE_QUOTA_EXCEEDED/,
   );
-  const b3 = await store.beginBlobWrite({ blobId: 'q-i2-exact', path: 'shots/i2.jpg', bytes: 23_000_000, mimeType: 'image/jpeg' });
-  assert.equal(b3.bytes, 23_000_000);
-  // Retrying the same writing blobId excludes its existing bytes from the 180,000,000 cap.
-  const retriedB3 = await store.beginBlobWrite({ blobId: 'q-i2-exact', path: 'shots/i2.jpg', bytes: 23_000_000, mimeType: 'image/jpeg' });
-  assert.equal(retriedB3.blobId, 'q-i2-exact');
-  await store.abortBlobWrite(b1.blobId);
-  await store.abortBlobWrite(b2.blobId);
-  await store.abortBlobWrite(b3.blobId);
+  const qLast = await store.beginBlobWrite({ blobId: 'q-last-exact', path: 'shots/last.jpg', bytes: 9_000_000, mimeType: 'image/jpeg' });
+  assert.equal(qLast.bytes, 9_000_000);
+  quotaBlobs.push(qLast);
+  // Retrying the same writing blobId excludes its existing bytes from the 2,000,000,000 cap.
+  const retriedLast = await store.beginBlobWrite({ blobId: 'q-last-exact', path: 'shots/last.jpg', bytes: 9_000_000, mimeType: 'image/jpeg' });
+  assert.equal(retriedLast.blobId, 'q-last-exact');
+  for (const blob of quotaBlobs) await store.abortBlobWrite(blob.blobId);
 
   // writeBlobChunk bounds and SHA-256 verification on <= 64 MiB blobs.
   const small = await store.beginBlobWrite({ path: 'shots/small.mp4', bytes: 5, mimeType: 'video/mp4' });
@@ -985,6 +993,19 @@ test('dual backend (opfs + idb): idb blob stays readable, preserved and deletabl
   assert.equal(cleanup.sourceLostShots, 0);
   assert.equal((await store.getShot('shot-idb')).state, 'queued');
   assert.equal(await idbMem.hasBinary('blob-in-idb'), true);
+
+  // OPFS becomes temporarily unavailable during startup cleanup: queued OPFS shot must stay queued and cleanup must propagate the error.
+  opfsOnline = false;
+  await assert.rejects(store.runStartupCleanup(), /STORE_UNAVAILABLE/);
+  const opfsShotAfterError = await store.getShot('shot-opfs');
+  assert.equal(opfsShotAfterError.state, 'queued');
+  assert.equal(opfsShotAfterError.refsReleased, false);
+  assert.equal((await store.listJournal('shot-opfs')).some(entry => entry.phase === 'source_lost'), false);
+
+  opfsOnline = true;
+  assert.equal((await store.getShot('shot-opfs')).state, 'queued');
+  assert.deepEqual(await store.readBlobChunk('blob-in-opfs', 0), opfsData);
+  assert.equal((await store.listShots()).some(shot => shot.shotId === 'shot-opfs' && shot.state === 'queued'), true);
 
   assert.deepEqual(await store.deleteQueuedShot('shot-idb'), {
     shotId: 'shot-idb',
@@ -1416,4 +1437,205 @@ test('SR_DR_STORE_RPC_RESULT wire schema conformance: sanitizeSaveShotGroupWireR
     ok: true,
     data: deleteNewData,
   }, 'deleteQueuedShot new');
+});
+
+test('beginBlobWrite enforces browser estimated available storage before entering the transaction', async () => {
+  let estimateResult = { quota: 1000, usage: 900 };
+  let estimateCalls = 0;
+  const { store, dbDriver } = await makeStore(1_800_000_000_000, null, async () => {
+    estimateCalls += 1;
+    if (estimateResult instanceof Error) throw estimateResult;
+    return estimateResult;
+  });
+
+  await assert.rejects(
+    store.beginBlobWrite({ blobId: 'est-over', path: 'shots/a.mp4', bytes: 101, mimeType: 'video/mp4' }),
+    /STORAGE_QUOTA_EXCEEDED/,
+  );
+  assert.equal(estimateCalls, 1);
+  assert.equal(await store.getBlobMeta('est-over'), null);
+
+  const exact = await store.beginBlobWrite({ blobId: 'est-exact', path: 'shots/a.mp4', bytes: 100, mimeType: 'video/mp4' });
+  assert.equal(exact.blobId, 'est-exact');
+
+  // Reclaiming the same writing blobId is allowed even with no free space for a second copy.
+  estimateResult = { quota: 1000, usage: 1000 };
+  const retry = await store.beginBlobWrite({ blobId: 'est-exact', path: 'shots/a.mp4', bytes: 100, mimeType: 'video/mp4' });
+  assert.equal(retry.blobId, 'est-exact');
+  await assert.rejects(
+    store.beginBlobWrite({ blobId: 'est-second', path: 'shots/b.mp4', bytes: 1, mimeType: 'video/mp4' }),
+    /STORAGE_QUOTA_EXCEEDED/,
+  );
+
+  // Rejected estimate and malformed values fall back to the static store cap.
+  estimateResult = new Error('ESTIMATE_FAILED');
+  const afterReject = await store.beginBlobWrite({ blobId: 'est-after-reject', path: 'shots/c.mp4', bytes: 10, mimeType: 'video/mp4' });
+  assert.equal(afterReject.blobId, 'est-after-reject');
+
+  for (const malformed of [
+    null,
+    { quota: Number.NaN, usage: 0 },
+    { quota: 1000, usage: Number.POSITIVE_INFINITY },
+    { quota: -1, usage: 0 },
+    { quota: 1000, usage: -1 },
+    { quota: '1000', usage: 0 },
+  ]) {
+    estimateResult = malformed;
+    const saved = await store.beginBlobWrite({
+      blobId: `est-malformed-${estimateCalls}`,
+      path: 'shots/d.mp4',
+      bytes: 20,
+      mimeType: 'video/mp4',
+    });
+    assert.equal(saved.bytes, 20);
+  }
+
+  // The estimate call happens outside the database transaction, so the transaction is not open when it runs.
+  let activeTransactions = 0;
+  const wrappedDriver = {
+    ...dbDriver,
+    async transaction(storeNames, mode, fn) {
+      activeTransactions += 1;
+      try {
+        return await dbDriver.transaction(storeNames, mode, fn);
+      } finally {
+        activeTransactions -= 1;
+      }
+    },
+  };
+  let transactionsDuringEstimate = -1;
+  const isolatedStore = createDirectReportStore({
+    dbDriver: wrappedDriver,
+    binaryBackend: createMemoryBinaryBackend(),
+    now: () => 1_800_000_000_000,
+    estimateStorage: async () => {
+      transactionsDuringEstimate = activeTransactions;
+      return { quota: 1000, usage: 0 };
+    },
+  });
+  await isolatedStore.init();
+  await isolatedStore.beginBlobWrite({ blobId: 'est-outside-tx', path: 'shots/e.mp4', bytes: 10, mimeType: 'video/mp4' });
+  assert.equal(transactionsDuringEstimate, 0);
+});
+
+test('two recommended 115 MiB video shots save and read back consecutively beyond the previous 180 MB store cap', async () => {
+  const virtualChunks = new Map();
+  const virtualBackend = {
+    name: 'opfs',
+    async writeChunk(blobId, index, bytes) {
+      let map = virtualChunks.get(blobId);
+      if (!map) {
+        map = new Map();
+        virtualChunks.set(blobId, map);
+      }
+      map.set(index, bytes.byteLength);
+      return { blobId, index, bytes: bytes.byteLength };
+    },
+    async inspectChunks(blobId) {
+      const map = virtualChunks.get(blobId);
+      if (!map) return { indices: [], totalBytes: 0 };
+      const indices = [...map.keys()].sort((a, b) => a - b);
+      let totalBytes = 0;
+      for (const index of indices) totalBytes += map.get(index);
+      return { indices, totalBytes };
+    },
+    async hasBinary(blobId) {
+      return (virtualChunks.get(blobId)?.size ?? 0) > 0;
+    },
+    async listBinaryIds() {
+      return [...virtualChunks.keys()];
+    },
+    async deleteBinary(blobId) {
+      return virtualChunks.delete(blobId);
+    },
+  };
+
+  const { store } = await makeStore(1_800_000_000_000, virtualBackend);
+  const videoBytes = 115 * 1024 * 1024;
+  assert.equal(videoBytes, 120_586_240);
+  assert.equal(videoBytes * 2, 241_172_480);
+  assert.ok(videoBytes * 2 > 230_000_000);
+
+  const chunk = new Uint8Array(CHUNK_SIZE_BYTES);
+  const saveVideoShot = async (blobId, shotId, order) => {
+    const meta = await store.beginBlobWrite({
+      blobId,
+      path: `shots/${blobId}.mp4`,
+      bytes: videoBytes,
+      mimeType: 'video/mp4',
+    });
+    const chunkCount = Math.ceil(videoBytes / CHUNK_SIZE_BYTES);
+    for (let index = 0; index < chunkCount; index += 1) {
+      const size = index === chunkCount - 1
+        ? videoBytes - index * CHUNK_SIZE_BYTES
+        : CHUNK_SIZE_BYTES;
+      await store.writeBlobChunk(blobId, index, chunk.subarray(0, size));
+    }
+    const ready = await store.commitBlobWrite(blobId);
+    assert.equal(ready.state, 'ready');
+    assert.equal(ready.bytes, videoBytes);
+    await store.saveShotGroup([{
+      shotId,
+      order,
+      deadlineWallMs: 5000,
+      plate: '12가3456',
+      title: `영상 ${order}`,
+      body: '본문',
+      attachments: [{
+        blobId,
+        role: 'video',
+        name: `${blobId}.mp4`,
+        mimeType: 'video/mp4',
+        bytes: videoBytes,
+        lastModifiedMs: 1000,
+      }],
+    }]);
+  };
+
+  await saveVideoShot('blob-115-a', 'shot-115-a', 1);
+  await saveVideoShot('blob-115-b', 'shot-115-b', 2);
+
+  const listed = await store.listShots();
+  assert.deepEqual(listed.map(shot => shot.shotId), ['shot-115-a', 'shot-115-b']);
+  assert.equal((await store.getShot('shot-115-a')).attachments[0].bytes, videoBytes);
+  assert.equal((await store.getShot('shot-115-b')).attachments[0].bytes, videoBytes);
+  assert.equal((await store.getBlobMeta('blob-115-a')).bytes, videoBytes);
+  assert.equal((await store.getBlobMeta('blob-115-b')).bytes, videoBytes);
+  assert.equal((await store.getBlobMeta('blob-115-a')).state, 'ready');
+  assert.equal((await store.getBlobMeta('blob-115-b')).state, 'ready');
+});
+
+test('listShots deadline sort preserves reorderQueuedShots order within equal and null deadlines', async () => {
+  const { store } = await makeStore();
+  const blob = await saveBlob(store, { bytes: enc('ordered-video') });
+  await store.saveShotGroup([
+    { shotId: 'same-a', order: 1, deadlineWallMs: 5000, attachments: [{ blobId: blob.blobId, role: 'video', name: 'a.mp4', mimeType: 'video/mp4', bytes: blob.bytes }] },
+    { shotId: 'same-b', order: 2, deadlineWallMs: 5000, attachments: [{ blobId: blob.blobId, role: 'video', name: 'b.mp4', mimeType: 'video/mp4', bytes: blob.bytes }] },
+    { shotId: 'same-c', order: 3, deadlineWallMs: 5000, attachments: [{ blobId: blob.blobId, role: 'video', name: 'c.mp4', mimeType: 'video/mp4', bytes: blob.bytes }] },
+    { shotId: 'null-a', order: 4, deadlineWallMs: null, attachments: [{ blobId: blob.blobId, role: 'video', name: 'd.mp4', mimeType: 'video/mp4', bytes: blob.bytes }] },
+    { shotId: 'null-b', order: 5, deadlineWallMs: null, attachments: [{ blobId: blob.blobId, role: 'video', name: 'e.mp4', mimeType: 'video/mp4', bytes: blob.bytes }] },
+  ]);
+
+  const reordered = await store.reorderQueuedShots(['same-c', 'same-a', 'null-b', 'same-b', 'null-a']);
+  assert.deepEqual(reordered, {
+    reordered: true,
+    shotIds: ['same-c', 'same-a', 'null-b', 'same-b', 'null-a'],
+  });
+
+  const byDeadline = await store.listShots({ sort: 'deadline' });
+  assert.deepEqual(byDeadline.map(shot => shot.shotId), [
+    'same-c',
+    'same-a',
+    'same-b',
+    'null-b',
+    'null-a',
+  ]);
+  assert.deepEqual(byDeadline.map(shot => shot.order), [1, 2, 4, 3, 5]);
+  assert.deepEqual((await store.listShots({ sort: 'order' })).map(shot => shot.shotId), [
+    'same-c',
+    'same-a',
+    'null-b',
+    'same-b',
+    'null-a',
+  ]);
 });

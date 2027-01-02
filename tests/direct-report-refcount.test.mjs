@@ -302,3 +302,65 @@ test('startup cleanup performs all four steps and forwards storageBackend hints 
   assert.equal(summary.sourceLostShots, 1);
   assert.deepEqual(summary.sourceLostShotIds, ['shot-lost']);
 });
+
+test('startup cleanup propagates a temporary hasBinary failure and preserves the queued shot', async () => {
+  let unavailable = true;
+  const { store, binaryBackend } = await makeStore({
+    backendHook: {
+      onHas: () => {
+        if (unavailable) throw new Error('STORE_UNAVAILABLE');
+      },
+    },
+  });
+  const original = enc('queued-video-still-present');
+  const meta = await store.beginBlobWrite({
+    path: 'shots/queued.mp4',
+    bytes: original.length,
+    mimeType: 'video/mp4',
+  });
+  await store.writeBlobChunk(meta.blobId, 0, original);
+  const ready = await store.commitBlobWrite(meta.blobId);
+  await store.saveShotGroup([sharedShot('shot-queued', 1, ready)]);
+
+  await assert.rejects(store.runStartupCleanup(), /STORE_UNAVAILABLE/);
+
+  const afterFailure = await store.getShot('shot-queued');
+  assert.equal(afterFailure.state, 'queued');
+  assert.equal(afterFailure.refsReleased, false);
+  assert.equal((await store.getBlobMeta(meta.blobId)).state, 'ready');
+  assert.equal((await store.listJournal('shot-queued')).some(entry => entry.phase === 'source_lost'), false);
+
+  unavailable = false;
+  const listed = await store.listShots();
+  assert.equal(listed.length, 1);
+  assert.equal(listed[0].shotId, 'shot-queued');
+  assert.equal(listed[0].state, 'queued');
+  assert.equal((await store.getShot('shot-queued')).refsReleased, false);
+  assert.deepEqual(await store.readBlobChunk(meta.blobId, 0), original);
+});
+
+test('startup cleanup marks a shot source_lost and journals it only when hasBinary explicitly returns false', async () => {
+  const { store, baseBackend } = await makeStore();
+  const original = enc('queued-video-missing');
+  const meta = await store.beginBlobWrite({
+    path: 'shots/missing.mp4',
+    bytes: original.length,
+    mimeType: 'video/mp4',
+  });
+  await store.writeBlobChunk(meta.blobId, 0, original);
+  const ready = await store.commitBlobWrite(meta.blobId);
+  await store.saveShotGroup([sharedShot('shot-gone', 1, ready)]);
+  await baseBackend.deleteBinary(meta.blobId);
+
+  const summary = await store.runStartupCleanup();
+  assert.equal(summary.sourceLostShots, 1);
+  assert.deepEqual(summary.sourceLostShotIds, ['shot-gone']);
+
+  const shot = await store.getShot('shot-gone');
+  assert.equal(shot.state, 'source_lost');
+  assert.equal(shot.refsReleased, false);
+  const journal = await store.listJournal('shot-gone');
+  assert.equal(journal.length, 1);
+  assert.equal(journal[0].phase, 'source_lost');
+  assert.deepEqual(journal[0].detail.missingBlobIds, [meta.blobId]);
+});

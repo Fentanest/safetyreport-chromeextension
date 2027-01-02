@@ -573,7 +573,16 @@ function normalizeShotDraft(draft, index, defaults, nowMs) {
   };
 }
 
-export function createDirectReportStore({ dbDriver, binaryBackend, now = () => Date.now() } = {}) {
+export function createDirectReportStore({
+  dbDriver,
+  binaryBackend,
+  now = () => Date.now(),
+  estimateStorage = (typeof navigator !== 'undefined'
+    && navigator.storage
+    && typeof navigator.storage.estimate === 'function')
+    ? () => navigator.storage.estimate()
+    : null,
+} = {}) {
   if (!dbDriver) throw new Error('INVALID_ARGUMENT');
   if (!binaryBackend) throw new Error('INVALID_ARGUMENT');
   let initialized = false;
@@ -695,11 +704,30 @@ export function createDirectReportStore({ dbDriver, binaryBackend, now = () => D
         storageBackend,
       };
       validateBlobMeta(meta);
+      let availableBytes = null;
+      if (typeof estimateStorage === 'function') {
+        try {
+          const estimate = await estimateStorage();
+          const quota = estimate?.quota;
+          const usage = estimate?.usage;
+          if (Number.isFinite(quota) && Number.isFinite(usage) && quota >= 0 && usage >= 0) {
+            availableBytes = Math.max(0, quota - usage);
+          }
+        } catch {
+          availableBytes = null;
+        }
+      }
       let previousWriting = null;
       await dbDriver.transaction(['blobs'], 'readwrite', async tx => {
         const existing = await tx.get('blobs', meta.blobId);
         if (existing && existing.state === 'ready') {
           throw new Error('BLOB_ALREADY_READY');
+        }
+        const reclaimableBytes = existing && existing.state === 'writing' && Number.isFinite(existing.bytes)
+          ? existing.bytes
+          : 0;
+        if (availableBytes !== null && bytes > availableBytes + reclaimableBytes) {
+          throw new Error('STORAGE_QUOTA_EXCEEDED');
         }
         const allBlobs = await tx.getAll('blobs');
         let usedBytes = 0;

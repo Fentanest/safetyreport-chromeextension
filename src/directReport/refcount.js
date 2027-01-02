@@ -170,17 +170,22 @@ export async function runStartupCleanup(optionsOrDriver, binaryBackendMaybe, now
       blobsById: new Map(blobs.map(blob => [blob.blobId, blob])),
     };
   });
+  let firstCheckError = null;
   for (const shot of activeShots) {
     const missingBlobIds = [];
+    let checkFailed = false;
     for (const blobId of uniqueBlobIdsOfShot(shot)) {
-      let present = false;
+      let present;
       try {
         present = await binaryBackend.hasBinary(blobId, blobsById.get(blobId)?.storageBackend);
-      } catch {
-        present = false;
+      } catch (error) {
+        checkFailed = true;
+        if (!firstCheckError) firstCheckError = error;
+        continue;
       }
-      if (!present) missingBlobIds.push(blobId);
+      if (present === false) missingBlobIds.push(blobId);
     }
+    if (checkFailed) continue;
     if (missingBlobIds.length === 0) continue;
     await dbDriver.transaction(['shots', 'journal'], 'readwrite', async tx => {
       const current = await tx.get('shots', shot.shotId);
@@ -199,6 +204,8 @@ export async function runStartupCleanup(optionsOrDriver, binaryBackendMaybe, now
     summary.sourceLostShots += 1;
     summary.sourceLostShotIds.push(shot.shotId);
   }
+
+  if (firstCheckError) throw firstCheckError;
 
   return summary;
 }
