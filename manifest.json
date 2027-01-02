@@ -97,6 +97,20 @@
         "https://safetyreport.go.kr/*"
       ],
       "use_dynamic_url": true
+    },
+    {
+      "resources": [
+        "relay.html",
+        "relay.js"
+      ],
+      "matches": [
+        "https://safemap.worklazy.net/*",
+        "https://safemap-dev.worklazy.net/*",
+        "http://www.safetyreport.go.kr/*",
+        "https://www.safetyreport.go.kr/*",
+        "http://safetyreport.go.kr/*",
+        "https://safetyreport.go.kr/*"
+      ]
     }
   ],
   "icons": {

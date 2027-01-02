@@ -100,11 +100,40 @@ test('migration: a newer recorded version is left alone', async () => {
   assert.equal(app.stores.local.srMigration, 2); assert.deepEqual(app.stores.local.selfhost, config);
 });
 test('1.3.0 code has no PC alarm listener, polling, notification or selfhost network path', () => {
-  const sources = readdirSync('src').map(name => [name, readFileSync(`src/${name}`, 'utf8')]);
-  assert.deepEqual(sources.map(([name]) => name).sort(), ['background.js', 'exifParser.js', 'infer.js', 'inferCore.js', 'migration.js', 'motoPipeline.js', 'myReportsClient.js', 'ortRuntime.js', 'osdParser.js', 'osdPipeline.js', 'platePipeline.js']);
+  const collectSources = (dir, prefix = '') => readdirSync(dir, { withFileTypes: true }).flatMap(entry => {
+    const relative = prefix ? `${prefix}/${entry.name}` : entry.name;
+    const full = `${dir}/${entry.name}`;
+    return entry.isDirectory()
+      ? collectSources(full, relative)
+      : [[relative, readFileSync(full, 'utf8')]];
+  });
+  const sources = collectSources('src');
+  assert.deepEqual(sources.map(([name]) => name).sort(), [
+    'background.js',
+    'directReport/lease.js',
+    'directReport/refcount.js',
+    'directReport/schema.js',
+    'directReport/store.js',
+    'exifParser.js',
+    'infer.js',
+    'inferCore.js',
+    'migration.js',
+    'motoPipeline.js',
+    'myReportsClient.js',
+    'ortRuntime.js',
+    'osdParser.js',
+    'osdPipeline.js',
+    'pageBridgeEntry.js',
+    'platePipeline.js',
+    'relay.js',
+  ]);
   const background = sources.find(([name]) => name === 'background.js')[1];
   for (const pattern of [/alarms/, /notifications\./, /onAlarm/, /X-API-Key/i, /X-SR-/i, /\/crawl\//, /permissions\.request/, /serverUrl/, /apiKey/])
     assert.doesNotMatch(background, pattern, String(pattern));
+  for (const [name, source] of sources) {
+    if (name === 'background.js' || name === 'migration.js') continue;
+    assert.doesNotMatch(source, /selfhost|serverUrl|apiKey|backendMode|pollInterval|crawlStart|SAVE_SERVER|TEST_SERVER|CRAWL_|SET_MODE/, name);
+  }
   for (const file of ['options.html', 'options.js', 'popup.html', 'popup.js', 'shared-ui.js'])
     assert.doesNotMatch(readFileSync(file, 'utf8'), /serverUrl|apiKey|backendMode|pollInterval|crawlStart|SAVE_SERVER|TEST_SERVER|CRAWL_|SET_MODE/, file);
   assert.equal(existsSync('contracts/selfhost-compat'), false);
