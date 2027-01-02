@@ -99,11 +99,20 @@ export function installSameOriginFetchGuard(targetGlobal = globalThis) {
 
 const defaultOrtLoader = () => import('onnxruntime-web/wasm');
 
-function configureOrtEnv(ortImpl, baseHref) {
+export function resolveOrtNumThreads(envGlobal = globalThis) {
+  if (envGlobal?.crossOriginIsolated !== true) return 1;
+  const cores = envGlobal?.navigator?.hardwareConcurrency ?? envGlobal?.hardwareConcurrency;
+  if (typeof cores === 'number' && Number.isFinite(cores) && cores > 0) {
+    return Math.min(4, Math.max(1, Math.floor(cores)));
+  }
+  return 1;
+}
+
+function configureOrtEnv(ortImpl, baseHref, envGlobal = globalThis) {
   const env = ortImpl?.env;
   if (!env) return;
   if (!env.wasm || typeof env.wasm !== 'object') env.wasm = {};
-  env.wasm.numThreads = 1;
+  env.wasm.numThreads = resolveOrtNumThreads(envGlobal);
   env.wasm.simd = true;
   env.wasm.proxy = false;
   env.wasm.wasmPaths = {
@@ -121,6 +130,7 @@ function toUint8Array(bytes) {
 
 export function createOrtRuntime(options = {}) {
   const baseHref = options.baseHref ?? globalThis.location?.href;
+  const envGlobal = options.envGlobal ?? globalThis;
   const ortLoader = options.ortLoader ?? defaultOrtLoader;
   const loadBytes = options.loadBytes;
   let ort = options.ortImpl ?? null;
@@ -131,7 +141,7 @@ export function createOrtRuntime(options = {}) {
       const loaded = await ortLoader();
       ort = loaded?.env ? loaded : (loaded?.default?.env ? loaded.default : (loaded?.default ?? loaded));
     }
-    configureOrtEnv(ort, baseHref);
+    configureOrtEnv(ort, baseHref, envGlobal);
     return ort;
   }
 
@@ -206,7 +216,7 @@ export function createOrtRuntime(options = {}) {
       guardInstalled: Boolean(globalThis.fetch?.[GUARD_MARK]),
       sessionCount: sessionCache.size,
       modelPaths: [...sessionCache.keys()],
-      wasm: { numThreads: 1, simd: true, proxy: false, wasmPaths },
+      wasm: { numThreads: resolveOrtNumThreads(envGlobal), simd: true, proxy: false, wasmPaths },
     };
   }
 

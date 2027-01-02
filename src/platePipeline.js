@@ -858,6 +858,134 @@ async function runRecognition(session, runtime, recTensor, shouldAbort) {
   return ctcGreedyDecode(logits);
 }
 
+async function collectPlateObservationsFromBitmap(bitmap, options, state, fileIndex = 0) {
+  const runtime = options.ortRuntime ?? ortRuntime;
+  const readBitmapRgba = options.readBitmapRgba ?? defaultExtractBitmapRegionRgba;
+  const shouldAbort = options.shouldAbort ?? (() => false);
+  const observations = [];
+  if (shouldAbort()) return observations;
+
+  const detectionSet = await detectPlatesInBitmap(bitmap, {
+    ...options,
+    ortRuntime: runtime,
+    readBitmapRgba,
+  });
+  for (const detection of detectionSet.detections) {
+    if (shouldAbort()) return [];
+    const runMoto = shouldRunMotoRecognition(detection);
+    const carExpandFactor = options.expandFactor ?? KEYPOINT_EXPAND_FACTOR;
+    const regionExpandFactor = runMoto
+      ? Math.max(carExpandFactor, MOTO_KEYPOINT_EXPAND_FACTOR)
+      : carExpandFactor;
+    const expanded = expandQuad(detection.keypoints, regionExpandFactor);
+    const bounds = expanded && isUsableQuad(expanded, bitmap.width, bitmap.height)
+      ? expanded
+      : [
+        { x: detection.left, y: detection.top },
+        { x: detection.right, y: detection.top },
+        { x: detection.right, y: detection.bottom },
+        { x: detection.left, y: detection.bottom },
+      ];
+    const minX = Math.min(...bounds.map(p => p.x));
+    const minY = Math.min(...bounds.map(p => p.y));
+    const maxX = Math.max(...bounds.map(p => p.x));
+    const maxY = Math.max(...bounds.map(p => p.y));
+    const subX = clamp(Math.floor(minX), 0, bitmap.width - 1);
+    const subY = clamp(Math.floor(minY), 0, bitmap.height - 1);
+    const subW = clamp(Math.ceil(maxX) - subX, 1, bitmap.width - subX);
+    const subH = clamp(Math.ceil(maxY) - subY, 1, bitmap.height - subY);
+    const regionRgba = readBitmapRgba(bitmap, subX, subY, subW, subH);
+    const shiftedDetection = shiftDetection(detection, -subX, -subY);
+
+    let carCandidate = null;
+    let carRawText = null;
+    let warped = warpPlateCropRgba(regionRgba, subW, subH, shiftedDetection, {
+      is2Line: detection.is2Line,
+      expandFactor: carExpandFactor,
+    });
+    if (detection.is2Line) warped = stitchTwoLineRgba(warped.rgba, warped.width, warped.height);
+    const recTensorValue = rgbaToRecTensor(warped.rgba, warped.width, warped.height);
+    const recTensor = runtime.createTensor('float32', recTensorValue, [1, 3, REC_HEIGHT, REC_WIDTH]);
+    if (!state.recSession) state.recSession = await runtime.getOrCreateSession(PLATE_REC_MODEL_PATH);
+    const decoded = await runRecognition(state.recSession, runtime, recTensor, shouldAbort);
+    if (!decoded) return [];
+    carRawText = decoded.text;
+    const carPlate = normalizeKoreanPlate(decoded.text);
+    if (carPlate) {
+      carCandidate = {
+        plate: carPlate,
+        rawText: decoded.text,
+        meanConf: decoded.meanConf,
+        minConf: decoded.minConf,
+        detScore: detection.score,
+        is2Line: detection.is2Line,
+        plateType: 'car',
+      };
+    }
+
+    let motoCandidate = null;
+    if (runMoto) {
+      if (!state.motoConfig) state.motoConfig = await loadMotoConfig(runtime);
+      if (!state.motoSession) state.motoSession = await runtime.getOrCreateSession(MOTO_REC_MODEL_PATH);
+      motoCandidate = await recognizeMotoCrop(regionRgba, subW, subH, shiftedDetection, {
+        warpPlateCropRgba,
+        ctcGreedyDecode,
+        runtime,
+        motoSession: state.motoSession,
+        config: state.motoConfig,
+        shouldAbort,
+      });
+    }
+    if (shouldAbort()) return [];
+    const chosen = selectBestPlateCandidate(carCandidate, motoCandidate);
+    if (!chosen) continue;
+    const left = detection.left;
+    const top = detection.top;
+    const right = detection.right;
+    const bottom = detection.bottom;
+    observations.push({
+      plate: chosen.plate,
+      rawText: chosen.rawText ?? carRawText ?? chosen.plate,
+      plateType: chosen.plateType,
+      detScore: detection.score,
+      meanConf: chosen.meanConf,
+      minConf: chosen.minConf,
+      is2Line: detection.is2Line,
+      left,
+      top,
+      right,
+      bottom,
+      box: { x: left, y: top, width: right - left, height: bottom - top },
+      keypoints: Array.isArray(detection.keypoints)
+        ? detection.keypoints.map(point => ({ x: point.x, y: point.y }))
+        : [],
+      imageWidth: bitmap.width,
+      imageHeight: bitmap.height,
+      cropRect: { x: subX, y: subY, width: subW, height: subH },
+      cropRgba: regionRgba,
+      fileIndex,
+      centerX: (left + right) / 2,
+      centerY: (top + bottom) / 2,
+    });
+  }
+  return observations;
+}
+
+export async function detectPlateObservationsInBitmap(bitmap, options = {}) {
+  if (!bitmap || !Number.isFinite(bitmap.width) || !Number.isFinite(bitmap.height)
+    || bitmap.width <= 0 || bitmap.height <= 0) return [];
+  const state = { recSession: null, motoSession: null, motoConfig: null };
+  const observations = await collectPlateObservationsFromBitmap(
+    bitmap,
+    options,
+    state,
+    Number.isFinite(options.fileIndex) ? options.fileIndex : 0,
+  );
+  const shouldAbort = options.shouldAbort ?? (() => false);
+  if (shouldAbort()) return [];
+  return observations;
+}
+
 export async function detectAndRecognizePlates(files, options = {}) {
   const runtime = options.ortRuntime ?? ortRuntime;
   const decodeImage = options.decodeImage
@@ -869,9 +997,7 @@ export async function detectAndRecognizePlates(files, options = {}) {
   if (shouldAbort() || !Array.isArray(files)) return [];
 
   const observations = [];
-  let recSession = null;
-  let motoSession = null;
-  let motoConfig = null;
+  const state = { recSession: null, motoSession: null, motoConfig: null };
 
   for (let fileIndex = 0; fileIndex < files.length; fileIndex++) {
     if (shouldAbort()) return [];
@@ -888,93 +1014,26 @@ export async function detectAndRecognizePlates(files, options = {}) {
 
     try {
       if (shouldAbort()) return [];
-      const detectionSet = await detectPlatesInBitmap(bitmap, {
-        ...options,
-        ortRuntime: runtime,
-        readBitmapRgba,
-      });
-      for (const detection of detectionSet.detections) {
-        if (shouldAbort()) return [];
-        const runMoto = shouldRunMotoRecognition(detection);
-        const carExpandFactor = options.expandFactor ?? KEYPOINT_EXPAND_FACTOR;
-        const regionExpandFactor = runMoto
-          ? Math.max(carExpandFactor, MOTO_KEYPOINT_EXPAND_FACTOR)
-          : carExpandFactor;
-        const expanded = expandQuad(detection.keypoints, regionExpandFactor);
-        let subX = 0;
-        let subY = 0;
-        let subW = bitmap.width;
-        let subH = bitmap.height;
-        const bounds = expanded && isUsableQuad(expanded, bitmap.width, bitmap.height)
-          ? expanded
-          : [
-            { x: detection.left, y: detection.top },
-            { x: detection.right, y: detection.top },
-            { x: detection.right, y: detection.bottom },
-            { x: detection.left, y: detection.bottom },
-          ];
-        const minX = Math.min(...bounds.map(p => p.x));
-        const minY = Math.min(...bounds.map(p => p.y));
-        const maxX = Math.max(...bounds.map(p => p.x));
-        const maxY = Math.max(...bounds.map(p => p.y));
-        subX = clamp(Math.floor(minX), 0, bitmap.width - 1);
-        subY = clamp(Math.floor(minY), 0, bitmap.height - 1);
-        subW = clamp(Math.ceil(maxX) - subX, 1, bitmap.width - subX);
-        subH = clamp(Math.ceil(maxY) - subY, 1, bitmap.height - subY);
-        const regionRgba = readBitmapRgba(bitmap, subX, subY, subW, subH);
-        const shiftedDetection = shiftDetection(detection, -subX, -subY);
-
-        let carCandidate = null;
-        let warped = warpPlateCropRgba(regionRgba, subW, subH, shiftedDetection, {
-          is2Line: detection.is2Line,
-          expandFactor: carExpandFactor,
-        });
-        if (detection.is2Line) warped = stitchTwoLineRgba(warped.rgba, warped.width, warped.height);
-        const recTensorValue = rgbaToRecTensor(warped.rgba, warped.width, warped.height);
-        const recTensor = runtime.createTensor('float32', recTensorValue, [1, 3, REC_HEIGHT, REC_WIDTH]);
-        if (!recSession) recSession = await runtime.getOrCreateSession(PLATE_REC_MODEL_PATH);
-        const decoded = await runRecognition(recSession, runtime, recTensor, shouldAbort);
-        if (!decoded) return [];
-        const carPlate = normalizeKoreanPlate(decoded.text);
-        if (carPlate) {
-          carCandidate = {
-            plate: carPlate,
-            meanConf: decoded.meanConf,
-            minConf: decoded.minConf,
-            detScore: detection.score,
-            is2Line: detection.is2Line,
-            plateType: 'car',
-          };
-        }
-
-        let motoCandidate = null;
-        if (runMoto) {
-          if (!motoConfig) motoConfig = await loadMotoConfig(runtime);
-          if (!motoSession) motoSession = await runtime.getOrCreateSession(MOTO_REC_MODEL_PATH);
-          motoCandidate = await recognizeMotoCrop(regionRgba, subW, subH, shiftedDetection, {
-            warpPlateCropRgba,
-            ctcGreedyDecode,
-            runtime,
-            motoSession,
-            config: motoConfig,
-            shouldAbort,
-          });
-        }
-        if (shouldAbort()) return [];
-        const chosen = selectBestPlateCandidate(carCandidate, motoCandidate);
-        if (!chosen) continue;
+      const collected = await collectPlateObservationsFromBitmap(
+        bitmap,
+        { ...options, ortRuntime: runtime, readBitmapRgba },
+        state,
+        fileIndex,
+      );
+      if (shouldAbort()) return [];
+      for (const observation of collected) {
         observations.push({
-          plate: chosen.plate,
-          meanConf: chosen.meanConf,
-          minConf: chosen.minConf,
-          detScore: detection.score,
-          is2Line: detection.is2Line,
-          plateType: chosen.plateType,
+          plate: observation.plate,
+          meanConf: observation.meanConf,
+          minConf: observation.minConf,
+          detScore: observation.detScore,
+          is2Line: observation.is2Line,
+          plateType: observation.plateType,
           fileIndex,
-          imageWidth: bitmap.width,
-          imageHeight: bitmap.height,
-          centerX: (detection.left + detection.right) / 2,
-          centerY: (detection.top + detection.bottom) / 2,
+          imageWidth: observation.imageWidth,
+          imageHeight: observation.imageHeight,
+          centerX: observation.centerX,
+          centerY: observation.centerY,
         });
       }
     } finally {
@@ -982,5 +1041,5 @@ export async function detectAndRecognizePlates(files, options = {}) {
     }
   }
   if (shouldAbort()) return [];
-  return aggregatePlateCandidates(observations, { sigunguDict: motoConfig?.sigungu_dict });
+  return aggregatePlateCandidates(observations, { sigunguDict: state.motoConfig?.sigungu_dict });
 }

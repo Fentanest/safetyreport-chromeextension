@@ -126,6 +126,7 @@ test('1.3.0 code has no PC alarm listener, polling, notification or selfhost net
     'pageBridgeEntry.js',
     'platePipeline.js',
     'relay.js',
+    'videoPlates.js',
   ]);
   const background = sources.find(([name]) => name === 'background.js')[1];
   for (const pattern of [/alarms/, /notifications\./, /onAlarm/, /X-API-Key/i, /X-SR-/i, /\/crawl\//, /permissions\.request/, /serverUrl/, /apiKey/])

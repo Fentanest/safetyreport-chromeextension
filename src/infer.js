@@ -1,10 +1,12 @@
 // 숨김 화면에서 사진 정보·OSD·번호판을 단계별로 분석해 돌려주는 진입점입니다.
-import { analyzeFiles } from './inferCore.js';
+import { analyzeFiles, inferVideoFramesBatch, isAllowedInferOrigin } from './inferCore.js';
 import { installSameOriginFetchGuard } from './ortRuntime.js';
 import { detectAndReadOsd } from './osdPipeline.js';
 import { detectAndRecognizePlates } from './platePipeline.js';
 
-installSameOriginFetchGuard();
+export { isAllowedInferOrigin };
+
+if (typeof window !== 'undefined') installSameOriginFetchGuard();
 
 const ALLOWED_ORIGIN = /^https?:\/\/(?:www\.)?safetyreport\.go\.kr$/;
 
@@ -19,6 +21,52 @@ const MINIMAL_MODULE = new Uint8Array([
 
 let cachedWasmReady = null;
 let latestAnalyzeSeq = 0;
+const videoJobs = new Map();
+
+function currentSelfOrigin() {
+  const origin = globalThis.location?.origin;
+  return typeof origin === 'string' ? origin : null;
+}
+
+function referrerOriginOf(referrer) {
+  if (typeof referrer !== 'string' || !referrer) return null;
+  try {
+    const origin = new URL(referrer).origin;
+    if (typeof origin === 'string' && origin !== 'null') return origin;
+  } catch {
+    // 아래 확장 주소 직접 파싱으로 넘어간다.
+  }
+  const match = /^(chrome-extension:\/\/[^/?#]+)/i.exec(referrer);
+  return match ? match[1] : null;
+}
+
+function findVideoJob(data) {
+  const jobId = data?.jobId !== undefined && data?.jobId !== null ? String(data.jobId) : null;
+  if (jobId !== null && videoJobs.has(jobId)) return videoJobs.get(jobId);
+  const requestId = data?.requestId !== undefined && data?.requestId !== null ? data.requestId : null;
+  if (requestId !== null) {
+    for (const job of videoJobs.values()) {
+      if (job.requestId === requestId) return job;
+    }
+  }
+  return null;
+}
+
+function createVideoCancelPayload(job) {
+  return {
+    type: 'SR_INFER_VIDEO_RESULT',
+    requestId: job.requestId,
+    jobId: job.jobId,
+    ok: false,
+    done: true,
+    cancelled: true,
+    errorCode: 'CANCELLED',
+    results: [],
+    tracks: [],
+    resolvedOsd: null,
+    elapsedMs: Math.max(0, Math.round(Date.now() - job.startedAt)),
+  };
+}
 
 async function verifyWasmSupport() {
   if (cachedWasmReady !== null) return cachedWasmReady;
@@ -31,8 +79,8 @@ async function verifyWasmSupport() {
   return cachedWasmReady;
 }
 
-window.addEventListener('message', async event => {
-  if (!ALLOWED_ORIGIN.test(event.origin)) return;
+if (typeof window !== 'undefined') window.addEventListener('message', async event => {
+  if (!isAllowedInferOrigin(event.origin, currentSelfOrigin())) return;
   const data = event.data;
   const source = event.source;
   if (!source || typeof source.postMessage !== 'function') return;
@@ -40,6 +88,70 @@ window.addEventListener('message', async event => {
   if (data?.type === 'SR_INFER_PING') {
     const wasmReady = await verifyWasmSupport();
     source.postMessage({ type: 'SR_INFER_PONG', requestId: data.requestId ?? null, ok: true, wasmReady }, event.origin);
+    return;
+  }
+
+  if (data?.type === 'SR_INFER_CANCEL') {
+    const job = findVideoJob(data);
+    if (!job || job.cancelled) return;
+    job.cancelled = true;
+    if (!job.cancelPosted) {
+      job.cancelPosted = true;
+      try {
+        job.source.postMessage(createVideoCancelPayload(job), job.origin);
+      } catch { /* 화면이 닫혔으면 취소 알림을 보내지 않는다. */ }
+    }
+    return;
+  }
+
+  if (data?.type === 'SR_INFER_VIDEO_FRAMES') {
+    const requestId = data.requestId ?? null;
+    const jobId = data.jobId ?? null;
+    const key = jobId !== null
+      ? String(jobId)
+      : (requestId !== null ? String(requestId) : '');
+    const job = {
+      requestId,
+      jobId,
+      cancelled: false,
+      cancelPosted: false,
+      startedAt: Date.now(),
+      source,
+      origin: event.origin,
+    };
+    if (key) videoJobs.set(key, job);
+    const onProgress = payload => {
+      if (!job.source || typeof job.source.postMessage !== 'function') return;
+      if (job.cancelled && !payload?.cancelled) return;
+      if (job.cancelPosted) return;
+      if (payload?.cancelled) job.cancelPosted = true;
+      try {
+        job.source.postMessage(payload, job.origin);
+      } catch { /* 화면이 닫혔으면 남은 진행 알림을 보내지 않는다. */ }
+    };
+    try {
+      await inferVideoFramesBatch(
+        { ...data, requestId, jobId },
+        { shouldAbort: () => job.cancelled, onProgress },
+      );
+    } catch {
+      if (!job.cancelled && !job.cancelPosted) {
+        onProgress({
+          type: 'SR_INFER_VIDEO_RESULT',
+          requestId,
+          jobId,
+          ok: false,
+          done: true,
+          errorCode: 'INFER_VIDEO_FAILED',
+          results: [],
+          tracks: [],
+          resolvedOsd: null,
+          elapsedMs: Math.max(0, Math.round(Date.now() - job.startedAt)),
+        });
+      }
+    } finally {
+      if (key && videoJobs.get(key) === job) videoJobs.delete(key);
+    }
     return;
   }
 
@@ -136,10 +248,13 @@ window.addEventListener('message', async event => {
   }
 });
 
-let readyOrigin = '*';
-if (document.referrer) {
-  try { readyOrigin = new URL(document.referrer).origin; } catch { readyOrigin = '*'; }
-}
-if (readyOrigin === '*' || ALLOWED_ORIGIN.test(readyOrigin)) {
-  window.parent.postMessage({ type: 'SR_INFER_READY' }, readyOrigin);
+if (typeof window !== 'undefined') {
+  if (document.referrer) {
+    const referrerOrigin = referrerOriginOf(document.referrer);
+    if (referrerOrigin && isAllowedInferOrigin(referrerOrigin, currentSelfOrigin())) {
+      window.parent.postMessage({ type: 'SR_INFER_READY' }, referrerOrigin);
+    }
+  } else {
+    window.parent.postMessage({ type: 'SR_INFER_READY' }, '*');
+  }
 }

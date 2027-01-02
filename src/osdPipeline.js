@@ -613,6 +613,183 @@ function emptyOsdResult() {
   return { datetime: null, location: null, cutCandidates: [], rejectedReasons: [] };
 }
 
+function normalizeKoreanTimeText(raw) {
+  if (typeof raw !== 'string') return raw;
+  return raw
+    .replace(/(\d{1,2})\s*시\s*(\d)\s*분/g, '$1시 0$2분')
+    .replace(/(\d)\s*분\s*(\d)\s*초/g, '$1분 0$2초');
+}
+
+function emptyBitmapOsdResult() {
+  return {
+    normTime: null,
+    datetime: null,
+    lat: null,
+    lon: null,
+    confidence: 0,
+    rejectedReason: null,
+    rejectedReasons: [],
+  };
+}
+
+export async function detectOsdInBitmap(bitmap, options = {}) {
+  const runtime = options.ortRuntime ?? ortRuntime;
+  const shouldAbort = typeof options.shouldAbort === 'function' ? options.shouldAbort : () => false;
+  const readBitmapRgba = options.readBitmapRgba ?? defaultExtractBitmapRegionRgba;
+  const result = emptyBitmapOsdResult();
+  if (shouldAbort() || !bitmap || !Number.isFinite(bitmap.width) || !Number.isFinite(bitmap.height)
+    || bitmap.width <= 0 || bitmap.height <= 0) return result;
+
+  const width = Math.round(bitmap.width);
+  const height = Math.round(bitmap.height);
+  const rawRgba = readBitmapRgba(bitmap, 0, 0, width, height);
+  if (!rawRgba || rawRgba.length < width * height * 4) return result;
+  const fullRgba = rawRgba instanceof Uint8ClampedArray ? rawRgba : new Uint8ClampedArray(rawRgba);
+
+  const config = await loadOsdConfig(runtime);
+  if (shouldAbort()) return emptyBitmapOsdResult();
+
+  const trimmed = trimSolidLetterbox(fullRgba, width, height);
+  const panels = Array.isArray(options.panels) && options.panels.length > 0
+    ? options.panels
+    : [[0, trimmed.height]];
+  const strips = extractPanelStrips(trimmed.rgba, trimmed.width, trimmed.height, panels);
+  if (strips.length === 0) return result;
+
+  let detSession = null;
+  let recSession = null;
+  let bestDatetime = null;
+  let bestNormTime = null;
+  let bestLocation = null;
+  let bestLocationScore = -Infinity;
+  let bestAcceptedScore = 0;
+  const addRejected = reason => {
+    if (typeof reason === 'string' && reason && !result.rejectedReasons.includes(reason)) {
+      result.rejectedReasons.push(reason);
+    }
+  };
+
+  for (const strip of strips) {
+    if (shouldAbort()) return emptyBitmapOsdResult();
+    if (!detSession) {
+      detSession = await runtime.getOrCreateSession(OSD_DET_MODEL_PATH);
+      if (shouldAbort()) return emptyBitmapOsdResult();
+    }
+    if (!recSession) {
+      recSession = await runtime.getOrCreateSession(OSD_REC_MODEL_PATH);
+      if (shouldAbort()) return emptyBitmapOsdResult();
+    }
+    const detPrepared = stripToDetTensor(
+      strip.rgba,
+      strip.width,
+      strip.height,
+      OSD_DET_WIDTH,
+      OSD_DET_HEIGHT,
+    );
+    const detInput = runtime.createTensor('float32', detPrepared.tensor, detPrepared.dims);
+    const detOutputs = await detSession.run({ [DET_INPUT_NAME]: detInput });
+    if (shouldAbort()) return emptyBitmapOsdResult();
+    const rawDetections = outputData(firstOutput(detOutputs, DET_OUTPUT_NAME));
+    const boxes = decodeOsdDetections(rawDetections, {
+      confTh: config.det_conf_threshold,
+      iouTh: OSD_DET_IOU_TH,
+      maxBoxes: OSD_DET_MAX_BOXES,
+    });
+    const mergedBoxes = mergeSameLineBoxes(boxes, OSD_MERGED_MAX_BOXES);
+    for (const box of mergedBoxes) {
+      if (shouldAbort()) return emptyBitmapOsdResult();
+      const crop = cropBoxNative(
+        strip.rgba,
+        strip.width,
+        strip.height,
+        box,
+        config.crop_pad_left,
+        config.crop_pad_right,
+      );
+      const decoded = await recognizeCrop(runtime, recSession, crop, config, shouldAbort);
+      if (!decoded) {
+        if (shouldAbort()) return emptyBitmapOsdResult();
+        continue;
+      }
+      if (!(decoded.meanConf >= config.min_rec_conf
+        && decoded.minConf >= config.min_char_conf)) continue;
+
+      const normalizedText = normalizeKoreanTimeText(decoded.text);
+      const parsed = parseOsd(normalizedText, normalizedText);
+      if (parsed.rejectedReason) {
+        addRejected(parsed.rejectedReason);
+        continue;
+      }
+
+      const hasSkipKeyword = NEG_SKIP_KEYWORDS.some(keyword => decoded.text.includes(keyword));
+      if (parsed.normTime && !hasSkipKeyword) {
+        const wideCrop = cropBoxNative(
+          strip.rgba,
+          strip.width,
+          strip.height,
+          box,
+          OSD_WIDE_PAD_LEFT,
+          OSD_WIDE_PAD_RIGHT,
+        );
+        const wideDecoded = await recognizeCrop(
+          runtime,
+          recSession,
+          wideCrop,
+          config,
+          shouldAbort,
+        );
+        if (!wideDecoded) {
+          if (shouldAbort()) return emptyBitmapOsdResult();
+        } else if (wideDecoded.meanConf >= OSD_WIDE_MIN_CONF) {
+          const negative = checkNegativeText(wideDecoded.text);
+          if (negative !== null) {
+            addRejected(negative);
+            continue;
+          }
+        }
+      }
+
+      const boxScore = Number.isFinite(box.score) ? box.score : 0;
+      const recScore = Number.isFinite(decoded.meanConf) ? decoded.meanConf : 0;
+      const score = boxScore * recScore;
+
+      if (parsed.normTime) {
+        const datetime = normTimeToDatetime(parsed.normTime, { confidence: round4(score) });
+        if (datetime) {
+          if (!bestDatetime || datetime.timestampMs < bestDatetime.timestampMs
+            || (datetime.timestampMs === bestDatetime.timestampMs && score > bestAcceptedScore)) {
+            bestDatetime = datetime;
+            bestNormTime = parsed.normTime;
+          }
+          if (score > bestAcceptedScore) bestAcceptedScore = score;
+        }
+      }
+
+      if (parsed.lat !== null && parsed.lon !== null) {
+        const location = { lat: parsed.lat, lon: parsed.lon };
+        if (!bestLocation || score > bestLocationScore) {
+          bestLocation = location;
+          bestLocationScore = score;
+        }
+        if (score > bestAcceptedScore) bestAcceptedScore = score;
+      }
+    }
+  }
+
+  if (shouldAbort()) return emptyBitmapOsdResult();
+  if (bestDatetime || bestLocation) {
+    result.normTime = bestNormTime;
+    result.datetime = bestDatetime;
+    result.lat = bestLocation ? bestLocation.lat : null;
+    result.lon = bestLocation ? bestLocation.lon : null;
+    result.confidence = round4(bestAcceptedScore);
+    result.rejectedReason = null;
+  } else {
+    result.rejectedReason = result.rejectedReasons[0] ?? null;
+  }
+  return result;
+}
+
 export async function detectAndReadOsd(files, options = {}) {
   const runtime = options.ortRuntime ?? ortRuntime;
   const shouldAbort = typeof options.shouldAbort === 'function'
