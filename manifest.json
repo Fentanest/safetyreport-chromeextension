@@ -106,10 +106,8 @@
       "matches": [
         "https://safemap.worklazy.net/*",
         "https://safemap-dev.worklazy.net/*",
-        "http://www.safetyreport.go.kr/*",
-        "https://www.safetyreport.go.kr/*",
-        "http://safetyreport.go.kr/*",
-        "https://safetyreport.go.kr/*"
+        "http://localhost:*/*",
+        "http://127.0.0.1:*/*"
       ]
     }
   ],

@@ -245,73 +245,249 @@ test('worker: official HTTP and HTTPS pages can query but cannot access credenti
   ])await assert.rejects(app.send({type:'SEARCH',kind:'vehicle',query:'12가3456'},'content',sender),/MESSAGE_REJECTED/);
   assert.equal(app.calls.filter(call=>call.url).length,networkCount);
 });
-test('worker: relay role is restricted to DR_* messages; DR_STATUS returns lease and sign-in state without credentials', async () => {
+test('worker: relay and content roles enforce strict DR_* boundaries, HTTPS-only portal DR, and zero-getAll IDB cursor streaming', async () => {
   const app = await worker({ local: { [authKey]: session('secret-account-id') }, fetchImpl: async () => { throw new Error('no network expected'); } });
-  const relay = (message, overrides = {}) => app.send(message, 'content', { url: app.chrome.runtime.getURL('relay.html'), frameId: 0, ...overrides });
-  const status = await relay({ type: 'DR_STATUS' });
-  assert.equal(status.signedIn, true);
-  assert.equal(status.connected, true);
-  assert.equal(status.leaseActive, false);
-  assert.equal(status.lease, null);
-  assert.equal(status.fencingToken, null);
-  assert.equal(Object.hasOwn(status, 'userId'), false);
-  assert.equal(JSON.stringify(status).includes('secret-account-id'), false);
-  assert.equal(JSON.stringify(status).includes('private-access'), false);
+  const relay = (message, overrides = {}) => app.send(message, 'relay', overrides);
+  const httpsPortal = (message, overrides = {}) => app.send(message, 'content', {
+    url: 'https://www.safetyreport.go.kr/#safereport/safereport3',
+    frameId: 0,
+    tab: { id: 101 },
+    ...overrides,
+  });
+  const httpPortal = (message, overrides = {}) => app.send(message, 'content', {
+    url: 'http://www.safetyreport.go.kr/#safereport/safereport3',
+    frameId: 0,
+    tab: { id: 102 },
+    ...overrides,
+  });
 
-  for (const type of ['LOGIN', 'LOGOUT', 'SUMMARY', 'TEST_CLOUD', 'STATUS', 'OPEN_STUDIO'])
+  const relayStatusInitial = await relay({ type: 'DR_STATUS' });
+  assert.deepEqual(Object.keys(relayStatusInitial).sort(), ['connected', 'leaseActive', 'nowMs', 'signedIn', 'version']);
+  assert.equal(relayStatusInitial.version, 1);
+  assert.equal(relayStatusInitial.signedIn, true);
+  assert.equal(relayStatusInitial.connected, true);
+  assert.equal(relayStatusInitial.leaseActive, false);
+  for (const forbiddenKey of ['ownerId', 'lease', 'fencingToken', 'tabId', 'userId']) {
+    assert.equal(Object.hasOwn(relayStatusInitial, forbiddenKey), false, forbiddenKey);
+  }
+  assert.equal(JSON.stringify(relayStatusInitial).includes('secret-account-id'), false);
+  assert.equal(JSON.stringify(relayStatusInitial).includes('private-access'), false);
+
+  for (const type of ['LOGIN', 'LOGOUT', 'SUMMARY', 'TEST_CLOUD', 'STATUS', 'OPEN_STUDIO']) {
     await assert.rejects(relay({ type }), /FORBIDDEN/);
+  }
   await assert.rejects(relay({ type: 'SEARCH', kind: 'vehicle', query: '12가3456' }), /FORBIDDEN/);
   await assert.rejects(relay({ type: 'NUMBERS', kind: 'vehicle', query: '12가3456' }), /FORBIDDEN/);
-  assert.equal(app.calls.filter(call => call.url).length, 0, 'forbidden relay requests must not reach the network');
 
-  // Content pages cannot call the relay-only direct report endpoints either.
-  for (const message of [
-    { type: 'DR_STATUS' },
-    { type: 'DR_LEASE_ACQUIRE', ownerId: 'owner-a' },
-    { type: 'DR_LEASE_RELEASE', ownerId: 'owner-a' },
-    { type: 'DR_PLATE_DUPLICATE_COUNT', plate: '12가3456' },
-    { type: 'DR_STORE_RPC', method: 'getStatusSummary', params: {} },
+  for (const forbiddenMethod of [
+    'listShots',
+    'getShot',
+    'readBlobChunk',
+    'updateShotState',
+    'deleteShot',
+    'setMeta',
+    'getMeta',
+    'runStartupCleanup',
+    'getBlobMeta',
+    'hasBlobBinary',
+    'appendJournal',
+    'listJournal',
+    'getStatusSummary',
   ]) {
-    await assert.rejects(app.send(message, 'content'), /FORBIDDEN/);
+    await assert.rejects(
+      relay({ type: 'DR_STORE_RPC', method: forbiddenMethod, params: {} }),
+      /^Error: FORBIDDEN_METHOD$/,
+      forbiddenMethod,
+    );
   }
+  for (const leaseMsg of [
+    { type: 'DR_LEASE_ACQUIRE', ownerId: 'owner-a', tabId: 1 },
+    { type: 'DR_LEASE_RELEASE', ownerId: 'owner-a' },
+    { type: 'DR_LEASE_VERIFY', ownerId: 'owner-a', fencingToken: 1 },
+  ]) {
+    await assert.rejects(relay(leaseMsg), /^Error: FORBIDDEN_METHOD$/, leaseMsg.type);
+  }
+
+  // HTTP portal cannot invoke any DR_* message or connect to sr-dr-blob-stream.
+  for (const url of ['http://www.safetyreport.go.kr/#safereport/safereport3', 'http://safetyreport.go.kr/#safereport/safereport3']) {
+    for (const msg of [
+      { type: 'DR_STATUS' },
+      { type: 'DR_LEASE_ACQUIRE', ownerId: 'owner-http' },
+      { type: 'DR_LEASE_VERIFY', ownerId: 'owner-http', fencingToken: 1 },
+      { type: 'DR_LEASE_RELEASE', ownerId: 'owner-http' },
+      { type: 'DR_STORE_RPC', method: 'listShots', params: {} },
+    ]) {
+      await assert.rejects(httpPortal(msg, { url }), /^Error: FORBIDDEN$/);
+    }
+    const httpPort = app.connectPort('content', { url });
+    assert.equal(httpPort.isDisconnected(), true);
+  }
+
+  // HTTPS portal receives bootSessionId and monoNowMs in DR_STATUS without userId.
+  const portalStatus = await httpsPortal({ type: 'DR_STATUS' });
+  assert.deepEqual(
+    Object.keys(portalStatus).sort(),
+    ['bootSessionId', 'connected', 'fencingToken', 'lease', 'leaseActive', 'monoNowMs', 'nowMs', 'ownerId', 'signedIn', 'version'],
+  );
+  assert.match(portalStatus.bootSessionId, /^sw-/);
+  assert.equal(Number.isInteger(portalStatus.monoNowMs), true);
+  assert.equal(Object.hasOwn(portalStatus, 'userId'), false);
+  assert.equal(JSON.stringify(portalStatus).includes('secret-account-id'), false);
+
+  // Relay writes a blob via allowed store methods + port writeChunk; HTTPS portal reads via port readChunk.
+  const payloadBytes = new TextEncoder().encode('streamed-via-idb-cursor');
+  const payloadBase64 = Buffer.from(payloadBytes).toString('base64');
+  const begun = await relay({
+    type: 'DR_STORE_RPC',
+    method: 'beginBlobWrite',
+    params: { path: 'shots/v.mp4', totalBytes: payloadBytes.length, mimeType: 'video/mp4' },
+  });
+  assert.equal(begun.storageBackend, 'idb');
+  assert.equal(begun.totalBytes, payloadBytes.length);
+
+  const relayPort = app.connectPort('relay');
+  assert.equal(relayPort.isDisconnected(), false);
+  const writeAck = await relayPort.request({ op: 'writeChunk', blobId: begun.blobId, index: 0, dataBase64: payloadBase64 });
+  assert.equal(writeAck.ok, true);
+  const relayForbiddenRead = await relayPort.request({ op: 'readChunk', blobId: begun.blobId, index: 0 });
+  assert.deepEqual(relayForbiddenRead, { id: 2, ok: false, error: 'FORBIDDEN_METHOD' });
+
+  const committed = await relay({
+    type: 'DR_STORE_RPC',
+    method: 'commitBlobWrite',
+    params: { blobId: begun.blobId },
+  });
+  assert.equal(committed.state, 'ready');
+
+  await relay({
+    type: 'DR_STORE_RPC',
+    method: 'saveShotGroup',
+    params: {
+      groupId: 'g-1',
+      groupSize: 1,
+      shots: [{
+        shotId: 's-1',
+        order: 1,
+        plate: '12가3456',
+        attachments: [{ blobId: begun.blobId, role: 'video', name: 'v.mp4', mimeType: 'video/mp4', bytes: payloadBytes.length }],
+      }],
+    },
+  });
+
+  // HTTPS portal cannot write blobs/shots, but can read shots, blob meta, chunks, cleanup and deleteQueuedShot.
+  for (const studioOnly of ['beginBlobWrite', 'commitBlobWrite', 'abortBlobWrite', 'saveShotGroup']) {
+    await assert.rejects(
+      httpsPortal({ type: 'DR_STORE_RPC', method: studioOnly, params: {} }),
+      /^Error: FORBIDDEN_METHOD$/,
+      studioOnly,
+    );
+  }
+  await assert.rejects(httpsPortal({ type: 'DR_PLATE_DUPLICATE_COUNT', plate: '12가3456' }), /^Error: FORBIDDEN_METHOD$/);
+  await assert.rejects(httpsPortal({ type: 'DR_OPEN_PORTAL_TAB' }), /^Error: FORBIDDEN_METHOD$/);
+
+  const listed = await httpsPortal({ type: 'DR_STORE_RPC', method: 'listShots', params: { sort: 'order' } });
+  assert.equal(listed.length, 1);
+  assert.equal(await httpsPortal({ type: 'DR_STORE_RPC', method: 'hasBlobBinary', params: { blobId: begun.blobId } }), true);
+
+  const portalPort = app.connectPort('content', { url: 'https://safetyreport.go.kr/#safereport/safereport3' });
+  assert.equal(portalPort.isDisconnected(), false);
+  const portalForbiddenWrite = await portalPort.request({ op: 'writeChunk', blobId: begun.blobId, index: 0, dataBase64: payloadBase64 });
+  assert.deepEqual(portalForbiddenWrite, { id: 1, ok: false, error: 'FORBIDDEN_METHOD' });
+  const portalRead = await portalPort.request({ op: 'readChunk', blobId: begun.blobId, index: 0 });
+  assert.equal(portalRead.ok, true);
+  assert.equal(portalRead.dataBase64, payloadBase64);
+
+  await relay({ type: 'DR_STORE_RPC', method: 'reorderQueuedShots', params: { shotIds: ['s-1'] } });
+  await relay({ type: 'DR_STORE_RPC', method: 'deleteQueuedShot', params: { shotId: 's-1' } });
+  assert.equal(await httpsPortal({ type: 'DR_STORE_RPC', method: 'hasBlobBinary', params: { blobId: begun.blobId } }), false);
+
+  const chunkStats = app.idbStats('sr-direct-report-blobs', 'chunks');
+  assert.ok(chunkStats, 'chunks objectStore exists');
+  assert.equal(chunkStats.getAll, 0, 'createSwIdbBinaryBackend must never call store.getAll()');
+  assert.ok(chunkStats.openKeyCursor > 0, 'hasBinary/listBinaryIds/deleteBinary must use openKeyCursor');
+  assert.ok(chunkStats.openCursor > 0, 'inspectChunks must use openCursor');
+  assert.equal(app.calls.filter(call => call.url).length, 0);
 });
 
-test('worker: portal lease is mutually exclusive, owner-renewable, expires, and only the owner can release', async () => {
+test('worker: portal lease uses sender.tab.id on content role, verifies fencingToken, and hides lease details from relay DR_STATUS', async () => {
   const app = await worker({ local: { [authKey]: session('a') } });
-  const relay = message => app.send(message, 'content', { url: app.chrome.runtime.getURL('relay.html'), frameId: 0 });
+  const portalTab1 = message => app.send(message, 'content', {
+    url: 'https://www.safetyreport.go.kr/#safereport/safereport3',
+    frameId: 0,
+    tab: { id: 101 },
+  });
+  const portalTab2 = message => app.send(message, 'content', {
+    url: 'https://safetyreport.go.kr/#safereport/safereport3',
+    frameId: 0,
+    tab: { id: 202 },
+  });
+  const relay = message => app.send(message, 'relay');
 
-  const first = await relay({ type: 'DR_LEASE_ACQUIRE', ownerId: 'owner-a', tabId: 101 });
+  // Spoofed tabId in message must be ignored in favor of sender.tab.id.
+  const first = await portalTab1({ type: 'DR_LEASE_ACQUIRE', ownerId: 'owner-a', tabId: 9999 });
   assert.equal(first.acquired, true);
   assert.equal(first.lease.ownerId, 'owner-a');
   assert.equal(first.lease.tabId, 101);
   assert.equal(first.lease.fencingToken, 1);
   assert.ok(first.lease.expiresAtMs > Date.now());
 
-  const renewed = await relay({ type: 'DR_LEASE_ACQUIRE', ownerId: 'owner-a', tabId: 101 });
+  const verifiedOk = await portalTab1({ type: 'DR_LEASE_VERIFY', ownerId: 'owner-a', fencingToken: 1 });
+  assert.equal(verifiedOk.valid, true);
+  assert.equal(verifiedOk.reason, null);
+  assert.equal(verifiedOk.lease.tabId, 101);
+
+  const verifiedBadToken = await portalTab1({ type: 'DR_LEASE_VERIFY', ownerId: 'owner-a', fencingToken: 2 });
+  assert.equal(verifiedBadToken.valid, false);
+  assert.equal(verifiedBadToken.reason, 'FENCING_TOKEN_MISMATCH');
+
+  const verifiedBadOwner = await portalTab2({ type: 'DR_LEASE_VERIFY', ownerId: 'owner-b', fencingToken: 1 });
+  assert.equal(verifiedBadOwner.valid, false);
+  assert.equal(verifiedBadOwner.reason, 'LEASE_OWNER_MISMATCH');
+
+  const renewed = await portalTab1({
+    type: 'DR_LEASE_ACQUIRE',
+    ownerId: 'owner-a',
+    tabId: 8888,
+    expectedFencingToken: 1,
+  });
   assert.equal(renewed.acquired, true);
+  assert.equal(renewed.lease.tabId, 101);
   assert.equal(renewed.lease.fencingToken, 1);
   assert.ok(renewed.lease.expiresAtMs >= first.lease.expiresAtMs);
 
-  const conflict = await relay({ type: 'DR_LEASE_ACQUIRE', ownerId: 'owner-b', tabId: 202 });
+  const mismatchAcquire = await portalTab1({
+    type: 'DR_LEASE_ACQUIRE',
+    ownerId: 'owner-a',
+    expectedFencingToken: 77,
+  });
+  assert.equal(mismatchAcquire.acquired, false);
+  assert.equal(mismatchAcquire.reason, 'FENCING_TOKEN_MISMATCH');
+
+  const conflict = await portalTab2({ type: 'DR_LEASE_ACQUIRE', ownerId: 'owner-b', tabId: 7777 });
   assert.equal(conflict.acquired, false);
   assert.equal(conflict.reason, 'LEASE_HELD');
   assert.equal(conflict.lease.ownerId, 'owner-a');
   assert.equal(conflict.lease.fencingToken, 1);
 
-  const rejectedRelease = await relay({ type: 'DR_LEASE_RELEASE', ownerId: 'owner-b' });
+  const rejectedRelease = await portalTab2({ type: 'DR_LEASE_RELEASE', ownerId: 'owner-b' });
   assert.equal(rejectedRelease.released, false);
   assert.equal(rejectedRelease.reason, 'NOT_LEASE_OWNER');
 
-  const status = await relay({ type: 'DR_STATUS' });
-  assert.equal(status.leaseActive, true);
-  assert.equal(status.lease.ownerId, 'owner-a');
-  assert.equal(status.fencingToken, 1);
+  // While lease is active, relay DR_STATUS sees leaseActive=true without ownerId/lease/fencingToken/tabId/userId.
+  const relayStatusDuringLease = await relay({ type: 'DR_STATUS' });
+  assert.equal(relayStatusDuringLease.leaseActive, true);
+  assert.deepEqual(Object.keys(relayStatusDuringLease).sort(), ['connected', 'leaseActive', 'nowMs', 'signedIn', 'version']);
 
-  const released = await relay({ type: 'DR_LEASE_RELEASE', ownerId: 'owner-a' });
+  const contentStatus = await portalTab1({ type: 'DR_STATUS' });
+  assert.equal(contentStatus.leaseActive, true);
+  assert.equal(contentStatus.lease.ownerId, 'owner-a');
+  assert.equal(contentStatus.fencingToken, 1);
+
+  const released = await portalTab1({ type: 'DR_LEASE_RELEASE', ownerId: 'owner-a' });
   assert.equal(released.released, true);
   assert.equal(released.lease, null);
 
-  const second = await relay({ type: 'DR_LEASE_ACQUIRE', ownerId: 'owner-b', tabId: 202 });
+  const second = await portalTab2({ type: 'DR_LEASE_ACQUIRE', ownerId: 'owner-b', tabId: 5555 });
   assert.equal(second.acquired, true);
   assert.equal(second.lease.ownerId, 'owner-b');
   assert.equal(second.lease.tabId, 202);
@@ -320,13 +496,18 @@ test('worker: portal lease is mutually exclusive, owner-renewable, expires, and 
   await app.chrome.storage.session.set({
     srDrPortalLease: { ...second.lease, expiresAtMs: Date.now() - 1 },
   });
-  const afterExpiry = await relay({ type: 'DR_LEASE_ACQUIRE', ownerId: 'owner-a', tabId: 101 });
+  const expiredVerify = await portalTab2({ type: 'DR_LEASE_VERIFY', ownerId: 'owner-b', fencingToken: 2 });
+  assert.equal(expiredVerify.valid, false);
+  assert.equal(expiredVerify.reason, 'LEASE_EXPIRED');
+
+  const afterExpiry = await portalTab1({ type: 'DR_LEASE_ACQUIRE', ownerId: 'owner-a' });
   assert.equal(afterExpiry.acquired, true);
   assert.equal(afterExpiry.lease.ownerId, 'owner-a');
+  assert.equal(afterExpiry.lease.tabId, 101);
   assert.equal(afterExpiry.lease.fencingToken, 3);
 });
 
-test('worker: DR_PLATE_DUPLICATE_COUNT returns only aggregate counts, reuses cache and hides account data when signed out', async () => {
+test('worker: DR_PLATE_DUPLICATE_COUNT returns unified count=activeCount and non-negative 0 counts when signed out', async () => {
   const activeFixture = fixture('search-vehicle-active-first-page');
   const requests = [];
   const app = await worker({
@@ -336,12 +517,14 @@ test('worker: DR_PLATE_DUPLICATE_COUNT returns only aggregate counts, reuses cac
       return new Response(JSON.stringify(activeFixture));
     },
   });
-  const relay = message => app.send(message, 'content', { url: app.chrome.runtime.getURL('relay.html'), frameId: 0 });
+  const relay = message => app.send(message, 'relay');
   const first = await relay({ type: 'DR_PLATE_DUPLICATE_COUNT', plate: '12가3456' });
   const clean = value => JSON.parse(JSON.stringify(value));
-  assert.deepEqual(Object.keys(first).sort(), ['activeCount', 'recent7dCount', 'signedIn', 'total']);
+  assert.deepEqual(Object.keys(first).sort(), ['activeCount', 'count', 'recent7dCount', 'signedIn', 'total']);
+  assert.equal(first.count, first.activeCount);
   assert.deepEqual(clean(first), {
     signedIn: true,
+    count: activeFixture.summary.active_counts.total,
     total: activeFixture.plate_stats.total_all,
     activeCount: activeFixture.summary.active_counts.total,
     recent7dCount: activeFixture.plate_stats.recent_7d_count,
@@ -360,40 +543,52 @@ test('worker: DR_PLATE_DUPLICATE_COUNT returns only aggregate counts, reuses cac
   assert.equal(requests.length, 1, 'the 60 second my-reports cache must serve the repeated query');
 
   const signedOut = await worker({ local: {} });
-  const empty = await signedOut.send({ type: 'DR_PLATE_DUPLICATE_COUNT', plate: '12가3456' }, 'content', {
-    url: signedOut.chrome.runtime.getURL('relay.html'),
-    frameId: 0,
-  });
-  assert.deepEqual(clean(empty), { signedIn: false, total: null, activeCount: null, recent7dCount: null });
+  const empty = await signedOut.send({ type: 'DR_PLATE_DUPLICATE_COUNT', plate: '12가3456' }, 'relay');
+  assert.deepEqual(clean(empty), { signedIn: false, count: 0, activeCount: 0, total: 0, recent7dCount: null });
   assert.equal(signedOut.calls.filter(call => call.url).length, 0);
 });
 
-test('worker: OPEN_STUDIO opens the studio for trusted and content roles only', async () => {
+test('worker: OPEN_STUDIO and DR_OPEN_PORTAL_TAB open only their fixed target URLs for permitted roles', async () => {
   const opened = [];
   const app = await worker({});
   app.chrome.tabs.create = async options => {
     opened.push(options);
-    return { id: 77 };
+    return { id: 70 + opened.length };
   };
   const clean = value => JSON.parse(JSON.stringify(value));
   const trusted = await app.send({ type: 'OPEN_STUDIO' });
   assert.deepEqual(clean(trusted), { opened: true, url: 'https://safemap.worklazy.net/studio' });
   const content = await app.send({ type: 'OPEN_STUDIO' }, 'content');
   assert.deepEqual(clean(content), { opened: true, url: 'https://safemap.worklazy.net/studio' });
+  await assert.rejects(app.send({ type: 'OPEN_STUDIO' }, 'relay'), /FORBIDDEN/);
+
+  const portalFromRelay = await app.send({ type: 'DR_OPEN_PORTAL_TAB', url: 'https://evil.example/phish' }, 'relay');
+  assert.deepEqual(clean(portalFromRelay), {
+    opened: true,
+    reused: false,
+    tabId: 73,
+    url: 'https://www.safetyreport.go.kr/#safereport/safereport3',
+  });
+  const portalFromTrusted = await app.send({ type: 'DR_OPEN_PORTAL_TAB' }, 'trusted');
+  assert.deepEqual(clean(portalFromTrusted), {
+    opened: true,
+    reused: false,
+    tabId: 74,
+    url: 'https://www.safetyreport.go.kr/#safereport/safereport3',
+  });
+  await assert.rejects(app.send({ type: 'DR_OPEN_PORTAL_TAB' }, 'content'), /^Error: FORBIDDEN_METHOD$/);
+
   assert.deepEqual(clean(opened), [
     { url: 'https://safemap.worklazy.net/studio' },
     { url: 'https://safemap.worklazy.net/studio' },
+    { url: 'https://www.safetyreport.go.kr/#safereport/safereport3' },
+    { url: 'https://www.safetyreport.go.kr/#safereport/safereport3' },
   ]);
-  await assert.rejects(app.send({ type: 'OPEN_STUDIO' }, 'content', {
-    url: app.chrome.runtime.getURL('relay.html'),
-    frameId: 0,
-  }), /FORBIDDEN/);
-  assert.equal(opened.length, 2);
   const manifest = JSON.parse(readFileSync('manifest.json', 'utf8'));
   assert.equal(manifest.permissions.includes('tabs'), false);
 });
 
-test('manifest: official HTTP/HTTPS injection and Shadow DOM resources share the same exact host scope',()=>{
+test('manifest: official HTTP/HTTPS injection and Shadow DOM resources share the same exact host scope, while relay WAR excludes safetyreport.go.kr and remote HTTP',()=>{
   const manifest=JSON.parse(readFileSync('manifest.json','utf8'));
   // The real site serves identical content with and without "www" (no redirect either way).
   const sites=['http://www.safetyreport.go.kr/*','https://www.safetyreport.go.kr/*','http://safetyreport.go.kr/*','https://safetyreport.go.kr/*'];
@@ -410,12 +605,15 @@ test('manifest: official HTTP/HTTPS injection and Shadow DOM resources share the
   const relayMatches=[
     'https://safemap.worklazy.net/*',
     'https://safemap-dev.worklazy.net/*',
-    'http://www.safetyreport.go.kr/*',
-    'https://www.safetyreport.go.kr/*',
-    'http://safetyreport.go.kr/*',
-    'https://safetyreport.go.kr/*',
+    'http://localhost:*/*',
+    'http://127.0.0.1:*/*',
   ];
   assert.deepEqual(manifest.web_accessible_resources[2],{resources:['relay.html','relay.js'],matches:relayMatches});
+  assert.equal(manifest.web_accessible_resources[2].matches.some(m => m.includes('safetyreport.go.kr')), false);
+  assert.equal(
+    manifest.web_accessible_resources[2].matches.filter(m => m.startsWith('http://')).every(m => m === 'http://localhost:*/*' || m === 'http://127.0.0.1:*/*'),
+    true,
+  );
   assert.equal(Object.hasOwn(manifest.web_accessible_resources[2],'use_dynamic_url'),false);
   assert.equal(manifest.permissions.includes('cookies'),false);
   assert.equal(manifest.permissions.includes('webRequest'),false);
@@ -475,4 +673,175 @@ test('ortRuntime: same-origin fetch guard allows only the packaged model/ORT fil
       path,
     );
   }
+});
+
+test('worker: OPFS backend inspectChunks verifies >64 MiB commits via file.size with zero arrayBuffer reads and never falls back to IDB on OPFS failure', async () => {
+  let opfsBroken = false;
+  let arrayBufferReads = 0;
+  const dirs = new Map();
+  const notFound = () => Object.assign(new Error('missing'), { name: 'NotFoundError' });
+
+  const makeBlobDir = filesMap => ({
+    kind: 'directory',
+    async getFileHandle(name, opts = {}) {
+      if (opfsBroken) throw new Error('OPFS_IO_ERROR');
+      if (!filesMap.has(name)) {
+        if (!opts.create) throw notFound();
+        filesMap.set(name, { size: 0, bytes: new Uint8Array(0) });
+      }
+      const entry = filesMap.get(name);
+      return {
+        kind: 'file',
+        async createWritable() {
+          return {
+            async write(bytes) {
+              entry.bytes = new Uint8Array(bytes);
+              entry.size = entry.bytes.byteLength;
+            },
+            async close() {},
+          };
+        },
+        async getFile() {
+          if (opfsBroken) throw new Error('OPFS_IO_ERROR');
+          return {
+            size: entry.size,
+            async arrayBuffer() {
+              arrayBufferReads += 1;
+              return entry.bytes.buffer;
+            },
+          };
+        },
+      };
+    },
+    async *entries() {
+      if (opfsBroken) throw new Error('OPFS_IO_ERROR');
+      for (const [name] of filesMap.entries()) {
+        const handle = await this.getFileHandle(name);
+        yield [name, handle];
+      }
+    },
+  });
+
+  const navigatorStorage = {
+    async getDirectory() {
+      if (opfsBroken) throw new Error('OPFS_IO_ERROR');
+      return {
+        async getDirectoryHandle(_rootName) {
+          return {
+            async getDirectoryHandle(blobId, opts = {}) {
+              if (opfsBroken) throw new Error('OPFS_IO_ERROR');
+              if (!dirs.has(blobId)) {
+                if (!opts.create) throw notFound();
+                dirs.set(blobId, new Map());
+              }
+              return makeBlobDir(dirs.get(blobId));
+            },
+            async removeEntry(blobId) {
+              if (opfsBroken) throw new Error('OPFS_IO_ERROR');
+              if (!dirs.has(blobId)) throw notFound();
+              dirs.delete(blobId);
+            },
+            async *entries() {
+              for (const [blobId, map] of dirs.entries()) {
+                yield [blobId, makeBlobDir(map)];
+              }
+            },
+          };
+        },
+      };
+    },
+  };
+
+  const app = await worker({ navigatorStorage });
+  const relay = msg => app.send(msg, 'relay');
+  const portal = msg => app.send(msg, 'content', { url: 'https://www.safetyreport.go.kr/#safereport/safereport3', frameId: 0 });
+  const total68MiB = 68 * 1024 * 1024;
+  const begun = await relay({
+    type: 'DR_STORE_RPC',
+    method: 'beginBlobWrite',
+    params: { blobId: 'opfs-68m', path: 'shots/big68.mp4', totalBytes: total68MiB, mimeType: 'video/mp4' },
+  });
+  assert.equal(begun.storageBackend, 'opfs');
+
+  const filesMap = new Map();
+  for (let i = 0; i < 16; i += 1) {
+    filesMap.set(String(i), { size: 4 * 1024 * 1024, bytes: new Uint8Array([i]) });
+  }
+  dirs.set('opfs-68m', filesMap);
+  await assert.rejects(
+    relay({ type: 'DR_STORE_RPC', method: 'commitBlobWrite', params: { blobId: 'opfs-68m' } }),
+    /^Error: BLOB_INCOMPLETE$/,
+  );
+
+  filesMap.set('16', { size: 4 * 1024 * 1024, bytes: new Uint8Array([16]) });
+  const committed = await relay({
+    type: 'DR_STORE_RPC',
+    method: 'commitBlobWrite',
+    params: { blobId: 'opfs-68m' },
+  });
+  assert.equal(committed.state, 'ready');
+  assert.equal(arrayBufferReads, 0, 'inspectChunks on OPFS must check file.size only (0 arrayBuffer loads)');
+
+  opfsBroken = true;
+  await assert.rejects(
+    portal({ type: 'DR_STORE_RPC', method: 'readBlobChunk', params: { blobId: 'opfs-68m', index: 0 } }),
+    /^Error: STORE_UNAVAILABLE$/,
+  );
+});
+
+test('popup: openStudio fallback shows user-visible failure message when OPEN_STUDIO fails', async () => {
+  const vm = await import('node:vm');
+  const elements = new Map();
+  const getEl = id => {
+    if (!elements.has(id)) {
+      const listeners = new Map();
+      elements.set(id, {
+        id,
+        innerHTML: '',
+        textContent: '',
+        className: '',
+        hidden: false,
+        dataset: {},
+        title: '',
+        setAttribute() {},
+        querySelectorAll: () => [],
+        addEventListener(type, fn) { listeners.set(type, fn); },
+        click() { return listeners.get('click')?.({ currentTarget: this }); },
+      });
+    }
+    return elements.get(id);
+  };
+  const ctx = vm.createContext({
+    document: {
+      documentElement: { dataset: {} },
+      getElementById: getEl,
+    },
+    matchMedia: () => ({ matches: false, addEventListener() {} }),
+    SRUI: {
+      icon: () => '<svg></svg>',
+      esc: s => String(s),
+      shortUuid: s => String(s).slice(0, 8),
+      errorText: s => String(s),
+    },
+    chrome: {
+      storage: { sync: { get(_k, cb) { cb({ theme: 'light' }); } }, onChanged: { addListener() {} } },
+      runtime: {
+        lastError: null,
+        onMessage: { addListener() {} },
+        openOptionsPage() {},
+        sendMessage(msg, cb) {
+          if (msg.type === 'STATUS') cb({ data: { connected: false, signedIn: false, error: null } });
+          else if (msg.type === 'OPEN_STUDIO') cb({ error: 'REQUEST_FAILED' });
+        },
+      },
+    },
+    navigator: {},
+    setTimeout,
+    clearTimeout,
+  });
+  vm.runInContext(readFileSync('popup.js', 'utf8'), ctx);
+  await new Promise(resolve => setTimeout(resolve, 10));
+  getEl('openStudio').click();
+  await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(getEl('accountState').textContent, '편집 화면을 열지 못했습니다');
 });

@@ -1,7 +1,17 @@
 import { createClient } from '@supabase/supabase-js';
 import { buildRequest, classifyError, retryAfterSeconds, projectCloudDto } from './myReportsClient.js';
 import { migrateFromSelfhost } from './migration.js';
-import { createDirectReportStore, createIndexedDbDriver } from './directReport/store.js';
+import { createDirectReportStore, createIndexedDbDriver, createHybridBinaryBackend } from './directReport/store.js';
+import { verifyLeaseOwnership } from './directReport/lease.js';
+
+const SW_BOOT_SESSION_ID = globalThis.crypto?.randomUUID
+  ? `sw-${globalThis.crypto.randomUUID()}`
+  : `sw-${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+const swMonoNowMs = () => Math.floor(
+  typeof performance !== 'undefined' && typeof performance.now === 'function'
+    ? performance.now()
+    : Date.now(),
+);
 
 const SUPABASE_URL = __SUPABASE_URL__;
 const PUBLISHABLE_KEY = __SUPABASE_KEY__;
@@ -324,27 +334,47 @@ async function reports(mode, message) {
 }
 
 const ERROR_CODES = new Set(['NOT_CONFIGURED','CLOUD_SHORT_VEHICLE_UNSUPPORTED','AUTH_REQUIRED','ACCESS_DENIED','RATE_LIMITED','UNAVAILABLE','REQUEST_FAILED',
-  'DATASET_CHANGED','NUMBERS_LIMIT_EXCEEDED','INVALID_QUERY','STALE_SESSION','FORBIDDEN','UNKNOWN_MESSAGE',
+  'DATASET_CHANGED','NUMBERS_LIMIT_EXCEEDED','INVALID_QUERY','STALE_SESSION','FORBIDDEN','FORBIDDEN_METHOD','UNKNOWN_MESSAGE',
   'LOGIN_START_FAILED','LOGIN_EXPIRED','LOGIN_CALLBACK_INVALID','LOGIN_EXCHANGE_FAILED',
-  'INVALID_ARGUMENT','BLOB_NOT_FOUND','BLOB_NOT_READY','BLOB_INCOMPLETE','SHOT_NOT_FOUND','STORE_UNAVAILABLE']);
+  'INVALID_ARGUMENT','BLOB_NOT_FOUND','BLOB_NOT_READY','BLOB_ALREADY_READY','BLOB_INCOMPLETE',
+  'SHOT_NOT_FOUND','SHOT_PROTECTED','SHOT_NOT_QUEUED','PAYLOAD_TOO_LARGE','UNSUPPORTED_MEDIA_TYPE',
+  'STORAGE_QUOTA_EXCEEDED','LEASE_LOST','INVALID_BLOB','INVALID_SHOT','INVALID_ATTACHMENT',
+  'INVALID_JOURNAL','INVALID_LEASE','STORE_UNAVAILABLE']);
 const safeError = error => ERROR_CODES.has(error?.message) ? error.message : 'REQUEST_FAILED';
 function senderRole(sender) {
-  if (sender.id !== chrome.runtime.id) return null;
+  if (sender?.id !== chrome.runtime.id) return null;
   if (sender.url === chrome.runtime.getURL('popup.html') || sender.url === chrome.runtime.getURL('options.html')) return 'trusted';
   if (sender.url === chrome.runtime.getURL('relay.html')) return 'relay';
   // The real site serves identical content on the bare host too (no redirect either way).
   if (sender.frameId === 0 && /^https?:\/\/(?:www\.)?safetyreport\.go\.kr\//.test(sender.url || '')) return 'content';
   return null;
 }
+function isHttpsPortalSender(sender) {
+  return sender?.id === chrome.runtime.id
+    && sender.frameId === 0
+    && /^https:\/\/(?:www\.)?safetyreport\.go\.kr\//.test(sender.url || '');
+}
 
 const DR_LEASE_KEY = 'srDrPortalLease';
 const DR_LEASE_SEQ_KEY = 'srDrPortalLeaseSeq';
 const DR_LEASE_TTL_MS = 90_000;
 const STUDIO_URL = 'https://safemap.worklazy.net/studio';
+const PORTAL_REPORT_URL = 'https://www.safetyreport.go.kr/#safereport/safereport3';
+const RELAY_DR_STORE_METHODS = new Set([
+  'beginBlobWrite', 'commitBlobWrite', 'abortBlobWrite',
+  'saveShotGroup', 'deleteQueuedShot', 'reorderQueuedShots',
+]);
+const PORTAL_DR_STORE_METHODS = new Set([
+  'runStartupCleanup', 'readBlobChunk', 'getBlobMeta', 'hasBlobBinary',
+  'listShots', 'getShot', 'updateShotState', 'deleteShot',
+  'deleteQueuedShot', 'reorderQueuedShots', 'appendJournal', 'listJournal',
+  'getMeta', 'setMeta', 'getStatusSummary',
+]);
 const DR_STORE_METHODS = new Set([
-  'runStartupCleanup', 'beginBlobWrite', 'writeBlobChunk', 'commitBlobWrite', 'readBlobChunk',
-  'getBlobMeta', 'hasBlobBinary', 'saveShotGroup', 'listShots', 'getShot', 'updateShotState',
-  'deleteShot', 'appendJournal', 'listJournal', 'getMeta', 'setMeta', 'getStatusSummary',
+  'runStartupCleanup', 'beginBlobWrite', 'writeBlobChunk', 'commitBlobWrite', 'abortBlobWrite',
+  'readBlobChunk', 'getBlobMeta', 'hasBlobBinary', 'saveShotGroup', 'listShots', 'getShot',
+  'updateShotState', 'deleteShot', 'deleteQueuedShot', 'reorderQueuedShots',
+  'appendJournal', 'listJournal', 'getMeta', 'setMeta', 'getStatusSummary',
 ]);
 let drLeaseQueue = Promise.resolve();
 let drStorePromise = null;
@@ -359,7 +389,7 @@ function readStoredDrLease() {
   return chrome.storage.session.get(DR_LEASE_KEY).then(value => value[DR_LEASE_KEY] || null);
 }
 
-function acquireDrLease(message, sender) {
+function acquireDrLease(message, sender, role) {
   return withDrLeaseQueue(async () => {
     const nowMs = Date.now();
     const sessionValues = await chrome.storage.session.get([DR_LEASE_KEY, DR_LEASE_SEQ_KEY]);
@@ -370,14 +400,23 @@ function acquireDrLease(message, sender) {
     );
     const ownerId = typeof message.ownerId === 'string' && message.ownerId ? message.ownerId : null;
     if (!ownerId) throw new Error('INVALID_ARGUMENT');
-    const tabId = Number.isInteger(message.tabId)
-      ? message.tabId
-      : (Number.isInteger(sender?.tab?.id) ? sender.tab.id : null);
-    if (stored && Number.isFinite(stored.expiresAtMs) && stored.expiresAtMs > nowMs) {
-      if (stored.ownerId !== ownerId) return { acquired: false, reason: 'LEASE_HELD', lease: stored };
+    const hasExpectedToken = message.expectedFencingToken !== undefined && message.expectedFencingToken !== null;
+    if (hasExpectedToken && !Number.isInteger(message.expectedFencingToken)) {
+      throw new Error('INVALID_ARGUMENT');
+    }
+    const senderTabId = Number.isInteger(sender?.tab?.id) ? sender.tab.id : null;
+    const tabId = role === 'content'
+      ? senderTabId
+      : (Number.isInteger(message.tabId) ? message.tabId : senderTabId);
+    const active = stored && Number.isFinite(stored.expiresAtMs) && stored.expiresAtMs > nowMs ? stored : null;
+    if (hasExpectedToken && (!active || active.fencingToken !== message.expectedFencingToken)) {
+      return { acquired: false, reason: 'FENCING_TOKEN_MISMATCH', lease: stored };
+    }
+    if (active) {
+      if (active.ownerId !== ownerId) return { acquired: false, reason: 'LEASE_HELD', lease: stored };
       const renewed = {
-        ...stored,
-        tabId: tabId ?? stored.tabId ?? null,
+        ...active,
+        tabId: role === 'content' ? senderTabId : (tabId ?? active.tabId ?? null),
         expiresAtMs: nowMs + DR_LEASE_TTL_MS,
       };
       await chrome.storage.session.set({ [DR_LEASE_KEY]: renewed });
@@ -402,12 +441,32 @@ function releaseDrLease(message) {
   });
 }
 
-async function drStatus() {
+function verifyDrLease(message) {
+  return withDrLeaseQueue(async () => {
+    const stored = await readStoredDrLease();
+    return verifyLeaseOwnership(stored, {
+      ownerId: message.ownerId,
+      fencingToken: message.fencingToken,
+      nowMs: Date.now(),
+    });
+  });
+}
+
+async function drStatus(role) {
   await ready;
   const stored = await readStoredDrLease();
   const nowMs = Date.now();
   const activeLease = stored && Number.isFinite(stored.expiresAtMs) && stored.expiresAtMs > nowMs ? stored : null;
   const result = await status();
+  if (role === 'relay') {
+    return {
+      version: 1,
+      connected: result?.connected === true,
+      signedIn: result?.signedIn === true,
+      leaseActive: !!activeLease,
+      nowMs,
+    };
+  }
   return {
     version: 1,
     connected: result?.connected === true,
@@ -416,6 +475,8 @@ async function drStatus() {
     leaseActive: !!activeLease,
     fencingToken: activeLease?.fencingToken ?? null,
     ownerId: activeLease?.ownerId ?? null,
+    bootSessionId: SW_BOOT_SESSION_ID,
+    monoNowMs: swMonoNowMs(),
     nowMs,
   };
 }
@@ -434,10 +495,10 @@ async function drPlateDuplicateCount(message) {
     const recent7dCount = Number.isInteger(result?.plate_stats?.recent_7d_count)
       ? result.plate_stats.recent_7d_count
       : 0;
-    return { signedIn: true, total, activeCount, recent7dCount };
+    return { signedIn: true, count: activeCount, activeCount, total, recent7dCount };
   } catch (error) {
     if (error?.message === 'AUTH_REQUIRED' || error?.message === 'NOT_CONFIGURED') {
-      return { signedIn: false, total: null, activeCount: null, recent7dCount: null };
+      return { signedIn: false, count: 0, activeCount: 0, total: 0, recent7dCount: null };
     }
     throw error;
   }
@@ -467,24 +528,49 @@ function createSwIdbBinaryBackend() {
     const database = await openDb();
     return new Promise((resolve, reject) => {
       let settled = false;
+      let taskDone = false;
+      let txDone = false;
       let result;
+      const maybeResolve = () => {
+        if (!settled && taskDone && txDone) {
+          settled = true;
+          resolve(result);
+        }
+      };
       const fail = error => {
         if (settled) return;
         settled = true;
-        reject(error instanceof Error ? error : new Error('STORE_UNAVAILABLE'));
+        reject(error instanceof Error ? error : new Error(typeof error?.message === 'string' ? error.message : 'STORE_UNAVAILABLE'));
       };
       const tx = database.transaction('chunks', mode);
       tx.oncomplete = () => {
-        if (settled) return;
-        settled = true;
-        resolve(result);
+        txDone = true;
+        maybeResolve();
       };
       tx.onerror = () => fail(tx.error);
       tx.onabort = () => fail(tx.error);
       const store = tx.objectStore('chunks');
-      Promise.resolve().then(() => task(store)).then(value => { result = value; }, error => {
+      let started;
+      try {
+        started = Promise.resolve(task(store));
+      } catch (error) {
         fail(error);
-        try { tx.abort(); } catch {}
+        if (typeof tx.abort === 'function') tx.abort();
+        return;
+      }
+      started.then(value => {
+        result = value;
+        taskDone = true;
+        maybeResolve();
+      }, error => {
+        fail(error);
+        if (typeof tx.abort === 'function') {
+          try {
+            tx.abort();
+          } catch (abortError) {
+            void abortError;
+          }
+        }
       });
     });
   };
@@ -492,7 +578,9 @@ function createSwIdbBinaryBackend() {
     request.onsuccess = () => resolve(request.result);
     request.onerror = () => reject(request.error);
   });
+  const blobKeyRange = blobId => IDBKeyRange.bound(`${blobId}/`, `${blobId}/\uffff`);
   return {
+    name: 'idb',
     async writeChunk(blobId, index, bytes) {
       const copy = new Uint8Array(bytes);
       await run('readwrite', store => wrap(store.put({ key: `${blobId}/${index}`, blobId, index, bytes: copy })));
@@ -504,20 +592,95 @@ function createSwIdbBinaryBackend() {
       return new Uint8Array(record.bytes);
     },
     async hasBinary(blobId) {
-      const records = await run('readonly', store => wrap(store.getAll()));
-      return Array.isArray(records) && records.some(record => record.blobId === blobId);
+      const prefix = `${blobId}/`;
+      const range = blobKeyRange(blobId);
+      return run('readonly', store => new Promise((resolve, reject) => {
+        const request = store.openKeyCursor(range);
+        request.onsuccess = () => {
+          const cursor = request.result;
+          if (!cursor) {
+            resolve(false);
+            return;
+          }
+          const suffix = String(cursor.primaryKey).slice(prefix.length);
+          if (/^\d+$/.test(suffix)) {
+            resolve(true);
+            return;
+          }
+          cursor.continue();
+        };
+        request.onerror = () => reject(request.error || new Error('STORE_UNAVAILABLE'));
+      }));
+    },
+    async inspectChunks(blobId) {
+      const prefix = `${blobId}/`;
+      const range = blobKeyRange(blobId);
+      return run('readonly', store => new Promise((resolve, reject) => {
+        const indices = [];
+        let totalBytes = 0;
+        const request = store.openCursor(range);
+        request.onsuccess = () => {
+          const cursor = request.result;
+          if (!cursor) {
+            indices.sort((a, b) => a - b);
+            resolve({ indices, totalBytes });
+            return;
+          }
+          const suffix = String(cursor.primaryKey).slice(prefix.length);
+          if (/^\d+$/.test(suffix)) {
+            const record = cursor.value;
+            const index = Number.isInteger(record?.index) ? record.index : Number(suffix);
+            const byteLength = record?.bytes?.byteLength ?? record?.bytes?.length ?? 0;
+            indices.push(index);
+            totalBytes += byteLength;
+          }
+          cursor.continue();
+        };
+        request.onerror = () => reject(request.error || new Error('STORE_UNAVAILABLE'));
+      }));
     },
     async listBinaryIds() {
-      const records = await run('readonly', store => wrap(store.getAll()));
-      return [...new Set((records || []).map(record => record.blobId))];
+      return run('readonly', store => new Promise((resolve, reject) => {
+        const ids = new Set();
+        const request = store.openKeyCursor();
+        request.onsuccess = () => {
+          const cursor = request.result;
+          if (!cursor) {
+            resolve([...ids]);
+            return;
+          }
+          const key = String(cursor.primaryKey);
+          const slash = key.lastIndexOf('/');
+          if (slash > 0 && /^\d+$/.test(key.slice(slash + 1))) {
+            ids.add(key.slice(0, slash));
+          }
+          cursor.continue();
+        };
+        request.onerror = () => reject(request.error || new Error('STORE_UNAVAILABLE'));
+      }));
     },
     async deleteBinary(blobId) {
-      return run('readwrite', async store => {
-        const records = await wrap(store.getAll());
-        const matches = (records || []).filter(record => record.blobId === blobId);
-        for (const record of matches) await wrap(store.delete(record.key));
-        return matches.length > 0;
-      });
+      const prefix = `${blobId}/`;
+      const range = blobKeyRange(blobId);
+      return run('readwrite', store => new Promise((resolve, reject) => {
+        let deleted = 0;
+        const request = store.openKeyCursor(range);
+        request.onsuccess = () => {
+          const cursor = request.result;
+          if (!cursor) {
+            resolve(deleted > 0);
+            return;
+          }
+          const suffix = String(cursor.primaryKey).slice(prefix.length);
+          if (/^\d+$/.test(suffix)) {
+            const delRequest = store.delete(cursor.primaryKey);
+            delRequest.onerror = () => reject(delRequest.error || new Error('STORE_UNAVAILABLE'));
+            deleted += 1;
+          }
+          cursor.continue();
+        };
+        request.onerror = () => reject(request.error || new Error('STORE_UNAVAILABLE'));
+      }));
     },
   };
 }
@@ -534,7 +697,9 @@ async function createOpfsBinaryBackend() {
     }
     return blobId;
   };
+  const isNotFound = error => error?.name === 'NotFoundError' || error?.code === 'ENOENT';
   return {
+    name: 'opfs',
     async writeChunk(blobId, index, bytes) {
       const blobDir = await directory.getDirectoryHandle(safeId(blobId), { create: true });
       const handle = await blobDir.getFileHandle(String(index), { create: true });
@@ -547,22 +712,54 @@ async function createOpfsBinaryBackend() {
       return { blobId, index, bytes: bytes.length };
     },
     async readChunk(blobId, index) {
+      const id = safeId(blobId);
       try {
-        const blobDir = await directory.getDirectoryHandle(safeId(blobId));
+        const blobDir = await directory.getDirectoryHandle(id);
         const handle = await blobDir.getFileHandle(String(index));
         const file = await handle.getFile();
         return new Uint8Array(await file.arrayBuffer());
-      } catch {
-        return null;
+      } catch (error) {
+        if (isNotFound(error)) return null;
+        throw new Error('STORE_UNAVAILABLE');
       }
     },
     async hasBinary(blobId) {
+      const id = safeId(blobId);
       try {
-        await directory.getDirectoryHandle(safeId(blobId));
-        return true;
-      } catch {
+        const blobDir = await directory.getDirectoryHandle(id);
+        if (typeof blobDir.entries !== 'function') return true;
+        for await (const [name, handle] of blobDir.entries()) {
+          if ((!handle || handle.kind === 'file') && /^\d+$/.test(name)) return true;
+        }
         return false;
+      } catch (error) {
+        if (isNotFound(error)) return false;
+        throw new Error('STORE_UNAVAILABLE');
       }
+    },
+    async inspectChunks(blobId) {
+      const id = safeId(blobId);
+      let blobDir;
+      try {
+        blobDir = await directory.getDirectoryHandle(id);
+      } catch (error) {
+        if (isNotFound(error)) return { indices: [], totalBytes: 0 };
+        throw new Error('STORE_UNAVAILABLE');
+      }
+      const indices = [];
+      let totalBytes = 0;
+      if (typeof blobDir.entries === 'function') {
+        for await (const [name, handle] of blobDir.entries()) {
+          if (!handle || handle.kind !== 'file' || !/^\d+$/.test(name)) continue;
+          const index = Number(name);
+          if (!Number.isInteger(index) || index < 0) continue;
+          const file = await handle.getFile();
+          indices.push(index);
+          totalBytes += file.size;
+        }
+      }
+      indices.sort((a, b) => a - b);
+      return { indices, totalBytes };
     },
     async listBinaryIds() {
       const ids = [];
@@ -574,22 +771,23 @@ async function createOpfsBinaryBackend() {
       return ids;
     },
     async deleteBinary(blobId) {
+      const id = safeId(blobId);
       try {
-        await directory.removeEntry(safeId(blobId), { recursive: true });
+        await directory.removeEntry(id, { recursive: true });
         return true;
-      } catch {
-        return false;
+      } catch (error) {
+        if (isNotFound(error)) return false;
+        throw new Error('STORE_UNAVAILABLE');
       }
     },
   };
 }
 
-async function createBackgroundBinaryBackend() {
-  try {
-    return await createOpfsBinaryBackend();
-  } catch {
-    return createSwIdbBinaryBackend();
-  }
+function createBackgroundBinaryBackend() {
+  return createHybridBinaryBackend({
+    openOpfs: () => createOpfsBinaryBackend(),
+    openIdb: () => createSwIdbBinaryBackend(),
+  });
 }
 
 function getDirectReportStore() {
@@ -597,7 +795,7 @@ function getDirectReportStore() {
     drStorePromise = (async () => {
       if (typeof indexedDB === 'undefined') throw new Error('STORE_UNAVAILABLE');
       const driver = createIndexedDbDriver(indexedDB);
-      const binaryBackend = await createBackgroundBinaryBackend();
+      const binaryBackend = createBackgroundBinaryBackend();
       const store = createDirectReportStore({ dbDriver: driver, binaryBackend, now: () => Date.now() });
       await store.init();
       await store.runStartupCleanup().catch(() => {});
@@ -610,13 +808,20 @@ function getDirectReportStore() {
   return drStorePromise;
 }
 
-async function handleDrStoreRpc(message) {
-  if (typeof message.method !== 'string' || !DR_STORE_METHODS.has(message.method)) throw new Error('UNKNOWN_MESSAGE');
+async function handleDrStoreRpc(message, role) {
+  const method = message.method;
+  if (role === 'relay') {
+    if (typeof method !== 'string' || !RELAY_DR_STORE_METHODS.has(method)) throw new Error('FORBIDDEN_METHOD');
+  } else if (role === 'content') {
+    if (typeof method !== 'string' || !PORTAL_DR_STORE_METHODS.has(method)) throw new Error('FORBIDDEN_METHOD');
+  } else if (typeof method !== 'string' || !DR_STORE_METHODS.has(method)) {
+    throw new Error('UNKNOWN_MESSAGE');
+  }
   const store = await getDirectReportStore();
   const args = Array.isArray(message.args)
     ? message.args
     : (message.params === undefined ? [] : [message.params]);
-  return store[message.method](...args);
+  return store[method](...args);
 }
 
 function decodeBase64(base64) {
@@ -637,10 +842,12 @@ function encodeBase64(bytes) {
 
 function handleBlobStreamPort(port) {
   if (port?.name !== 'sr-dr-blob-stream') return;
-  const allowed = port?.sender?.id === chrome.runtime.id
-    && port?.sender?.url === chrome.runtime.getURL('relay.html');
-  if (!allowed) {
-    try { port.disconnect(); } catch {}
+  const role = senderRole(port?.sender);
+  const allowedSender = role === 'trusted'
+    || role === 'relay'
+    || (role === 'content' && isHttpsPortalSender(port?.sender));
+  if (!allowedSender) {
+    if (typeof port?.disconnect === 'function') port.disconnect();
     return;
   }
   let chain = Promise.resolve();
@@ -648,21 +855,32 @@ function handleBlobStreamPort(port) {
     chain = chain.then(async () => {
       const id = message?.id;
       try {
-        const store = await getDirectReportStore();
-        if (message.op === 'writeChunk') {
+        if (message?.op === 'writeChunk') {
+          if (role !== 'relay' && role !== 'trusted') {
+            port.postMessage({ id, ok: false, error: 'FORBIDDEN_METHOD' });
+            return;
+          }
+          const store = await getDirectReportStore();
           const bytes = decodeBase64(message.dataBase64);
           await store.writeBlobChunk({ blobId: message.blobId, index: message.index, bytes });
           port.postMessage({ id, ok: true });
           return;
         }
-        if (message.op === 'readChunk') {
+        if (message?.op === 'readChunk') {
+          if (role !== 'content' && role !== 'trusted') {
+            port.postMessage({ id, ok: false, error: 'FORBIDDEN_METHOD' });
+            return;
+          }
+          const store = await getDirectReportStore();
           const chunk = await store.readBlobChunk({ blobId: message.blobId, index: message.index });
           port.postMessage({ id, ok: true, dataBase64: chunk ? encodeBase64(chunk) : null });
           return;
         }
         throw new Error('UNKNOWN_MESSAGE');
       } catch (error) {
-        try { port.postMessage({ id, ok: false, error: safeError(error) }); } catch {}
+        if (typeof port?.postMessage === 'function') {
+          port.postMessage({ id, ok: false, error: safeError(error) });
+        }
       }
     }).catch(() => {});
   });
@@ -684,27 +902,40 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
       await chrome.tabs?.create?.({ url: STUDIO_URL });
       return { opened: true, url: STUDIO_URL };
     }
-    if (type === 'DR_STATUS') {
-      if (role !== 'trusted' && role !== 'relay') throw new Error('FORBIDDEN');
-      return drStatus();
+    if (typeof type === 'string' && type.startsWith('DR_')) {
+      if (role === 'content' && !isHttpsPortalSender(sender)) throw new Error('FORBIDDEN');
+      if (type === 'DR_STATUS') return drStatus(role);
+      if (type === 'DR_PLATE_DUPLICATE_COUNT') {
+        if (role !== 'trusted' && role !== 'relay') throw new Error('FORBIDDEN_METHOD');
+        return drPlateDuplicateCount(message);
+      }
+      if (type === 'DR_OPEN_PORTAL_TAB') {
+        if (role !== 'trusted' && role !== 'relay') throw new Error('FORBIDDEN_METHOD');
+        const tab = await chrome.tabs?.create?.({ url: PORTAL_REPORT_URL });
+        return {
+          opened: true,
+          reused: false,
+          tabId: Number.isInteger(tab?.id) ? tab.id : null,
+          url: PORTAL_REPORT_URL,
+        };
+      }
+      if (type === 'DR_LEASE_ACQUIRE') {
+        if (role !== 'trusted' && role !== 'content') throw new Error('FORBIDDEN_METHOD');
+        return acquireDrLease(message, sender, role);
+      }
+      if (type === 'DR_LEASE_RELEASE') {
+        if (role !== 'trusted' && role !== 'content') throw new Error('FORBIDDEN_METHOD');
+        return releaseDrLease(message);
+      }
+      if (type === 'DR_LEASE_VERIFY') {
+        if (role !== 'trusted' && role !== 'content') throw new Error('FORBIDDEN_METHOD');
+        return verifyDrLease(message);
+      }
+      if (type === 'DR_STORE_RPC') {
+        return handleDrStoreRpc(message, role);
+      }
+      throw new Error('UNKNOWN_MESSAGE');
     }
-    if (type === 'DR_LEASE_ACQUIRE') {
-      if (role !== 'trusted' && role !== 'relay') throw new Error('FORBIDDEN');
-      return acquireDrLease(message, sender);
-    }
-    if (type === 'DR_LEASE_RELEASE') {
-      if (role !== 'trusted' && role !== 'relay') throw new Error('FORBIDDEN');
-      return releaseDrLease(message);
-    }
-    if (type === 'DR_PLATE_DUPLICATE_COUNT') {
-      if (role !== 'trusted' && role !== 'relay') throw new Error('FORBIDDEN');
-      return drPlateDuplicateCount(message);
-    }
-    if (type === 'DR_STORE_RPC') {
-      if (role !== 'trusted' && role !== 'relay') throw new Error('FORBIDDEN');
-      return handleDrStoreRpc(message);
-    }
-    if (typeof type === 'string' && type.startsWith('DR_')) throw new Error('UNKNOWN_MESSAGE');
     if (type === 'STATUS') {
       const result = sanitizeStatusResult(await status(message), null);
       // The safetyreport page context never receives the account UUID.

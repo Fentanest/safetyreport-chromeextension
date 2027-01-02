@@ -141,12 +141,14 @@ test('release build follows VERSION, includes cloud config, and replaces ZIP wit
       matches: [
         'https://safemap.worklazy.net/*',
         'https://safemap-dev.worklazy.net/*',
-        'http://www.safetyreport.go.kr/*',
-        'https://www.safetyreport.go.kr/*',
-        'http://safetyreport.go.kr/*',
-        'https://safetyreport.go.kr/*',
+        'http://localhost:*/*',
+        'http://127.0.0.1:*/*',
       ],
     });
+    assert.equal(
+      packaged.web_accessible_resources[2].matches.some(pattern => pattern.includes('safetyreport.go.kr')),
+      false,
+    );
     assert.equal(Object.hasOwn(packaged.web_accessible_resources[2], 'use_dynamic_url'), false);
     for (const name of [
       'autofill-ui.js',
@@ -176,13 +178,11 @@ test('release build follows VERSION, includes cloud config, and replaces ZIP wit
     for (const origin of [
       'https://safemap.worklazy.net',
       'https://safemap-dev.worklazy.net',
-      'http://www.safetyreport.go.kr',
-      'https://www.safetyreport.go.kr',
-      'http://safetyreport.go.kr',
-      'https://safetyreport.go.kr',
     ]) {
       assert.ok(relayBundle.includes(origin), `relay.js must include ${origin}`);
     }
+    assert.ok(relayBundle.includes('localhost') && relayBundle.includes('127\\.0\\.0\\.1'), 'relay.js must allow localhost and 127.0.0.1');
+    assert.equal(relayBundle.includes('safetyreport.go.kr'), false, 'relay.js must not include safetyreport.go.kr');
     const relayHtml = await readFile(join(dir, 'build/relay.html'), 'utf8');
     assert.match(relayHtml, /<script src="relay\.js"><\/script>/);
     assert.equal(execFileSync('unzip', ['-p', zip, 'relay.html'], { encoding: 'utf8' }), relayHtml);

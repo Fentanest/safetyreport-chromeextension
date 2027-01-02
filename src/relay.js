@@ -3,20 +3,68 @@ export const RELAY_VERSION = 1;
 export const ALLOWED_RELAY_ORIGINS = Object.freeze(new Set([
   'https://safemap.worklazy.net',
   'https://safemap-dev.worklazy.net',
-  'http://www.safetyreport.go.kr',
-  'https://www.safetyreport.go.kr',
-  'http://safetyreport.go.kr',
-  'https://safetyreport.go.kr',
 ]));
 
+export const RELAY_ALLOWED_STORE_METHODS = Object.freeze(new Set([
+  'beginBlobWrite',
+  'commitBlobWrite',
+  'abortBlobWrite',
+  'saveShotGroup',
+  'deleteQueuedShot',
+  'reorderQueuedShots',
+]));
+
+const FORBIDDEN_RELAY_TYPES = Object.freeze(new Set([
+  'SR_DR_LEASE_ACQUIRE',
+  'SR_DR_LEASE_RELEASE',
+  'SR_DR_LEASE_VERIFY',
+  'SR_DR_BLOB_READ_CHUNK',
+  'SR_DR_BLOB_META',
+  'SR_DR_BLOB_HAS_BINARY',
+]));
+
+const LOCAL_RELAY_ORIGIN_RE = /^http:\/\/(?:localhost|127\.0\.0\.1)(?::([1-9]\d{0,4}))?$/;
+
 export function isAllowedRelayOrigin(origin) {
-  return typeof origin === 'string' && ALLOWED_RELAY_ORIGINS.has(origin);
+  if (typeof origin !== 'string') return false;
+  if (ALLOWED_RELAY_ORIGINS.has(origin)) return true;
+  const match = LOCAL_RELAY_ORIGIN_RE.exec(origin);
+  if (!match) return false;
+  if (match[1] === undefined) return true;
+  const port = Number(match[1]);
+  return Number.isInteger(port) && port >= 1 && port <= 65535;
+}
+
+function forbiddenMethodError() {
+  const error = new Error('FORBIDDEN_METHOD');
+  error.code = 'FORBIDDEN_METHOD';
+  return error;
+}
+
+function base64ToBytes(text) {
+  if (typeof text !== 'string') throw new Error('INVALID_ARGUMENT');
+  let binary;
+  try {
+    binary = globalThis.atob(text);
+  } catch {
+    throw new Error('INVALID_ARGUMENT');
+  }
+  const bytes = new Uint8Array(binary.length);
+  for (let index = 0; index < binary.length; index += 1) bytes[index] = binary.charCodeAt(index);
+  return bytes;
 }
 
 function toBytes(value) {
   if (value instanceof Uint8Array) return value;
   if (value instanceof ArrayBuffer) return new Uint8Array(value);
   if (ArrayBuffer.isView(value)) return new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      if (!Number.isInteger(item) || item < 0 || item > 255) throw new Error('INVALID_ARGUMENT');
+    }
+    return Uint8Array.from(value);
+  }
+  if (typeof value === 'string') return base64ToBytes(value);
   throw new Error('INVALID_ARGUMENT');
 }
 
@@ -28,18 +76,6 @@ function bytesToBase64(bytes) {
     binary += String.fromCharCode.apply(null, chunk);
   }
   return globalThis.btoa(binary);
-}
-
-function base64ToBytes(text) {
-  const binary = globalThis.atob(text);
-  const bytes = new Uint8Array(binary.length);
-  for (let index = 0; index < binary.length; index += 1) bytes[index] = binary.charCodeAt(index);
-  return bytes;
-}
-
-function relayOwnerId() {
-  if (globalThis.crypto?.randomUUID) return `relay-${globalThis.crypto.randomUUID()}`;
-  return `relay-${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
 }
 
 const INFER_FRAME_TIMEOUT_MS = 15000;
@@ -109,7 +145,6 @@ function initRelay() {
   if (window.__srRelayV1Active) return;
   window.__srRelayV1Active = true;
 
-  const defaultOwnerId = relayOwnerId();
   let port = null;
   let portSeq = 0;
   const pendingPort = new Map();
@@ -215,7 +250,7 @@ function initRelay() {
 
   const postError = (origin, type, requestId, error) => {
     const code = error?.code || error?.message || 'REQUEST_FAILED';
-    postToParent(origin, { type: `${type}_RESULT`, requestId, ok: false, error: code });
+    postToParent(origin, { type: `${type}_RESULT`, requestId, ok: false, error: code, errorCode: code });
   };
 
   const removeInferRoute = record => {
@@ -475,7 +510,7 @@ function initRelay() {
   const handleRequest = async (origin, data) => {
     const type = data.type;
     const requestId = data.requestId ?? null;
-    if (typeof type !== 'string' || !type.startsWith('SR_')) return;
+    if (typeof type !== 'string' || (!type.startsWith('SR_') && type !== 'OPEN_PORTAL_TAB')) return;
 
     if (type === 'SR_RELAY_PING') {
       postToParent(origin, { type: 'SR_RELAY_PONG', version: RELAY_VERSION, requestId });
@@ -542,29 +577,15 @@ function initRelay() {
     }
 
     try {
+      if (FORBIDDEN_RELAY_TYPES.has(type)) {
+        throw forbiddenMethodError();
+      }
       if (type === 'SR_DR_STATUS') {
         const dataResult = await sendRuntimeMessage({ type: 'DR_STATUS' });
         postSuccess(origin, type, requestId, dataResult);
         return;
       }
-      if (type === 'SR_DR_LEASE_ACQUIRE') {
-        const result = await sendRuntimeMessage({
-          type: 'DR_LEASE_ACQUIRE',
-          ownerId: typeof data.ownerId === 'string' && data.ownerId ? data.ownerId : defaultOwnerId,
-          tabId: Number.isInteger(data.tabId) ? data.tabId : null,
-        });
-        postSuccess(origin, type, requestId, result);
-        return;
-      }
-      if (type === 'SR_DR_LEASE_RELEASE') {
-        const result = await sendRuntimeMessage({
-          type: 'DR_LEASE_RELEASE',
-          ownerId: typeof data.ownerId === 'string' && data.ownerId ? data.ownerId : defaultOwnerId,
-        });
-        postSuccess(origin, type, requestId, result);
-        return;
-      }
-      if (type === 'SR_DR_PLATE_DUPLICATE_COUNT') {
+      if (type === 'SR_DR_PLATE_DUPLICATE_COUNT' || type === 'SR_QUERY_PLATE_DUPLICATE') {
         const result = await sendRuntimeMessage({
           type: 'DR_PLATE_DUPLICATE_COUNT',
           plate: data.plate ?? data.query,
@@ -572,19 +593,30 @@ function initRelay() {
         postSuccess(origin, type, requestId, result);
         return;
       }
+      if (type === 'OPEN_PORTAL_TAB' || type === 'SR_OPEN_PORTAL_TAB' || type === 'SR_DR_OPEN_PORTAL_TAB') {
+        const result = await sendRuntimeMessage({ type: 'DR_OPEN_PORTAL_TAB' });
+        postSuccess(origin, type, requestId, result);
+        return;
+      }
       if (type === 'SR_DR_STORE_RPC') {
+        if (typeof data.method !== 'string' || !RELAY_ALLOWED_STORE_METHODS.has(data.method)) {
+          throw forbiddenMethodError();
+        }
         const params = Array.isArray(data.args) ? data.args : data.params;
         const result = await storeRpc(data.method, params);
         postSuccess(origin, type, requestId, result);
         return;
       }
       if (type === 'SR_DR_BLOB_BEGIN') {
-        const params = data.params && typeof data.params === 'object' ? data.params : {
-          path: data.path,
-          bytes: data.bytes,
-          mimeType: data.mimeType,
-          sha256: data.sha256,
-          createdAtMs: data.createdAtMs,
+        const source = data.params && typeof data.params === 'object' ? data.params : data;
+        const params = {
+          blobId: source.blobId ?? data.blobId,
+          path: source.path ?? data.path,
+          bytes: source.bytes ?? data.bytes,
+          totalBytes: source.totalBytes ?? data.totalBytes,
+          mimeType: source.mimeType ?? data.mimeType,
+          sha256: source.sha256 ?? data.sha256,
+          createdAtMs: source.createdAtMs ?? data.createdAtMs,
         };
         const result = await storeRpc('beginBlobWrite', params);
         postSuccess(origin, type, requestId, result);
@@ -592,47 +624,55 @@ function initRelay() {
       }
       if (type === 'SR_DR_BLOB_CHUNK_WRITE') {
         const blobId = data.blobId;
-        const index = data.index;
-        const bytes = toBytes(data.data ?? data.bytes);
+        const index = data.index ?? data.chunkIndex;
+        const hasRawData = data.data !== undefined || data.bytes !== undefined;
+        const rawValue = data.data !== undefined
+          ? data.data
+          : (data.bytes !== undefined ? data.bytes : data.dataBase64);
+        const bytes = toBytes(rawValue);
+        const dataBase64 = !hasRawData && typeof data.dataBase64 === 'string'
+          ? data.dataBase64
+          : bytesToBase64(bytes);
         const reply = await portRequest({
           op: 'writeChunk',
           blobId,
           index,
-          dataBase64: bytesToBase64(bytes),
+          dataBase64,
         });
         postSuccess(origin, type, requestId, { blobId, index, bytes: bytes.byteLength, ack: reply.ok === true });
         return;
       }
       if (type === 'SR_DR_BLOB_COMMIT') {
-        const result = await storeRpc('commitBlobWrite', {
+        const params = data.params && typeof data.params === 'object' ? data.params : {
           blobId: data.blobId,
           sha256: data.sha256,
-        });
+        };
+        const result = await storeRpc('commitBlobWrite', params);
         postSuccess(origin, type, requestId, result);
         return;
       }
-      if (type === 'SR_DR_BLOB_META') {
-        const result = await storeRpc('getBlobMeta', { blobId: data.blobId });
-        postSuccess(origin, type, requestId, result);
-        return;
-      }
-      if (type === 'SR_DR_BLOB_HAS_BINARY') {
-        const result = await storeRpc('hasBlobBinary', { blobId: data.blobId });
-        postSuccess(origin, type, requestId, result);
-        return;
-      }
-      if (type === 'SR_DR_BLOB_READ_CHUNK') {
-        const reply = await portRequest({
-          op: 'readChunk',
+      if (type === 'SR_DR_BLOB_ABORT') {
+        const params = data.params && typeof data.params === 'object' ? data.params : {
           blobId: data.blobId,
-          index: data.index,
-        });
-        if (!reply.dataBase64) {
-          postSuccess(origin, type, requestId, null);
-          return;
-        }
-        const bytes = base64ToBytes(reply.dataBase64);
-        postSuccess(origin, type, requestId, bytes, [bytes.buffer]);
+        };
+        const result = await storeRpc('abortBlobWrite', params);
+        postSuccess(origin, type, requestId, result);
+        return;
+      }
+      if (type === 'SR_DR_DELETE_QUEUED_SHOT') {
+        const params = data.params && typeof data.params === 'object' ? data.params : {
+          shotId: data.shotId,
+        };
+        const result = await storeRpc('deleteQueuedShot', params);
+        postSuccess(origin, type, requestId, result);
+        return;
+      }
+      if (type === 'SR_DR_REORDER_QUEUED_SHOTS') {
+        const params = data.params && typeof data.params === 'object' ? data.params : {
+          shotIds: data.shotIds,
+        };
+        const result = await storeRpc('reorderQueuedShots', params);
+        postSuccess(origin, type, requestId, result);
         return;
       }
       postError(origin, type, requestId, new Error('UNKNOWN_MESSAGE'));

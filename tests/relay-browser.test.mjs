@@ -65,6 +65,10 @@ function pageHtml(extensionId) {
 </body></html>`;
 }
 
+function portalPlainHtml() {
+  return '<!doctype html><html lang="ko"><head><meta charset="utf-8"><title>portal test</title></head><body><main id="portal-root">portal</main></body></html>';
+}
+
 async function openPage(context, url, extensionId) {
   const page = await context.newPage();
   await page.addInitScript(() => {
@@ -85,7 +89,7 @@ async function openPage(context, url, extensionId) {
   );
   await page.evaluate(extensionIdValue => {
     window.__reqSeq = 0;
-    window.__relayRequest = (message, transfer = []) => new Promise((resolvePromise, rejectPromise) => {
+    window.__relayRequestRaw = (message, transfer = []) => new Promise((resolvePromise, rejectPromise) => {
       const requestId = `req-${++window.__reqSeq}`;
       const frame = document.getElementById('relay').contentWindow;
       const timer = setTimeout(() => {
@@ -98,9 +102,7 @@ async function openPage(context, url, extensionId) {
         if (data.type !== 'SR_RELAY_PONG' && !(typeof data.type === 'string' && data.type.endsWith('_RESULT'))) return;
         clearTimeout(timer);
         window.removeEventListener('message', onMessage);
-        if (data.type === 'SR_RELAY_PONG') resolvePromise(data);
-        else if (data.ok === false) rejectPromise(new Error(data.error || 'RELAY_ERROR'));
-        else resolvePromise(data.data);
+        resolvePromise(data);
       };
       window.addEventListener('message', onMessage);
       try {
@@ -111,30 +113,206 @@ async function openPage(context, url, extensionId) {
         rejectPromise(error);
       }
     });
-    window.__relaySilence = (message, ms = 800) => new Promise(resolvePromise => {
-      const requestId = `silence-${++window.__reqSeq}`;
-      const frame = document.getElementById('relay').contentWindow;
-      let seen = 0;
-      const onMessage = event => {
-        if (event.data && event.data.requestId === requestId) seen += 1;
-      };
-      window.addEventListener('message', onMessage);
-      try {
-        frame?.postMessage({ ...message, requestId }, '*');
-      } catch {
-        // A blocked frame has no usable window; silence is still expected.
+    window.__relayRequest = async (message, transfer = []) => {
+      const data = await window.__relayRequestRaw(message, transfer);
+      if (data.type === 'SR_RELAY_PONG') return data;
+      if (data.ok === false) {
+        const err = new Error(data.error || 'RELAY_ERROR');
+        err.code = data.error || null;
+        err.errorCode = data.errorCode || null;
+        throw err;
       }
-      setTimeout(() => {
-        window.removeEventListener('message', onMessage);
-        resolvePromise(seen);
-      }, ms);
-    });
+      return data.data;
+    };
     window.__relayExtensionId = extensionIdValue;
   }, extensionId);
   return page;
 }
 
-test('relay.html rejects unlisted origins and streams multi-chunk blobs across partitioned sites through the service worker', { timeout: 240000 }, async () => {
+async function assertRelayBlockedOnOrigin(context, url) {
+  const page = await context.newPage();
+  try {
+    await page.addInitScript(() => {
+      window.__relayEvents = [];
+      window.addEventListener('message', event => window.__relayEvents.push({ origin: event.origin, data: event.data }));
+    });
+    await page.goto(url, { waitUntil: 'domcontentloaded' });
+    await page.waitForTimeout(900);
+    const readyCount = await page.evaluate(
+      () => (window.__relayEvents || []).filter(event => event.data?.type === 'SR_RELAY_READY').length,
+    );
+    assert.equal(readyCount, 0, `${url} must never receive SR_RELAY_READY`);
+    const probe = await page.evaluate(async () => {
+      const frame = document.getElementById('relay')?.contentWindow;
+      const ask = (message, requestId) => new Promise(resolvePromise => {
+        let seen = 0;
+        const listener = event => {
+          if (event.data && event.data.requestId === requestId) seen += 1;
+        };
+        window.addEventListener('message', listener);
+        try {
+          frame?.postMessage({ ...message, requestId }, '*');
+        } catch {
+          // Blocked cross-origin frame window throws or drops messages.
+        }
+        setTimeout(() => {
+          window.removeEventListener('message', listener);
+          resolvePromise(seen);
+        }, 600);
+      });
+      return {
+        ping: await ask({ type: 'SR_RELAY_PING' }, 'blocked-ping'),
+        status: await ask({ type: 'SR_DR_STATUS' }, 'blocked-status'),
+      };
+    });
+    assert.deepEqual(probe, { ping: 0, status: 0 }, `${url} must receive zero responses from relay.html`);
+  } finally {
+    await page.close();
+  }
+}
+
+async function openPortalIsolatedWorld(context, url, extensionId) {
+  const page = await context.newPage();
+  const cdp = await context.newCDPSession(page);
+  const extOrigin = `chrome-extension://${extensionId}`;
+  const contexts = new Map();
+
+  cdp.on('Runtime.executionContextCreated', params => {
+    const ctx = params.context;
+    if (ctx && ctx.origin === extOrigin && ctx.auxData?.isDefault === false) {
+      contexts.set(ctx.id, { id: ctx.id, frameId: ctx.auxData?.frameId || null });
+    }
+  });
+  cdp.on('Runtime.executionContextDestroyed', params => {
+    contexts.delete(params.executionContextId);
+  });
+  cdp.on('Runtime.executionContextsCleared', () => {
+    contexts.clear();
+  });
+  await cdp.send('Page.enable');
+  await cdp.send('Runtime.enable');
+  await page.goto(url, { waitUntil: 'domcontentloaded' });
+
+  const tree = await cdp.send('Page.getFrameTree');
+  const mainFrameId = tree?.frameTree?.frame?.id || null;
+  const deadline = Date.now() + 15000;
+  let contextId = null;
+  while (Date.now() < deadline) {
+    const match = [...contexts.values()].find(item => item.frameId === mainFrameId);
+    if (match) {
+      contextId = match.id;
+      break;
+    }
+    await page.waitForTimeout(50);
+  }
+  assert.ok(contextId !== null, `isolated content-script world not found on ${url}`);
+
+  const evalInContent = async (fn, arg = null) => {
+    const expression = `(${fn.toString()})(${JSON.stringify(arg)})`;
+    const res = await cdp.send('Runtime.evaluate', {
+      contextId,
+      expression,
+      returnByValue: true,
+      awaitPromise: true,
+    });
+    if (res.exceptionDetails) {
+      throw new Error(`content eval error: ${JSON.stringify(res.exceptionDetails)}`);
+    }
+    return res.result.value;
+  };
+
+  await evalInContent(() => {
+    window.__portalSend = payload => new Promise((resolvePromise, rejectPromise) => {
+      chrome.runtime.sendMessage(payload, response => {
+        const lastErr = chrome.runtime.lastError;
+        if (lastErr) {
+          rejectPromise(new Error(lastErr.message || 'RUNTIME_ERROR'));
+          return;
+        }
+        if (!response) {
+          rejectPromise(new Error('EMPTY_RESPONSE'));
+          return;
+        }
+        if (response.error) {
+          rejectPromise(new Error(response.error));
+          return;
+        }
+        resolvePromise(response.data);
+      });
+    });
+    window.__portalStoreRpc = (method, params) => window.__portalSend({ type: 'DR_STORE_RPC', method, params });
+    window.__portalPortOp = payload => new Promise((resolvePromise, rejectPromise) => {
+      const port = chrome.runtime.connect({ name: 'sr-dr-blob-stream' });
+      const id = 1;
+      let settled = false;
+      port.onMessage.addListener(msg => {
+        if (!msg || msg.id !== id || settled) return;
+        settled = true;
+        port.disconnect();
+        resolvePromise(msg);
+      });
+      port.onDisconnect.addListener(() => {
+        if (settled) return;
+        settled = true;
+        rejectPromise(new Error('PORT_DISCONNECTED'));
+      });
+      port.postMessage({ id, ...payload });
+    });
+    window.__portalReadBlobAll = async (blobId, expectedTotalBytes) => {
+      const port = chrome.runtime.connect({ name: 'sr-dr-blob-stream' });
+      let seq = 0;
+      const pending = new Map();
+      port.onMessage.addListener(msg => {
+        if (!msg || typeof msg.id !== 'number') return;
+        const entry = pending.get(msg.id);
+        if (!entry) return;
+        pending.delete(msg.id);
+        entry(msg);
+      });
+      const askChunk = index => new Promise((resolvePromise, rejectPromise) => {
+        const id = ++seq;
+        pending.set(id, reply => {
+          if (!reply.ok) rejectPromise(new Error(reply.error || 'READ_FAILED'));
+          else resolvePromise(reply.dataBase64 || null);
+        });
+        port.postMessage({ id, op: 'readChunk', blobId, index });
+      });
+      try {
+        const received = new Uint8Array(expectedTotalBytes);
+        const readSizes = [];
+        let offset = 0;
+        for (let index = 0; ; index += 1) {
+          const b64 = await askChunk(index);
+          if (!b64) break;
+          const binary = atob(b64);
+          const bytes = new Uint8Array(binary.length);
+          for (let pos = 0; pos < binary.length; pos += 1) bytes[pos] = binary.charCodeAt(pos);
+          if (offset + bytes.length <= received.length) received.set(bytes, offset);
+          offset += bytes.length;
+          readSizes.push(bytes.length);
+        }
+        const digest = await crypto.subtle.digest('SHA-256', received.subarray(0, offset));
+        const sha256 = [...new Uint8Array(digest)].map(b => b.toString(16).padStart(2, '0')).join('');
+        return { readSizes, offset, sha256 };
+      } finally {
+        port.disconnect();
+      }
+    };
+    return true;
+  });
+
+  return {
+    page,
+    cdp,
+    evalInContent,
+    async close() {
+      await cdp.detach().catch(() => {});
+      await page.close();
+    },
+  };
+}
+
+test('relay.html isolates studio/local origins, blocks portal relay access, enforces FORBIDDEN_METHOD, and streams 9.5 MiB blobs to HTTPS portal content script', { timeout: 240000 }, async () => {
   const executable = findChromiumExecutable();
   const baseDir = await mkdtemp(join(tmpdir(), 'sr-relay-browser-'));
   const profileDir = join(baseDir, 'profile');
@@ -142,7 +320,7 @@ test('relay.html rejects unlisted origins and streams multi-chunk blobs across p
   let context = null;
   try {
     const extensionDir = await prepareExtension(baseDir);
-    const manifest = JSON.parse(await (await import('node:fs/promises')).readFile(join(extensionDir, 'manifest.json'), 'utf8'));
+    const manifest = JSON.parse(await readFile(join(extensionDir, 'manifest.json'), 'utf8'));
     assert.deepEqual(manifest.permissions, ['storage', 'identity', 'clipboardWrite']);
     context = await chromium.launchPersistentContext(profileDir, {
       executablePath: executable,
@@ -159,46 +337,58 @@ test('relay.html rejects unlisted origins and streams multi-chunk blobs across p
     registered.catch(() => {});
     const worker = context.serviceWorkers()[0] || await registered;
     const extensionId = new URL(worker.url()).host;
-    const html = pageHtml(extensionId);
-    await context.route('https://safemap.worklazy.net/**', route => route.fulfill({ status: 200, contentType: 'text/html; charset=utf-8', body: html }));
-    await context.route('https://safemap-dev.worklazy.net/**', route => route.fulfill({ status: 200, contentType: 'text/html; charset=utf-8', body: html }));
-    await context.route('https://www.safetyreport.go.kr/**', route => route.fulfill({ status: 200, contentType: 'text/html; charset=utf-8', body: html }));
-    await context.route('https://evil.example/**', route => route.fulfill({ status: 200, contentType: 'text/html; charset=utf-8', body: html }));
+    const relayTestHtml = pageHtml(extensionId);
+    const plainPortal = portalPlainHtml();
 
-    // 1. Unlisted origin receives neither SR_RELAY_READY nor any request response.
-    const evil = await context.newPage();
-    await evil.addInitScript(() => {
-      window.__relayEvents = [];
-      window.addEventListener('message', event => window.__relayEvents.push({ origin: event.origin, data: event.data }));
-    });
-    await evil.goto('https://evil.example/', { waitUntil: 'domcontentloaded' });
-    await evil.waitForTimeout(1200);
-    assert.equal(await evil.evaluate(() => (window.__relayEvents || []).filter(event => event.data?.type === 'SR_RELAY_READY').length), 0);
-    const evilResult = await evil.evaluate(async () => {
-      const frame = document.getElementById('relay').contentWindow;
-      const ask = (message, requestId) => new Promise(resolvePromise => {
-        let seen = 0;
-        const listener = event => {
-          if (event.data && event.data.requestId === requestId) seen += 1;
-        };
-        window.addEventListener('message', listener);
-        try {
-          frame?.postMessage({ ...message, requestId }, '*');
-        } catch {}
-        setTimeout(() => {
-          window.removeEventListener('message', listener);
-          resolvePromise(seen);
-        }, 700);
+    await context.route('https://safemap.worklazy.net/**', route => route.fulfill({ status: 200, contentType: 'text/html; charset=utf-8', body: relayTestHtml }));
+    await context.route('https://safemap-dev.worklazy.net/**', route => route.fulfill({ status: 200, contentType: 'text/html; charset=utf-8', body: relayTestHtml }));
+    await context.route('http://localhost:5173/**', route => route.fulfill({ status: 200, contentType: 'text/html; charset=utf-8', body: relayTestHtml }));
+    await context.route('https://evil.example/**', route => route.fulfill({ status: 200, contentType: 'text/html; charset=utf-8', body: relayTestHtml }));
+
+    for (const portalPattern of [
+      'http://www.safetyreport.go.kr/**',
+      'https://www.safetyreport.go.kr/**',
+      'http://safetyreport.go.kr/**',
+      'https://safetyreport.go.kr/**',
+    ]) {
+      await context.route(portalPattern, route => {
+        const reqUrl = route.request().url();
+        const body = reqUrl.includes('embed-relay=1') ? relayTestHtml : plainPortal;
+        return route.fulfill({ status: 200, contentType: 'text/html; charset=utf-8', body });
       });
-      return {
-        ping: await ask({ type: 'SR_RELAY_PING' }, 'evil-ping'),
-        status: await ask({ type: 'SR_DR_STATUS' }, 'evil-status'),
-      };
-    });
-    assert.deepEqual(evilResult, { ping: 0, status: 0 });
-    await evil.close();
+    }
 
-    // 2. Studio writes a 9.5 MiB blob in three 4 MiB chunks and saves an N=2 shared-shot group.
+    // 1. Unlisted origin AND all 4 safetyreport.go.kr origins (http/https x www/bare) cannot access relay.html.
+    for (const blockedUrl of [
+      'https://evil.example/',
+      'http://www.safetyreport.go.kr/report?embed-relay=1',
+      'https://www.safetyreport.go.kr/report?embed-relay=1',
+      'http://safetyreport.go.kr/report?embed-relay=1',
+      'https://safetyreport.go.kr/report?embed-relay=1',
+    ]) {
+      await assertRelayBlockedOnOrigin(context, blockedUrl);
+    }
+
+    // HTTP portal content script cannot use DR_* RPCs either.
+    const httpPortal = await openPortalIsolatedWorld(context, 'http://www.safetyreport.go.kr/report', extensionId);
+    const httpBlocked = await httpPortal.evalInContent(async () => {
+      try {
+        await window.__portalSend({ type: 'DR_STATUS' });
+        return 'UNEXPECTED_OK';
+      } catch (err) {
+        return err.message;
+      }
+    });
+    assert.equal(httpBlocked, 'FORBIDDEN');
+    await httpPortal.close();
+
+    // Localhost studio dev server CAN load and talk to relay.html.
+    const localStudio = await openPage(context, 'http://localhost:5173/studio', extensionId);
+    const localPong = await localStudio.evaluate(() => window.__relayRequest({ type: 'SR_RELAY_PING' }));
+    assert.equal(localPong.type, 'SR_RELAY_PONG');
+    await localStudio.close();
+
+    // 2. Studio (https://safemap.worklazy.net/studio) enforces FORBIDDEN_METHOD on portal/read/lease endpoints.
     const TOTAL_BYTES = 9.5 * 1024 * 1024;
     const studio = await openPage(context, 'https://safemap.worklazy.net/studio', extensionId);
     const ready = await studio.evaluate(() => (window.__relayEvents || []).find(event => event.data?.type === 'SR_RELAY_READY'));
@@ -208,41 +398,117 @@ test('relay.html rejects unlisted origins and streams multi-chunk blobs across p
     assert.equal(pong.type, 'SR_RELAY_PONG');
     assert.equal(pong.version, 1);
 
-    // The runtime listener itself must reject a mismatched origin or a source other than window.parent.
     const relayFrame = studio.frames().find(frame => frame.url() === `chrome-extension://${extensionId}/relay.html`);
-    assert.ok(relayFrame, 'relay iframe frame exists');
+    assert.ok(relayFrame, 'relay iframe frame exists on studio');
     const synthetic = await relayFrame.evaluate(() => {
       const outcome = [];
       const makeEvent = (data, origin, source) => new MessageEvent('message', { data, origin, source });
-      try {
-        window.dispatchEvent(makeEvent(
-          { type: 'SR_DR_LEASE_ACQUIRE', ownerId: 'evil-origin-owner', tabId: 666, requestId: 'synthetic-origin' },
-          'https://evil.example',
-          window.parent,
-        ));
-        outcome.push('origin-dispatched');
-      } catch {
-        outcome.push('origin-construct-failed');
-      }
-      try {
-        window.dispatchEvent(makeEvent(
-          { type: 'SR_DR_LEASE_ACQUIRE', ownerId: 'wrong-source-owner', tabId: 667, requestId: 'synthetic-source' },
-          'https://safemap.worklazy.net',
-          window,
-        ));
-        outcome.push('source-dispatched');
-      } catch {
-        outcome.push('source-construct-failed');
-      }
+      window.dispatchEvent(makeEvent(
+        { type: 'SR_DR_STATUS', requestId: 'synthetic-origin' },
+        'https://www.safetyreport.go.kr',
+        window.parent,
+      ));
+      outcome.push('origin-dispatched');
+      window.dispatchEvent(makeEvent(
+        { type: 'SR_DR_STATUS', requestId: 'synthetic-source' },
+        'https://safemap.worklazy.net',
+        window,
+      ));
+      outcome.push('source-dispatched');
       return outcome;
     });
     assert.deepEqual(synthetic, ['origin-dispatched', 'source-dispatched']);
-    await studio.waitForTimeout(250);
-    const afterSynthetic = await studio.evaluate(() => window.__relayRequest({ type: 'SR_DR_STATUS' }));
-    assert.equal(afterSynthetic.leaseActive, false, 'synthetic disallowed messages must not acquire the lease');
+
+    const forbiddenOutcomes = await studio.evaluate(async () => {
+      const checks = [
+        { label: 'listShots', msg: { type: 'SR_DR_STORE_RPC', method: 'listShots', params: {} } },
+        { label: 'getShot', msg: { type: 'SR_DR_STORE_RPC', method: 'getShot', params: { shotId: 'x' } } },
+        { label: 'readBlobChunk', msg: { type: 'SR_DR_STORE_RPC', method: 'readBlobChunk', params: { blobId: 'b', index: 0 } } },
+        { label: 'updateShotState', msg: { type: 'SR_DR_STORE_RPC', method: 'updateShotState', params: { shotId: 'x', state: 'submitted' } } },
+        { label: 'setMeta', msg: { type: 'SR_DR_STORE_RPC', method: 'setMeta', params: { key: 'k', value: 1 } } },
+        { label: 'runStartupCleanup', msg: { type: 'SR_DR_STORE_RPC', method: 'runStartupCleanup', params: {} } },
+        { label: 'SR_DR_LEASE_ACQUIRE', msg: { type: 'SR_DR_LEASE_ACQUIRE', ownerId: 'studio-owner', tabId: 1 } },
+        { label: 'SR_DR_LEASE_RELEASE', msg: { type: 'SR_DR_LEASE_RELEASE', ownerId: 'studio-owner' } },
+        { label: 'SR_DR_BLOB_READ_CHUNK', msg: { type: 'SR_DR_BLOB_READ_CHUNK', blobId: 'b', index: 0 } },
+        { label: 'SR_DR_BLOB_META', msg: { type: 'SR_DR_BLOB_META', blobId: 'b' } },
+        { label: 'SR_DR_BLOB_HAS_BINARY', msg: { type: 'SR_DR_BLOB_HAS_BINARY', blobId: 'b' } },
+      ];
+      const results = [];
+      for (const item of checks) {
+        const raw = await window.__relayRequestRaw(item.msg);
+        results.push({ label: item.label, ok: raw.ok, error: raw.error, errorCode: raw.errorCode });
+      }
+      return results;
+    });
+    for (const item of forbiddenOutcomes) {
+      assert.deepEqual(
+        { ok: item.ok, error: item.error, errorCode: item.errorCode },
+        { ok: false, error: 'FORBIDDEN_METHOD', errorCode: 'FORBIDDEN_METHOD' },
+        item.label,
+      );
+    }
+
+    // Studio duplicate plate query, abortBlobWrite, OPEN_PORTAL_TAB, 9.5 MiB chunk write, saveShotGroup, reorderQueuedShots, deleteQueuedShot.
+    const dupResult = await studio.evaluate(() => window.__relayRequest({
+      type: 'SR_QUERY_PLATE_DUPLICATE',
+      plate: '12가3456',
+    }));
+    assert.deepEqual(dupResult, { signedIn: false, count: 0, activeCount: 0, total: 0, recent7dCount: null });
+
+    const newTabPromise = context.waitForEvent('page');
+    const openTabRes = await studio.evaluate(() => window.__relayRequest({
+      type: 'OPEN_PORTAL_TAB',
+      url: 'https://evil.example/ignored',
+    }));
+    const openedPortalTab = await newTabPromise;
+    await openedPortalTab.waitForLoadState('domcontentloaded');
+    assert.equal(openTabRes.opened, true);
+    assert.equal(openTabRes.reused, false);
+    assert.equal(Number.isInteger(openTabRes.tabId), true);
+    assert.equal(openTabRes.url, 'https://www.safetyreport.go.kr/#safereport/safereport3');
+    assert.equal(openedPortalTab.url(), 'https://www.safetyreport.go.kr/#safereport/safereport3');
+    await openedPortalTab.close();
 
     const studioResult = await studio.evaluate(async totalBytes => {
       const CHUNK = 4 * 1024 * 1024;
+      // Verify SR_DR_BLOB_ABORT with dataBase64 chunk write.
+      const abortMeta = await window.__relayRequest({
+        type: 'SR_DR_BLOB_BEGIN',
+        path: 'shots/abort-me.mp4',
+        totalBytes: 4,
+        mimeType: 'video/mp4',
+      });
+      await window.__relayRequest({
+        type: 'SR_DR_BLOB_CHUNK_WRITE',
+        blobId: abortMeta.blobId,
+        index: 0,
+        dataBase64: btoa('abcd'),
+      });
+      const aborted = await window.__relayRequest({
+        type: 'SR_DR_BLOB_ABORT',
+        blobId: abortMeta.blobId,
+      });
+
+      // Small solo blob for deleteQueuedShot verification.
+      const tempBytes = new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]);
+      const tempMeta = await window.__relayRequest({
+        type: 'SR_DR_BLOB_BEGIN',
+        path: 'shots/temp-del.mp4',
+        totalBytes: tempBytes.length,
+        mimeType: 'video/mp4',
+      });
+      await window.__relayRequest({
+        type: 'SR_DR_BLOB_CHUNK_WRITE',
+        blobId: tempMeta.blobId,
+        index: 0,
+        data: Array.from(tempBytes),
+      });
+      await window.__relayRequest({
+        type: 'SR_DR_BLOB_COMMIT',
+        blobId: tempMeta.blobId,
+      });
+
+      // Main 9.5 MiB blob across 3 chunks.
       const data = new Uint8Array(totalBytes);
       let state = 123456789;
       for (let index = 0; index < data.length; index += 1) {
@@ -255,7 +521,7 @@ test('relay.html rejects unlisted origins and streams multi-chunk blobs across p
       const meta = await window.__relayRequest({
         type: 'SR_DR_BLOB_BEGIN',
         path: 'shots/big.mp4',
-        bytes: data.length,
+        totalBytes: data.length,
         mimeType: 'video/mp4',
         sha256,
         createdAtMs: Date.now(),
@@ -281,7 +547,7 @@ test('relay.html rejects unlisted origins and streams multi-chunk blobs across p
         method: 'saveShotGroup',
         params: {
           groupId: 'browser-group-1',
-          groupSize: 2,
+          groupSize: 3,
           shots: [
             {
               shotId: 'browser-shot-1',
@@ -307,97 +573,129 @@ test('relay.html rejects unlisted origins and streams multi-chunk blobs across p
                 bytes: totalBytes, lastModifiedMs: 1_700_000_000_000,
               }],
             },
+            {
+              shotId: 'browser-shot-del',
+              order: 3,
+              deadlineWallMs: 30_000,
+              plate: '56다7890',
+              title: '삭제될 대기 신고',
+              body: '삭제 본문',
+              attachments: [{
+                blobId: tempMeta.blobId, role: 'video', name: 'temp.mp4', mimeType: 'video/mp4',
+                bytes: tempBytes.length, lastModifiedMs: 1_700_000_000_000,
+              }],
+            },
           ],
         },
       });
+      const reordered = await window.__relayRequest({
+        type: 'SR_DR_REORDER_QUEUED_SHOTS',
+        shotIds: ['browser-shot-2', 'browser-shot-1'],
+      });
+      const deletedQueued = await window.__relayRequest({
+        type: 'SR_DR_DELETE_QUEUED_SHOT',
+        shotId: 'browser-shot-del',
+      });
       return {
+        aborted,
+        abortBlobId: abortMeta.blobId,
+        deletedBlobId: tempMeta.blobId,
         sha256,
         blobId: meta.blobId,
         chunkSizes,
         committed,
         shots: shots.map(shot => ({ shotId: shot.shotId, state: shot.state, plate: shot.plate })),
+        reordered: reordered.map(shot => ({ shotId: shot.shotId, order: shot.order })),
+        deletedQueued: { shotId: deletedQueued.shotId, state: deletedQueued.state, refsReleased: deletedQueued.refsReleased },
       };
     }, TOTAL_BYTES);
 
+    assert.deepEqual(studioResult.aborted, { blobId: studioResult.abortBlobId, aborted: true });
     assert.deepEqual(studioResult.chunkSizes, [4 * 1024 * 1024, 4 * 1024 * 1024, 1.5 * 1024 * 1024]);
     assert.equal(studioResult.committed.state, 'ready');
+    assert.equal(studioResult.committed.totalBytes, TOTAL_BYTES);
     assert.equal(studioResult.committed.refCount, 0);
     assert.equal(studioResult.committed.sha256, studioResult.sha256);
-    assert.deepEqual(studioResult.shots.map(shot => shot.shotId), ['browser-shot-1', 'browser-shot-2']);
+    assert.deepEqual(studioResult.reordered, [
+      { shotId: 'browser-shot-2', order: 1 },
+      { shotId: 'browser-shot-1', order: 2 },
+      { shotId: 'browser-shot-del', order: 3 },
+    ]);
+    assert.deepEqual(studioResult.deletedQueued, {
+      shotId: 'browser-shot-del',
+      state: 'deleted',
+      refsReleased: true,
+    });
 
-    // 3. A different top-level site reads the same metadata and binary through its own relay frame.
-    const portal = await openPage(context, 'https://www.safetyreport.go.kr/report', extensionId);
-    const portalResult = await portal.evaluate(async ({ blobId, totalBytes }) => {
-      const shots = await window.__relayRequest({
-        type: 'SR_DR_STORE_RPC',
-        method: 'listShots',
-        params: { sort: 'deadline' },
+    // 3. HTTPS portal reads metadata and 9.5 MiB chunks directly from its isolated-world content script (zero relay.html).
+    const portal = await openPortalIsolatedWorld(context, 'https://www.safetyreport.go.kr/report', extensionId);
+    assert.equal(
+      portal.page.frames().filter(frame => frame.url().includes('relay.html')).length,
+      0,
+      'portal page must have zero relay.html iframes',
+    );
+    const portalResult = await portal.evalInContent(async ({ blobId, deletedBlobId, abortBlobId, totalBytes }) => {
+      const shotsByOrder = await window.__portalStoreRpc('listShots', { sort: 'order' });
+      const meta = await window.__portalStoreRpc('getBlobMeta', { blobId });
+      const hasBinary = await window.__portalStoreRpc('hasBlobBinary', { blobId });
+      const deletedMeta = await window.__portalStoreRpc('getBlobMeta', { blobId: deletedBlobId });
+      const deletedHasBinary = await window.__portalStoreRpc('hasBlobBinary', { blobId: deletedBlobId });
+      const abortedHasBinary = await window.__portalStoreRpc('hasBlobBinary', { blobId: abortBlobId });
+      const forbiddenWrite = await window.__portalPortOp({
+        op: 'writeChunk',
+        blobId,
+        index: 0,
+        dataBase64: btoa('nope'),
       });
-      const meta = await window.__relayRequest({
-        type: 'SR_DR_STORE_RPC',
-        method: 'getBlobMeta',
-        params: { blobId },
-      });
-      const hasBinary = await window.__relayRequest({
-        type: 'SR_DR_STORE_RPC',
-        method: 'hasBlobBinary',
-        params: { blobId },
-      });
-      const received = new Uint8Array(totalBytes);
-      let offset = 0;
-      const readSizes = [];
-      for (let index = 0; offset < totalBytes; index += 1) {
-        const chunk = await window.__relayRequest({ type: 'SR_DR_BLOB_READ_CHUNK', blobId, index });
-        if (!chunk) break;
-        const bytes = chunk instanceof Uint8Array ? chunk : new Uint8Array(chunk);
-        received.set(bytes, offset);
-        offset += bytes.length;
-        readSizes.push(bytes.length);
-      }
-      const digest = await crypto.subtle.digest('SHA-256', received.subarray(0, offset));
-      const sha256 = [...new Uint8Array(digest)].map(byte => byte.toString(16).padStart(2, '0')).join('');
+      const streamed = await window.__portalReadBlobAll(blobId, totalBytes);
       return {
-        shotOrder: shots.map(shot => shot.shotId),
-        plateOrder: shots.map(shot => shot.plate),
+        shotOrder: shotsByOrder.map(shot => shot.shotId),
+        plateOrder: shotsByOrder.map(shot => shot.plate),
         meta,
         hasBinary,
-        readSizes,
-        offset,
-        sha256,
+        deletedMeta,
+        deletedHasBinary,
+        abortedHasBinary,
+        forbiddenWrite,
+        ...streamed,
       };
-    }, { blobId: studioResult.blobId, totalBytes: TOTAL_BYTES });
+    }, {
+      blobId: studioResult.blobId,
+      deletedBlobId: studioResult.deletedBlobId,
+      abortBlobId: studioResult.abortBlobId,
+      totalBytes: TOTAL_BYTES,
+    });
 
     assert.deepEqual(portalResult.shotOrder, ['browser-shot-2', 'browser-shot-1']);
     assert.deepEqual(portalResult.plateOrder, ['34나5678', '12가3456']);
     assert.equal(portalResult.meta.refCount, 2);
     assert.equal(portalResult.meta.bytes, TOTAL_BYTES);
+    assert.equal(portalResult.meta.totalBytes, TOTAL_BYTES);
     assert.equal(portalResult.meta.sha256, studioResult.sha256);
     assert.equal(portalResult.hasBinary, true);
+    assert.equal(portalResult.deletedMeta, null);
+    assert.equal(portalResult.deletedHasBinary, false);
+    assert.equal(portalResult.abortedHasBinary, false);
+    assert.deepEqual(portalResult.forbiddenWrite, { id: 1, ok: false, error: 'FORBIDDEN_METHOD' });
     assert.deepEqual(portalResult.readSizes, [4 * 1024 * 1024, 4 * 1024 * 1024, 1.5 * 1024 * 1024]);
     assert.equal(portalResult.offset, TOTAL_BYTES);
     assert.equal(portalResult.sha256, studioResult.sha256, 'the cross-site read must match the original SHA-256 byte for byte');
 
-    // 4. N=2 submits: the first release keeps the shared binary, the last deletes it after commit.
-    const afterFirstSubmit = await portal.evaluate(async blobId => {
-      const shot = await window.__relayRequest({
-        type: 'SR_DR_STORE_RPC',
-        method: 'updateShotState',
-        params: { shotId: 'browser-shot-1', state: 'submitted', sttemntNo: 'ST-0001' },
+    // 4. N=2 submits: first release keeps shared binary (and blocks studio overwrite), second release deletes binary.
+    const afterFirstSubmit = await portal.evalInContent(async blobId => {
+      const shot = await window.__portalStoreRpc('updateShotState', {
+        shotId: 'browser-shot-1',
+        state: 'submitted',
+        sttemntNo: 'ST-0001',
       });
-      const meta = await window.__relayRequest({
-        type: 'SR_DR_STORE_RPC',
-        method: 'getBlobMeta',
-        params: { blobId },
-      });
-      const hasBinary = await window.__relayRequest({
-        type: 'SR_DR_STORE_RPC',
-        method: 'hasBlobBinary',
-        params: { blobId },
-      });
-      const chunk = await window.__relayRequest({ type: 'SR_DR_BLOB_READ_CHUNK', blobId, index: 0 });
-      const bytes = chunk instanceof Uint8Array ? chunk : new Uint8Array(chunk || []);
+      const meta = await window.__portalStoreRpc('getBlobMeta', { blobId });
+      const hasBinary = await window.__portalStoreRpc('hasBlobBinary', { blobId });
+      const firstChunkReply = await window.__portalPortOp({ op: 'readChunk', blobId, index: 0 });
+      const binary = atob(firstChunkReply.dataBase64);
+      const bytes = new Uint8Array(binary.length);
+      for (let pos = 0; pos < binary.length; pos += 1) bytes[pos] = binary.charCodeAt(pos);
       const digest = await crypto.subtle.digest('SHA-256', bytes);
-      const chunkSha = [...new Uint8Array(digest)].map(byte => byte.toString(16).padStart(2, '0')).join('');
+      const chunkSha = [...new Uint8Array(digest)].map(b => b.toString(16).padStart(2, '0')).join('');
       return { shot, meta, hasBinary, chunkLength: bytes.length, chunkSha };
     }, studioResult.blobId);
     assert.equal(afterFirstSubmit.shot.state, 'submitted');
@@ -407,65 +705,90 @@ test('relay.html rejects unlisted origins and streams multi-chunk blobs across p
     assert.equal(afterFirstSubmit.hasBinary, true);
     assert.equal(afterFirstSubmit.chunkLength, 4 * 1024 * 1024);
     const firstChunkDigest = createHash('sha256').update(
-      // Recomputed in Node from the same deterministic generator below.
       deterministicBytes(4 * 1024 * 1024),
     ).digest('hex');
     assert.equal(afterFirstSubmit.chunkSha, firstChunkDigest);
 
-    const afterSecondSubmit = await portal.evaluate(async blobId => {
-      const shot = await window.__relayRequest({
-        type: 'SR_DR_STORE_RPC',
-        method: 'updateShotState',
-        params: { shotId: 'browser-shot-2', state: 'submitted', sttemntNo: 'ST-0002' },
+    // Studio attempting to overwrite submitted browser-shot-1 via saveShotGroup must leave it submitted with ST-0001.
+    const overwriteAttempt = await studio.evaluate(({ blobId, totalBytes }) => window.__relayRequest({
+      type: 'SR_DR_STORE_RPC',
+      method: 'saveShotGroup',
+      params: [{
+        shotId: 'browser-shot-1',
+        order: 99,
+        plate: '99하9999',
+        title: '덮어쓰기 시도',
+        body: '덮어쓰기 본문',
+        attachments: [{ blobId, role: 'video', name: 'big-1.mp4', mimeType: 'video/mp4', bytes: totalBytes }],
+      }],
+    }), { blobId: studioResult.blobId, totalBytes: TOTAL_BYTES });
+    assert.equal(overwriteAttempt[0].state, 'submitted');
+    assert.equal(overwriteAttempt[0].sttemntNo, 'ST-0001');
+    assert.equal(overwriteAttempt[0].plate, '12가3456');
+
+    const afterSecondSubmit = await portal.evalInContent(async blobId => {
+      const shot = await window.__portalStoreRpc('updateShotState', {
+        shotId: 'browser-shot-2',
+        state: 'submitted',
+        sttemntNo: 'ST-0002',
       });
-      const meta = await window.__relayRequest({
-        type: 'SR_DR_STORE_RPC',
-        method: 'getBlobMeta',
-        params: { blobId },
-      });
-      const hasBinary = await window.__relayRequest({
-        type: 'SR_DR_STORE_RPC',
-        method: 'hasBlobBinary',
-        params: { blobId },
-      });
-      const chunk = await window.__relayRequest({ type: 'SR_DR_BLOB_READ_CHUNK', blobId, index: 0 });
-      return { shot, meta, hasBinary, chunk };
+      const meta = await window.__portalStoreRpc('getBlobMeta', { blobId });
+      const hasBinary = await window.__portalStoreRpc('hasBlobBinary', { blobId });
+      const chunkReply = await window.__portalPortOp({ op: 'readChunk', blobId, index: 0 });
+      return { shot, meta, hasBinary, chunkData: chunkReply.dataBase64 };
     }, studioResult.blobId);
     assert.equal(afterSecondSubmit.shot.state, 'submitted');
     assert.equal(afterSecondSubmit.meta, null);
     assert.equal(afterSecondSubmit.hasBinary, false);
-    assert.equal(afterSecondSubmit.chunk, null);
+    assert.equal(afterSecondSubmit.chunkData, null);
 
-    // 5. Lease exclusion between two portal relays and release/reacquire.
-    const portal2 = await openPage(context, 'https://www.safetyreport.go.kr/report?tab=2', extensionId);
-    const leaseFlow = await portal.evaluate(async () => {
-      const first = await window.__relayRequest({ type: 'SR_DR_LEASE_ACQUIRE', ownerId: 'owner-a', tabId: 101 });
-      return { first };
+    // 5. Lease exclusion, sender.tab.id derivation, DR_LEASE_VERIFY and relay DR_STATUS privacy across two HTTPS portal tabs.
+    const portal2 = await openPortalIsolatedWorld(context, 'https://www.safetyreport.go.kr/report?tab=2', extensionId);
+    const firstLease = await portal.evalInContent(async () => {
+      const acq = await window.__portalSend({ type: 'DR_LEASE_ACQUIRE', ownerId: 'owner-a', tabId: 99999 });
+      const ver = await window.__portalSend({ type: 'DR_LEASE_VERIFY', ownerId: 'owner-a', fencingToken: acq.lease.fencingToken });
+      return { acq, ver };
     });
-    assert.equal(leaseFlow.first.acquired, true);
-    assert.equal(leaseFlow.first.lease.ownerId, 'owner-a');
-    const conflict = await portal2.evaluate(() => window.__relayRequest({ type: 'SR_DR_LEASE_ACQUIRE', ownerId: 'owner-b', tabId: 202 }));
+    assert.equal(firstLease.acq.acquired, true);
+    assert.equal(firstLease.acq.lease.ownerId, 'owner-a');
+    assert.notEqual(firstLease.acq.lease.tabId, 99999, 'spoofed tabId in message must be ignored');
+    assert.equal(Number.isInteger(firstLease.acq.lease.tabId), true);
+    assert.equal(firstLease.ver.valid, true);
+
+    // Studio SR_DR_STATUS sees leaseActive=true without any lease/ownerId/fencingToken/tabId/userId.
+    const studioStatusDuringLease = await studio.evaluate(() => window.__relayRequest({ type: 'SR_DR_STATUS' }));
+    assert.equal(studioStatusDuringLease.leaseActive, true);
+    assert.deepEqual(Object.keys(studioStatusDuringLease).sort(), ['connected', 'leaseActive', 'nowMs', 'signedIn', 'version']);
+
+    const conflict = await portal2.evalInContent(() => window.__portalSend({ type: 'DR_LEASE_ACQUIRE', ownerId: 'owner-b', tabId: 88888 }));
     assert.equal(conflict.acquired, false);
     assert.equal(conflict.reason, 'LEASE_HELD');
     assert.equal(conflict.lease.ownerId, 'owner-a');
-    const wrongRelease = await portal2.evaluate(() => window.__relayRequest({ type: 'SR_DR_LEASE_RELEASE', ownerId: 'owner-b' }));
+
+    const wrongRelease = await portal2.evalInContent(() => window.__portalSend({ type: 'DR_LEASE_RELEASE', ownerId: 'owner-b' }));
     assert.equal(wrongRelease.released, false);
     assert.equal(wrongRelease.reason, 'NOT_LEASE_OWNER');
-    const released = await portal.evaluate(() => window.__relayRequest({ type: 'SR_DR_LEASE_RELEASE', ownerId: 'owner-a' }));
+
+    const released = await portal.evalInContent(() => window.__portalSend({ type: 'DR_LEASE_RELEASE', ownerId: 'owner-a' }));
     assert.equal(released.released, true);
-    const reacquired = await portal2.evaluate(() => window.__relayRequest({ type: 'SR_DR_LEASE_ACQUIRE', ownerId: 'owner-b', tabId: 202 }));
+
+    const reacquired = await portal2.evalInContent(() => window.__portalSend({ type: 'DR_LEASE_ACQUIRE', ownerId: 'owner-b' }));
     assert.equal(reacquired.acquired, true);
     assert.equal(reacquired.lease.ownerId, 'owner-b');
-    assert.equal(reacquired.lease.fencingToken, leaseFlow.first.lease.fencingToken + 1);
-    const leaseStatus = await portal.evaluate(() => window.__relayRequest({ type: 'SR_DR_STATUS' }));
+    assert.equal(reacquired.lease.fencingToken, firstLease.acq.lease.fencingToken + 1);
+    assert.notEqual(reacquired.lease.tabId, firstLease.acq.lease.tabId);
+
+    const leaseStatus = await portal.evalInContent(() => window.__portalSend({ type: 'DR_STATUS' }));
     assert.equal(leaseStatus.leaseActive, true);
     assert.equal(leaseStatus.lease.ownerId, 'owner-b');
+    assert.match(leaseStatus.bootSessionId, /^sw-/);
+    assert.equal(Number.isInteger(leaseStatus.monoNowMs), true);
     assert.equal(Object.hasOwn(leaseStatus, 'userId'), false);
 
-    // Confirm the relay stayed alive and storage remains consistent from either origin.
-    const portalStatus = await portal2.evaluate(() => window.__relayRequest({ type: 'SR_DR_STORE_RPC', method: 'getStatusSummary', params: {} }));
-    assert.equal(portalStatus.shotsByState.submitted, 2);
-    assert.equal(portalStatus.totalBlobs, 0);
+    const portalSummary = await portal2.evalInContent(() => window.__portalStoreRpc('getStatusSummary', {}));
+    assert.equal(portalSummary.shotsByState.submitted, 2);
+    assert.equal(portalSummary.shotsByState.deleted, 1);
+    assert.equal(portalSummary.totalBlobs, 0);
 
     await portal2.close();
     await portal.close();
@@ -492,18 +815,44 @@ test('relay.html lazily mounts infer.html for studio and bridges real ONNX frame
       'http://safetyreport.go.kr/*',
       'https://safetyreport.go.kr/*',
     ];
+    const RELAY_MATCHES = [
+      'https://safemap.worklazy.net/*',
+      'https://safemap-dev.worklazy.net/*',
+      'http://localhost:*/*',
+      'http://127.0.0.1:*/*',
+    ];
     assert.deepEqual(sourceManifest.permissions, ['storage', 'identity', 'clipboardWrite']);
     assert.deepEqual(builtManifest.permissions, ['storage', 'identity', 'clipboardWrite']);
+    assert.equal(sourceManifest.host_permissions, undefined);
+    assert.deepEqual(sourceManifest.content_scripts, [
+      {
+        matches: PORTAL_MATCHES,
+        js: ['shared-ui.js', 'autofill-ui.js', 'content.js'],
+        css: ['content.css'],
+        run_at: 'document_idle',
+        all_frames: false,
+      },
+      {
+        matches: PORTAL_MATCHES,
+        js: ['page-bridge.js'],
+        run_at: 'document_idle',
+        world: 'MAIN',
+        all_frames: false,
+      },
+    ]);
+    assert.deepEqual(sourceManifest.web_accessible_resources[0], {
+      resources: ['ui-tokens.css', 'ui-components.css'],
+      matches: PORTAL_MATCHES,
+    });
     const inferWar = sourceManifest.web_accessible_resources[1];
     assert.deepEqual(inferWar.resources.includes('infer.html'), true);
     assert.deepEqual(inferWar.matches, PORTAL_MATCHES);
     assert.equal(inferWar.use_dynamic_url, true);
+    assert.deepEqual(sourceManifest.web_accessible_resources[2], {
+      resources: ['relay.html', 'relay.js'],
+      matches: RELAY_MATCHES,
+    });
     assert.deepEqual(builtManifest.web_accessible_resources, sourceManifest.web_accessible_resources);
-    assert.equal(
-      execFileSync('git', ['diff', '--', 'manifest.json'], { cwd: root, encoding: 'utf8' }),
-      '',
-      'manifest.json must remain unchanged (0 lines modified)',
-    );
 
     context = await chromium.launchPersistentContext(profileDir, {
       executablePath: executable,

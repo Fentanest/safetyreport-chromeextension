@@ -182,7 +182,7 @@
   document.getElementById('settings').addEventListener('click',()=>chrome.runtime.openOptionsPage());
   document.getElementById('openStudio').addEventListener('click',()=>{
     if(chrome.tabs?.create){chrome.tabs.create({url:STUDIO_URL});return;}
-    send({type:'OPEN_STUDIO'}).catch(()=>{});
+    send({type:'OPEN_STUDIO'}).catch(()=>{account.textContent='편집 화면을 열지 못했습니다';});
   });
   load();
 })();

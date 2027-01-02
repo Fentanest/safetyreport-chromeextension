@@ -2,6 +2,12 @@ export const DB_NAME = 'sr-direct-report';
 export const DB_VERSION = 1;
 export const CHUNK_SIZE_BYTES = 4 * 1024 * 1024;
 export const WRITING_ORPHAN_TTL_MS = 60 * 60 * 1000;
+export const MAX_VIDEO_BYTES = 129_000_000;
+export const MAX_IMAGE_BYTES = 28_000_000;
+export const MAX_SHOT_TOTAL_BYTES = 178_000_000;
+export const MAX_STORE_TOTAL_BYTES = 180_000_000;
+export const ALLOWED_MEDIA_MIMES = Object.freeze(new Set(['video/mp4', 'image/png', 'image/jpeg']));
+export const STORAGE_BACKENDS = Object.freeze(['opfs', 'idb', 'memory']);
 export const SHOT_STATES = Object.freeze([
   'queued',
   'submitting',
@@ -32,11 +38,19 @@ export function validateBlobMeta(blob) {
   if (!isNonEmptyString(blob.blobId)) throw new Error('INVALID_BLOB');
   if (typeof blob.path !== 'string') throw new Error('INVALID_BLOB');
   if (!isNonNegativeInteger(blob.bytes)) throw new Error('INVALID_BLOB');
+  if (blob.totalBytes !== undefined && (!isNonNegativeInteger(blob.totalBytes) || blob.totalBytes !== blob.bytes)) {
+    throw new Error('INVALID_BLOB');
+  }
   if (!isNonNegativeInteger(blob.refCount)) throw new Error('INVALID_BLOB');
   if (!isValidBlobState(blob.state)) throw new Error('INVALID_BLOB');
   if (typeof blob.mimeType !== 'string') throw new Error('INVALID_BLOB');
   if (!(blob.sha256 === null || typeof blob.sha256 === 'string')) throw new Error('INVALID_BLOB');
   if (!isFiniteNumber(blob.createdAtMs)) throw new Error('INVALID_BLOB');
+  if (blob.storageBackend !== undefined && blob.storageBackend !== null) {
+    if (typeof blob.storageBackend !== 'string' || !STORAGE_BACKENDS.includes(blob.storageBackend)) {
+      throw new Error('INVALID_BLOB');
+    }
+  }
   return blob;
 }
 

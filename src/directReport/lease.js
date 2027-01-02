@@ -16,6 +16,7 @@ function normalizeAcquireRequest(request, maybeTabId, maybeNowMs, maybeTtlMs) {
     return {
       ownerId: request,
       tabId: maybeTabId ?? null,
+      expectedFencingToken: undefined,
       nowMs: Number.isFinite(maybeNowMs) ? maybeNowMs : Date.now(),
       ttlMs: Number.isFinite(maybeTtlMs) ? maybeTtlMs : DEFAULT_LEASE_TTL_MS,
     };
@@ -26,6 +27,7 @@ function normalizeAcquireRequest(request, maybeTabId, maybeNowMs, maybeTtlMs) {
   return {
     ownerId: value.ownerId,
     tabId: Number.isInteger(value.tabId) ? value.tabId : null,
+    expectedFencingToken: value.expectedFencingToken,
     nowMs,
     ttlMs,
   };
@@ -38,10 +40,22 @@ export function isLeaseActive(lease, nowMs = Date.now()) {
 }
 
 export function acquireLeaseInState(state, request, maybeTabId, maybeNowMs, maybeTtlMs) {
-  const { ownerId, tabId, nowMs, ttlMs } = normalizeAcquireRequest(request, maybeTabId, maybeNowMs, maybeTtlMs);
+  const { ownerId, tabId, expectedFencingToken, nowMs, ttlMs } = normalizeAcquireRequest(
+    request,
+    maybeTabId,
+    maybeNowMs,
+    maybeTtlMs,
+  );
   if (typeof ownerId !== 'string' || !ownerId) throw new Error('INVALID_ARGUMENT');
+  const hasExpectedToken = expectedFencingToken !== undefined && expectedFencingToken !== null;
+  if (hasExpectedToken && !Number.isInteger(expectedFencingToken)) {
+    throw new Error('INVALID_ARGUMENT');
+  }
   const current = extractLease(state);
   const active = isLeaseActive(current, nowMs);
+  if (hasExpectedToken && (!active || current.fencingToken !== expectedFencingToken)) {
+    return { acquired: false, reason: 'FENCING_TOKEN_MISMATCH', lease: current ? { ...current } : null };
+  }
   if (active && current.ownerId !== ownerId) {
     return { acquired: false, reason: 'LEASE_HELD', lease: { ...current } };
   }
@@ -56,6 +70,25 @@ export function acquireLeaseInState(state, request, maybeTabId, maybeNowMs, mayb
   };
   validateLease(lease);
   return { acquired: true, lease };
+}
+
+export function verifyLeaseOwnership(state, { ownerId: expectedOwnerId, fencingToken: expectedFencingToken, nowMs = Date.now() } = {}) {
+  const effectiveNowMs = Number.isFinite(nowMs) ? nowMs : Date.now();
+  const current = extractLease(state);
+  if (!current || typeof current.ownerId !== 'string' || !current.ownerId) {
+    return { valid: false, reason: 'NO_LEASE', lease: null };
+  }
+  const snapshot = { ...current };
+  if (!Number.isFinite(current.expiresAtMs) || current.expiresAtMs <= effectiveNowMs) {
+    return { valid: false, reason: 'LEASE_EXPIRED', lease: snapshot };
+  }
+  if (typeof expectedOwnerId !== 'string' || !expectedOwnerId || current.ownerId !== expectedOwnerId) {
+    return { valid: false, reason: 'LEASE_OWNER_MISMATCH', lease: snapshot };
+  }
+  if (!Number.isInteger(expectedFencingToken) || !Number.isInteger(current.fencingToken) || current.fencingToken !== expectedFencingToken) {
+    return { valid: false, reason: 'FENCING_TOKEN_MISMATCH', lease: snapshot };
+  }
+  return { valid: true, reason: null, lease: snapshot };
 }
 
 function normalizeReleaseRequest(request, maybeNowMs) {

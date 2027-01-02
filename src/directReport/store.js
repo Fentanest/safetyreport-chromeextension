@@ -1,7 +1,12 @@
 import {
+  ALLOWED_MEDIA_MIMES,
   CHUNK_SIZE_BYTES,
   DB_NAME,
   DB_VERSION,
+  MAX_IMAGE_BYTES,
+  MAX_SHOT_TOTAL_BYTES,
+  MAX_STORE_TOTAL_BYTES,
+  MAX_VIDEO_BYTES,
   SHOT_STATES,
   sortShots,
   upgradeDirectReportDb,
@@ -203,7 +208,15 @@ export function createIndexedDbDriver(indexedDB, options = {}) {
       const idbMode = mode === 'readwrite' ? 'readwrite' : 'readonly';
       return new Promise((resolve, reject) => {
         let settled = false;
+        let taskDone = false;
+        let txDone = false;
         let result;
+        const maybeResolve = () => {
+          if (!settled && taskDone && txDone) {
+            settled = true;
+            resolve(result);
+          }
+        };
         const finishError = error => {
           if (settled) return;
           settled = true;
@@ -217,9 +230,8 @@ export function createIndexedDbDriver(indexedDB, options = {}) {
           return;
         }
         tx.oncomplete = () => {
-          if (settled) return;
-          settled = true;
-          resolve(result);
+          txDone = true;
+          maybeResolve();
         };
         tx.onerror = () => finishError(tx.error || new Error('IDB_TX_FAILED'));
         tx.onabort = () => finishError(tx.error || new Error('IDB_TX_ABORTED'));
@@ -243,18 +255,30 @@ export function createIndexedDbDriver(indexedDB, options = {}) {
             return wrapRequest(tx.objectStore(store).clear());
           },
         };
-        Promise.resolve()
-          .then(() => fn(ctx))
-          .then(value => {
-            result = value;
-          }, error => {
-            finishError(error);
-            try {
-              tx.abort();
-            } catch {
-              // The transaction may already be settling.
-            }
-          });
+        let started;
+        try {
+          started = Promise.resolve(fn(ctx));
+        } catch (error) {
+          finishError(error);
+          try {
+            tx.abort();
+          } catch {
+            // The transaction may already be settling.
+          }
+          return;
+        }
+        started.then(value => {
+          result = value;
+          taskDone = true;
+          maybeResolve();
+        }, error => {
+          finishError(error);
+          try {
+            tx.abort();
+          } catch {
+            // The transaction may already be settling.
+          }
+        });
       });
     },
     async get(store, key) {
@@ -292,6 +316,7 @@ export function createMemoryBinaryBackend() {
     return out;
   };
   return {
+    name: 'memory',
     async writeChunk(blobId, index, bytes) {
       const data = toUint8Array(bytes);
       let map = chunks.get(blobId);
@@ -311,6 +336,16 @@ export function createMemoryBinaryBackend() {
       const map = chunks.get(blobId);
       return !!map && map.size > 0;
     },
+    async inspectChunks(blobId) {
+      const map = chunks.get(blobId);
+      if (!map) return { indices: [], totalBytes: 0 };
+      const indices = [...map.keys()].sort((a, b) => a - b);
+      let totalBytes = 0;
+      for (const index of indices) {
+        totalBytes += map.get(index)?.byteLength ?? 0;
+      }
+      return { indices, totalBytes };
+    },
     async listBinaryIds() {
       return [...chunks.keys()];
     },
@@ -321,6 +356,182 @@ export function createMemoryBinaryBackend() {
       return readBlob(blobId);
     },
   };
+}
+
+export function createHybridBinaryBackend({ openOpfs, openIdb } = {}) {
+  if (typeof openIdb !== 'function') throw new Error('INVALID_ARGUMENT');
+  let opfsBackend = null;
+  let opfsInitFlight = null;
+  let idbBackend = null;
+
+  const getIdb = async () => {
+    if (!idbBackend) idbBackend = await openIdb();
+    if (!idbBackend) throw new Error('STORE_UNAVAILABLE');
+    return idbBackend;
+  };
+
+  const getOpfsOrThrow = async () => {
+    if (opfsBackend) return opfsBackend;
+    if (!opfsInitFlight) {
+      opfsInitFlight = Promise.resolve()
+        .then(() => (typeof openOpfs === 'function' ? openOpfs() : null))
+        .then(backend => {
+          if (!backend) throw new Error('STORE_UNAVAILABLE');
+          opfsBackend = backend;
+          return backend;
+        })
+        .finally(() => {
+          opfsInitFlight = null;
+        });
+    }
+    try {
+      return await opfsInitFlight;
+    } catch (error) {
+      opfsBackend = null;
+      if (error?.message === 'INVALID_ARGUMENT') throw error;
+      throw new Error('STORE_UNAVAILABLE');
+    }
+  };
+
+  const tryGetOpfs = async () => {
+    try {
+      return await getOpfsOrThrow();
+    } catch {
+      return null;
+    }
+  };
+
+  const runOpfsOnly = async fn => {
+    const opfs = await getOpfsOrThrow();
+    try {
+      return await fn(opfs);
+    } catch (error) {
+      if (error?.message === 'INVALID_ARGUMENT') throw error;
+      opfsBackend = null;
+      throw new Error('STORE_UNAVAILABLE');
+    }
+  };
+
+  return {
+    name: 'hybrid',
+    async resolveBackendForWrite() {
+      const opfs = await tryGetOpfs();
+      return opfs ? 'opfs' : 'idb';
+    },
+    async writeChunk(blobId, index, bytes, backendHint) {
+      if (backendHint === 'opfs') return runOpfsOnly(opfs => opfs.writeChunk(blobId, index, bytes));
+      if (backendHint === 'idb') return (await getIdb()).writeChunk(blobId, index, bytes);
+      const chosen = await this.resolveBackendForWrite();
+      if (chosen === 'opfs') return runOpfsOnly(opfs => opfs.writeChunk(blobId, index, bytes));
+      return (await getIdb()).writeChunk(blobId, index, bytes);
+    },
+    async readChunk(blobId, index, backendHint) {
+      if (backendHint === 'opfs') return runOpfsOnly(opfs => opfs.readChunk(blobId, index));
+      if (backendHint === 'idb') return (await getIdb()).readChunk(blobId, index);
+      const opfs = await tryGetOpfs();
+      if (opfs) {
+        try {
+          const chunk = await opfs.readChunk(blobId, index);
+          if (chunk) return chunk;
+        } catch (error) {
+          if (error?.message === 'INVALID_ARGUMENT') throw error;
+          opfsBackend = null;
+        }
+      }
+      return (await getIdb()).readChunk(blobId, index);
+    },
+    async hasBinary(blobId, backendHint) {
+      if (backendHint === 'opfs') return runOpfsOnly(opfs => opfs.hasBinary(blobId));
+      if (backendHint === 'idb') return Boolean(await (await getIdb()).hasBinary(blobId));
+      const opfs = await tryGetOpfs();
+      if (opfs) {
+        try {
+          if (await opfs.hasBinary(blobId)) return true;
+        } catch (error) {
+          if (error?.message === 'INVALID_ARGUMENT') throw error;
+          opfsBackend = null;
+        }
+      }
+      return Boolean(await (await getIdb()).hasBinary(blobId));
+    },
+    async inspectChunks(blobId, backendHint) {
+      if (backendHint === 'opfs') return runOpfsOnly(opfs => opfs.inspectChunks(blobId));
+      if (backendHint === 'idb') return (await getIdb()).inspectChunks(blobId);
+      const opfs = await tryGetOpfs();
+      if (opfs) {
+        try {
+          const inspected = await opfs.inspectChunks(blobId);
+          if (inspected && Array.isArray(inspected.indices) && inspected.indices.length > 0) return inspected;
+        } catch (error) {
+          if (error?.message === 'INVALID_ARGUMENT') throw error;
+          opfsBackend = null;
+        }
+      }
+      return (await getIdb()).inspectChunks(blobId);
+    },
+    async listBinaryIds() {
+      const ids = new Set();
+      const opfs = await tryGetOpfs();
+      if (opfs) {
+        try {
+          for (const id of await opfs.listBinaryIds()) ids.add(id);
+        } catch {
+          opfsBackend = null;
+        }
+      }
+      for (const id of await (await getIdb()).listBinaryIds()) ids.add(id);
+      return [...ids];
+    },
+    async deleteBinary(blobId, backendHint) {
+      if (backendHint === 'opfs') return runOpfsOnly(opfs => opfs.deleteBinary(blobId));
+      if (backendHint === 'idb') return Boolean(await (await getIdb()).deleteBinary(blobId));
+      let removedOpfs = false;
+      const opfs = await tryGetOpfs();
+      if (opfs) {
+        try {
+          removedOpfs = Boolean(await opfs.deleteBinary(blobId));
+        } catch (error) {
+          if (error?.message === 'INVALID_ARGUMENT') throw error;
+          opfsBackend = null;
+        }
+      }
+      const removedIdb = Boolean(await (await getIdb()).deleteBinary(blobId));
+      return removedOpfs || removedIdb;
+    },
+  };
+}
+
+const PROTECTED_SHOT_STATES = new Set(['submitting', 'submitted', 'unknown_result']);
+const SHA_VERIFY_LIMIT_BYTES = 64 * 1024 * 1024;
+
+function isWebpFileName(value) {
+  return typeof value === 'string' && /\.webp$/i.test(value.trim());
+}
+
+function validateMediaSpec(mimeType, nameOrPath, bytes) {
+  if (typeof bytes !== 'number' || !Number.isInteger(bytes) || bytes <= 0) {
+    throw new Error('INVALID_ARGUMENT');
+  }
+  if (typeof mimeType !== 'string' || !ALLOWED_MEDIA_MIMES.has(mimeType) || isWebpFileName(nameOrPath)) {
+    throw new Error('UNSUPPORTED_MEDIA_TYPE');
+  }
+  if (mimeType === 'video/mp4' && bytes > MAX_VIDEO_BYTES) {
+    throw new Error('PAYLOAD_TOO_LARGE');
+  }
+  if ((mimeType === 'image/png' || mimeType === 'image/jpeg') && bytes > MAX_IMAGE_BYTES) {
+    throw new Error('PAYLOAD_TOO_LARGE');
+  }
+}
+
+function validateShotAttachmentBudget(shot) {
+  let totalBytes = 0;
+  for (const attachment of shot.attachments) {
+    validateMediaSpec(attachment.mimeType, attachment.name, attachment.bytes);
+    totalBytes += attachment.bytes;
+  }
+  if (totalBytes > MAX_SHOT_TOTAL_BYTES) {
+    throw new Error('PAYLOAD_TOO_LARGE');
+  }
 }
 
 function assertChunkIndex(index) {
@@ -383,14 +594,15 @@ export function createDirectReportStore({ dbDriver, binaryBackend, now = () => D
   }
 
   async function computeSha256ForBlob(meta) {
-    if (meta.bytes > 64 * 1024 * 1024) return meta.sha256 ?? null;
+    if (meta.bytes > SHA_VERIFY_LIMIT_BYTES) return meta.sha256 ?? null;
     const chunkCount = meta.bytes === 0 ? 0 : Math.ceil(meta.bytes / CHUNK_SIZE_BYTES);
     const parts = [];
     let total = 0;
     for (let index = 0; index < chunkCount; index += 1) {
-      const chunk = await binaryBackend.readChunk(meta.blobId, index);
+      const chunk = await binaryBackend.readChunk(meta.blobId, index, meta.storageBackend);
       if (!chunk) throw new Error('BLOB_INCOMPLETE');
       const bytes = toUint8Array(chunk);
+      if (bytes.length <= 0 || bytes.length > CHUNK_SIZE_BYTES) throw new Error('BLOB_INCOMPLETE');
       parts.push(bytes);
       total += bytes.length;
     }
@@ -402,6 +614,46 @@ export function createDirectReportStore({ dbDriver, binaryBackend, now = () => D
       offset += part.length;
     }
     return sha256Hex(combined);
+  }
+
+  async function verifyBlobChunksComplete(meta) {
+    if (!Number.isInteger(meta.bytes) || meta.bytes <= 0) throw new Error('BLOB_INCOMPLETE');
+    const expectedChunks = Math.ceil(meta.bytes / CHUNK_SIZE_BYTES);
+    if (typeof binaryBackend.inspectChunks === 'function') {
+      const inspection = await binaryBackend.inspectChunks(meta.blobId, meta.storageBackend);
+      const indices = Array.isArray(inspection?.indices)
+        ? [...inspection.indices].sort((a, b) => a - b)
+        : [];
+      if (indices.length !== expectedChunks || inspection?.totalBytes !== meta.bytes) {
+        throw new Error('BLOB_INCOMPLETE');
+      }
+      for (let index = 0; index < expectedChunks; index += 1) {
+        if (indices[index] !== index) throw new Error('BLOB_INCOMPLETE');
+      }
+      return;
+    }
+    let totalBytes = 0;
+    for (let index = 0; index < expectedChunks; index += 1) {
+      const chunk = await binaryBackend.readChunk(meta.blobId, index, meta.storageBackend);
+      if (!chunk) throw new Error('BLOB_INCOMPLETE');
+      const bytes = toUint8Array(chunk);
+      if (bytes.length <= 0 || bytes.length > CHUNK_SIZE_BYTES) throw new Error('BLOB_INCOMPLETE');
+      if (index * CHUNK_SIZE_BYTES + bytes.length > meta.bytes) throw new Error('BLOB_INCOMPLETE');
+      totalBytes += bytes.length;
+    }
+    const extra = await binaryBackend.readChunk(meta.blobId, expectedChunks, meta.storageBackend);
+    if (extra) throw new Error('BLOB_INCOMPLETE');
+    if (totalBytes !== meta.bytes) throw new Error('BLOB_INCOMPLETE');
+  }
+
+  async function deleteReleasedBlobs(deleteBlobs) {
+    for (const item of deleteBlobs || []) {
+      try {
+        await binaryBackend.deleteBinary(item.blobId, item.storageBackend);
+      } catch {
+        // Startup cleanup removes any binary left behind.
+      }
+    }
   }
 
   const store = {
@@ -418,23 +670,54 @@ export function createDirectReportStore({ dbDriver, binaryBackend, now = () => D
     async beginBlobWrite(input = {}) {
       await ensureInit();
       if (!input || typeof input !== 'object' || Array.isArray(input)) throw new Error('INVALID_ARGUMENT');
-      const bytes = Number(input.bytes);
-      if (!Number.isInteger(bytes) || bytes < 0) throw new Error('INVALID_ARGUMENT');
+      if (input.bytes !== undefined && input.totalBytes !== undefined && input.bytes !== input.totalBytes) {
+        throw new Error('INVALID_ARGUMENT');
+      }
+      const rawBytes = input.bytes !== undefined ? input.bytes : input.totalBytes;
+      const path = typeof input.path === 'string' ? input.path : '';
+      validateMediaSpec(input.mimeType, path, rawBytes);
+      const bytes = rawBytes;
       const createdAtMs = Number.isFinite(input.createdAtMs) ? input.createdAtMs : now();
+      const rawBackend = typeof binaryBackend.resolveBackendForWrite === 'function'
+        ? await binaryBackend.resolveBackendForWrite()
+        : (binaryBackend.name || null);
+      const storageBackend = rawBackend === 'opfs' || rawBackend === 'idb' ? rawBackend : null;
       const meta = {
         blobId: typeof input.blobId === 'string' && input.blobId ? input.blobId : `blob-${randomId()}`,
-        path: typeof input.path === 'string' ? input.path : '',
+        path,
         bytes,
+        totalBytes: bytes,
         refCount: 0,
         state: 'writing',
-        mimeType: typeof input.mimeType === 'string' ? input.mimeType : 'application/octet-stream',
+        mimeType: input.mimeType,
         sha256: typeof input.sha256 === 'string' ? input.sha256 : null,
         createdAtMs,
+        storageBackend,
       };
       validateBlobMeta(meta);
+      let previousWriting = null;
       await dbDriver.transaction(['blobs'], 'readwrite', async tx => {
+        const existing = await tx.get('blobs', meta.blobId);
+        if (existing && existing.state === 'ready') {
+          throw new Error('BLOB_ALREADY_READY');
+        }
+        const allBlobs = await tx.getAll('blobs');
+        let usedBytes = 0;
+        for (const blob of allBlobs) {
+          if (blob.blobId === meta.blobId) continue;
+          if (Number.isFinite(blob.bytes) && blob.bytes > 0) usedBytes += blob.bytes;
+        }
+        if (usedBytes + bytes > MAX_STORE_TOTAL_BYTES) {
+          throw new Error('STORAGE_QUOTA_EXCEEDED');
+        }
+        if (existing && existing.state === 'writing') {
+          previousWriting = existing;
+        }
         await tx.put('blobs', meta);
       });
+      if (previousWriting) {
+        await binaryBackend.deleteBinary(meta.blobId, previousWriting.storageBackend);
+      }
       return clone(meta);
     },
 
@@ -455,13 +738,29 @@ export function createDirectReportStore({ dbDriver, binaryBackend, now = () => D
       if (typeof blobId !== 'string' || !blobId) throw new Error('INVALID_ARGUMENT');
       assertChunkIndex(index);
       const bytes = toUint8Array(rawBytes);
-      if (bytes.length > CHUNK_SIZE_BYTES) throw new Error('INVALID_ARGUMENT');
+      if (bytes.length <= 0 || bytes.length > CHUNK_SIZE_BYTES) throw new Error('INVALID_ARGUMENT');
       const meta = await dbDriver.transaction(['blobs'], 'read', tx => tx.get('blobs', blobId));
       if (!meta) throw new Error('BLOB_NOT_FOUND');
       if (meta.state !== 'writing') throw new Error('BLOB_NOT_READY');
-      if (meta.bytes > 0 && index * CHUNK_SIZE_BYTES >= meta.bytes) throw new Error('INVALID_ARGUMENT');
-      await binaryBackend.writeChunk(blobId, index, bytes);
+      if (index * CHUNK_SIZE_BYTES + bytes.length > meta.bytes) throw new Error('INVALID_ARGUMENT');
+      await binaryBackend.writeChunk(blobId, index, bytes, meta.storageBackend);
       return { blobId, index, bytes: bytes.length };
+    },
+
+    async abortBlobWrite(blobIdOrInput) {
+      await ensureInit();
+      const blobId = typeof blobIdOrInput === 'object' && blobIdOrInput ? blobIdOrInput.blobId : blobIdOrInput;
+      if (typeof blobId !== 'string' || !blobId) throw new Error('INVALID_ARGUMENT');
+      const removed = await dbDriver.transaction(['blobs'], 'readwrite', async tx => {
+        const existing = await tx.get('blobs', blobId);
+        if (!existing) return null;
+        if (existing.state === 'ready') throw new Error('BLOB_ALREADY_READY');
+        await tx.delete('blobs', blobId);
+        return existing;
+      });
+      if (!removed) return { blobId, aborted: false };
+      await binaryBackend.deleteBinary(blobId, removed.storageBackend);
+      return { blobId, aborted: true };
     },
 
     async commitBlobWrite(blobIdOrInput, shaMaybe) {
@@ -476,16 +775,33 @@ export function createDirectReportStore({ dbDriver, binaryBackend, now = () => D
         providedSha = blobIdOrInput.sha256;
       }
       if (typeof blobId !== 'string' || !blobId) throw new Error('INVALID_ARGUMENT');
+      if (providedSha !== undefined && providedSha !== null && typeof providedSha !== 'string') {
+        throw new Error('INVALID_ARGUMENT');
+      }
       const existing = await dbDriver.transaction(['blobs'], 'read', tx => tx.get('blobs', blobId));
       if (!existing) throw new Error('BLOB_NOT_FOUND');
       if (existing.state === 'ready') return clone(existing);
-      let sha256 = typeof providedSha === 'string' && providedSha
-        ? providedSha
-        : (existing.sha256 || await computeSha256ForBlob(existing));
+      await verifyBlobChunksComplete(existing);
+
+      const normalizedProvided = typeof providedSha === 'string' && providedSha ? providedSha.toLowerCase() : null;
+      const normalizedExisting = typeof existing.sha256 === 'string' && existing.sha256 ? existing.sha256.toLowerCase() : null;
+      if (normalizedProvided && normalizedExisting && normalizedProvided !== normalizedExisting) {
+        throw new Error('BLOB_INCOMPLETE');
+      }
+      let sha256 = normalizedProvided || normalizedExisting || null;
+      if (existing.bytes <= SHA_VERIFY_LIMIT_BYTES) {
+        const computedSha = await computeSha256ForBlob(existing);
+        if (computedSha !== null) {
+          if (normalizedProvided && normalizedProvided !== computedSha) throw new Error('BLOB_INCOMPLETE');
+          if (normalizedExisting && normalizedExisting !== computedSha) throw new Error('BLOB_INCOMPLETE');
+          sha256 = computedSha;
+        }
+      }
+
       const updated = {
         ...existing,
         state: 'ready',
-        sha256: sha256 ?? null,
+        sha256,
       };
       validateBlobMeta(updated);
       const saved = await dbDriver.transaction(['blobs'], 'readwrite', async tx => {
@@ -514,7 +830,7 @@ export function createDirectReportStore({ dbDriver, binaryBackend, now = () => D
       assertChunkIndex(index);
       const meta = await dbDriver.transaction(['blobs'], 'read', tx => tx.get('blobs', blobId));
       if (!meta) return null;
-      const chunk = await binaryBackend.readChunk(blobId, index);
+      const chunk = await binaryBackend.readChunk(blobId, index, meta.storageBackend);
       return chunk ? toUint8Array(chunk) : null;
     },
 
@@ -531,7 +847,8 @@ export function createDirectReportStore({ dbDriver, binaryBackend, now = () => D
       const blobId = typeof blobIdOrInput === 'object' && blobIdOrInput ? blobIdOrInput.blobId : blobIdOrInput;
       if (typeof blobId !== 'string' || !blobId) throw new Error('INVALID_ARGUMENT');
       if (typeof binaryBackend.hasBinary !== 'function') return false;
-      return Boolean(await binaryBackend.hasBinary(blobId));
+      const meta = await dbDriver.transaction(['blobs'], 'read', tx => tx.get('blobs', blobId));
+      return Boolean(await binaryBackend.hasBinary(blobId, meta?.storageBackend));
     },
 
     async saveShotGroup(input, maybeOptions = {}) {
@@ -563,7 +880,33 @@ export function createDirectReportStore({ dbDriver, binaryBackend, now = () => D
         validateShot(shot);
       }
       const saved = await dbDriver.transaction(['blobs', 'shots'], 'readwrite', async tx => {
-        for (const shot of shots) await tx.put('shots', shot);
+        const resultShots = [];
+        const writableShots = [];
+        const previousBlobIds = new Set();
+        for (const shot of shots) {
+          const existing = await tx.get('shots', shot.shotId);
+          if (existing && PROTECTED_SHOT_STATES.has(existing.state)) {
+            resultShots.push(existing);
+            continue;
+          }
+          validateShotAttachmentBudget(shot);
+          for (const attachment of shot.attachments) {
+            const meta = await tx.get('blobs', attachment.blobId);
+            if (!meta) throw new Error('BLOB_NOT_FOUND');
+            if (meta.state !== 'ready') throw new Error('BLOB_NOT_READY');
+            if (meta.bytes !== attachment.bytes) throw new Error('INVALID_ATTACHMENT');
+          }
+          if (existing) {
+            for (const attachment of existing.attachments || []) {
+              if (attachment?.blobId) previousBlobIds.add(attachment.blobId);
+            }
+          }
+          writableShots.push(shot);
+          resultShots.push(shot);
+        }
+        if (writableShots.length === 0) return resultShots;
+
+        for (const shot of writableShots) await tx.put('shots', shot);
         const allShots = await tx.getAll('shots');
         const counts = new Map();
         for (const candidate of allShots) {
@@ -571,8 +914,8 @@ export function createDirectReportStore({ dbDriver, binaryBackend, now = () => D
           const blobIds = new Set((candidate.attachments || []).map(attachment => attachment?.blobId).filter(Boolean));
           for (const blobId of blobIds) counts.set(blobId, (counts.get(blobId) || 0) + 1);
         }
-        const touched = new Set(shots.flatMap(shot => shot.attachments.map(attachment => attachment.blobId)));
-        for (const blobId of touched) {
+        const activeTouch = new Set(writableShots.flatMap(shot => shot.attachments.map(attachment => attachment.blobId)));
+        for (const blobId of activeTouch) {
           const meta = await tx.get('blobs', blobId);
           if (!meta) throw new Error('BLOB_NOT_FOUND');
           if (meta.state !== 'ready') throw new Error('BLOB_NOT_READY');
@@ -580,7 +923,15 @@ export function createDirectReportStore({ dbDriver, binaryBackend, now = () => D
           validateBlobMeta(meta);
           await tx.put('blobs', meta);
         }
-        return shots;
+        for (const blobId of previousBlobIds) {
+          if (activeTouch.has(blobId)) continue;
+          const meta = await tx.get('blobs', blobId);
+          if (!meta || meta.state !== 'ready') continue;
+          meta.refCount = counts.get(blobId) || 0;
+          validateBlobMeta(meta);
+          await tx.put('blobs', meta);
+        }
+        return resultShots;
       });
       return saved.map(clone);
     },
@@ -623,19 +974,72 @@ export function createDirectReportStore({ dbDriver, binaryBackend, now = () => D
           sttemntNo: options.sttemntNo,
         })
       ));
-      for (const blobId of transition.deleteBlobIds || []) {
-        try {
-          await binaryBackend.deleteBinary(blobId);
-        } catch {
-          // Startup cleanup removes any binary left behind.
-        }
-      }
+      await deleteReleasedBlobs(transition.deleteBlobs);
       return clone(transition.shot);
     },
 
     async deleteShot(shotIdOrInput) {
       const shotId = typeof shotIdOrInput === 'object' && shotIdOrInput ? shotIdOrInput.shotId : shotIdOrInput;
       return this.updateShotState(shotId, 'deleted');
+    },
+
+    async deleteQueuedShot(shotIdOrInput) {
+      await ensureInit();
+      const shotId = typeof shotIdOrInput === 'object' && shotIdOrInput ? shotIdOrInput.shotId : shotIdOrInput;
+      if (typeof shotId !== 'string' || !shotId) throw new Error('INVALID_ARGUMENT');
+      const transition = await dbDriver.transaction(['shots', 'blobs'], 'readwrite', async tx => {
+        const existing = await tx.get('shots', shotId);
+        if (!existing) throw new Error('SHOT_NOT_FOUND');
+        if (existing.state !== 'queued') throw new Error('SHOT_NOT_QUEUED');
+        return applyShotStateTransitionInTx(tx, shotId, 'deleted', { nowMs: now() });
+      });
+      await deleteReleasedBlobs(transition.deleteBlobs);
+      return clone(transition.shot);
+    },
+
+    async reorderQueuedShots(shotIdsOrInput) {
+      await ensureInit();
+      const shotIds = Array.isArray(shotIdsOrInput)
+        ? shotIdsOrInput
+        : (shotIdsOrInput && typeof shotIdsOrInput === 'object' ? shotIdsOrInput.shotIds : null);
+      if (!Array.isArray(shotIds)) throw new Error('INVALID_ARGUMENT');
+      const seen = new Set();
+      for (const id of shotIds) {
+        if (typeof id !== 'string' || !id) throw new Error('INVALID_ARGUMENT');
+        if (seen.has(id)) throw new Error('INVALID_ARGUMENT');
+        seen.add(id);
+      }
+      const nowMs = now();
+      const reordered = await dbDriver.transaction(['shots'], 'readwrite', async tx => {
+        const allShots = await tx.getAll('shots');
+        const byId = new Map(allShots.map(shot => [shot.shotId, shot]));
+        for (const id of shotIds) {
+          const shot = byId.get(id);
+          if (!shot) throw new Error('SHOT_NOT_FOUND');
+          if (shot.state !== 'queued') throw new Error('SHOT_NOT_QUEUED');
+        }
+        const specified = shotIds.map(id => byId.get(id));
+        const remaining = sortShots(
+          allShots.filter(shot => shot.state === 'queued' && !seen.has(shot.shotId)),
+          'order',
+        );
+        const orderedQueued = [...specified, ...remaining];
+        const updated = [];
+        for (let index = 0; index < orderedQueued.length; index += 1) {
+          const current = orderedQueued[index];
+          const nextOrder = index + 1;
+          if (current.order !== nextOrder) {
+            const next = { ...current, order: nextOrder, updatedAtMs: nowMs };
+            validateShot(next);
+            await tx.put('shots', next);
+            updated.push(next);
+          } else {
+            updated.push(current);
+          }
+        }
+        return updated;
+      });
+      return reordered.map(clone);
     },
 
     async appendJournal(entry = {}) {
