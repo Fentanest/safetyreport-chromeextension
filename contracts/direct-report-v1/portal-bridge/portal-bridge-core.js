@@ -72,6 +72,7 @@
     var listeners = [];
     var paused = false;
     var pauseReason = null;
+    var submitDispatched = false;
     var observing = false;
     var ajaxActive = false;
     var ajaxTarget = null;
@@ -678,7 +679,9 @@
           errorCode: 'TIMEZONE_NOT_KST',
           timezoneOffsetMin: tz,
           mismatches: mismatches,
-          checks: checks
+          checks: checks,
+          postSubmit: false,
+          recommendedState: 'paused'
         };
       }
 
@@ -775,7 +778,9 @@
         errorCode: ok ? null : 'VERIFY_FAILED',
         timezoneOffsetMin: tz,
         mismatches: mismatches,
-        checks: checks
+        checks: checks,
+        postSubmit: false,
+        recommendedState: ok ? null : 'paused'
       };
     }
 
@@ -810,17 +815,22 @@
           emit({
             event: 'DIALOG',
             dialog: { kind: 'confirm', text: text },
-            action: 'approve'
+            action: 'approve',
+            postSubmit: submitDispatched,
+            recommendedState: null
           });
           return true;
         }
+        var isPostSubmit = submitDispatched;
         setPaused(PAUSE_REASONS.UNKNOWN_DIALOG);
         emit({
           event: 'UNKNOWN_DIALOG',
           dialog: { kind: 'confirm', text: text },
           action: 'pause',
           reason: PAUSE_REASONS.UNKNOWN_DIALOG,
-          pauseReason: PAUSE_REASONS.UNKNOWN_DIALOG
+          pauseReason: PAUSE_REASONS.UNKNOWN_DIALOG,
+          postSubmit: isPostSubmit,
+          recommendedState: isPostSubmit ? 'unknown_result' : 'paused'
         });
         restoreDialogGuard();
         return false;
@@ -828,6 +838,7 @@
       var wrappedAlert = function wrappedAlert(message) {
         var text = String(message == null ? '' : message);
         if (hasPrefix(text, policy.cooldown)) {
+          submitDispatched = false;
           setPaused(PAUSE_REASONS.SUBMIT_COOLDOWN);
           emit({
             event: 'SUBMIT_COOLDOWN',
@@ -835,7 +846,9 @@
             action: 'cooldown',
             reason: 'DIALOG_COOLDOWN',
             pauseReason: PAUSE_REASONS.SUBMIT_COOLDOWN,
-            cooldownMs: 60000
+            cooldownMs: 60000,
+            postSubmit: false,
+            recommendedState: 'cooling_down'
           });
           restoreDialogGuard();
           return undefined;
@@ -844,17 +857,22 @@
           emit({
             event: 'DIALOG',
             dialog: { kind: 'alert', text: text },
-            action: 'logOnly'
+            action: 'logOnly',
+            postSubmit: submitDispatched,
+            recommendedState: null
           });
           return undefined;
         }
+        var isPostSubmit = submitDispatched;
         setPaused(PAUSE_REASONS.UNKNOWN_DIALOG);
         emit({
           event: 'UNKNOWN_DIALOG',
           dialog: { kind: 'alert', text: text },
           action: 'pause',
           reason: PAUSE_REASONS.UNKNOWN_DIALOG,
-          pauseReason: PAUSE_REASONS.UNKNOWN_DIALOG
+          pauseReason: PAUSE_REASONS.UNKNOWN_DIALOG,
+          postSubmit: isPostSubmit,
+          recommendedState: isPostSubmit ? 'unknown_result' : 'paused'
         });
         restoreDialogGuard();
         return undefined;
@@ -907,12 +925,15 @@
     function checkAiCorrectPopup() {
       if (!detectAiCorrectPopup()) return false;
       if (paused && pauseReason === PAUSE_REASONS.AI_CORRECT_POPUP) return true;
+      submitDispatched = false;
       setPaused(PAUSE_REASONS.AI_CORRECT_POPUP);
       emit({
         event: 'AI_CORRECT_POPUP',
         reason: 'DOM_VISIBLE',
         pauseReason: PAUSE_REASONS.AI_CORRECT_POPUP,
-        action: 'pause'
+        action: 'pause',
+        postSubmit: false,
+        recommendedState: 'paused'
       });
       restoreDialogGuard();
       return true;
@@ -964,24 +985,30 @@
       var response = parseResponseBody(xhr);
 
       if (status === 401 || status === 403 || /\/login(?:\b|\/|\?|$)/i.test(responseURL)) {
+        submitDispatched = false;
         pauseWith(PAUSE_REASONS.SESSION_LOST);
         emit({
           event: 'SESSION_LOST',
           httpStatus: status,
           reason: 'SESSION_LOST',
           pauseReason: PAUSE_REASONS.SESSION_LOST,
-          action: 'pause'
+          action: 'pause',
+          postSubmit: false,
+          recommendedState: 'paused'
         });
         return;
       }
       if (status === 429) {
+        submitDispatched = false;
         pauseWith(PAUSE_REASONS.HTTP_429);
         emit({
           event: 'HTTP_429',
           httpStatus: 429,
           reason: 'HTTP_429',
           pauseReason: PAUSE_REASONS.HTTP_429,
-          action: 'pause'
+          action: 'pause',
+          postSubmit: false,
+          recommendedState: 'paused'
         });
         return;
       }
@@ -994,6 +1021,7 @@
           cooldownMs = timeValue > 0 && timeValue < 1000 ? timeValue * 1000 : timeValue;
         }
         if (!Number.isFinite(cooldownMs) || cooldownMs <= 0) cooldownMs = 60000;
+        submitDispatched = false;
         pauseWith(PAUSE_REASONS.SUBMIT_COOLDOWN);
         emit({
           event: 'SUBMIT_COOLDOWN',
@@ -1001,7 +1029,9 @@
           reason: 'singoSaveTime',
           pauseReason: PAUSE_REASONS.SUBMIT_COOLDOWN,
           cooldownMs: cooldownMs,
-          action: 'pause'
+          action: 'pause',
+          postSubmit: false,
+          recommendedState: 'cooling_down'
         });
         return;
       }
@@ -1010,12 +1040,16 @@
         var expectedNo = expectedNoRaw == null ? '' : String(expectedNoRaw).trim();
         var domNo = String(readText('sttemntNo')).trim();
         if (expectedNo && domNo && domNo === expectedNo) {
+          clearPause();
+          submitDispatched = false;
           restoreDialogGuard();
           emit({
             event: 'SUBMIT_SUCCESS',
             httpStatus: status,
             sttemntNo: expectedNo,
-            action: 'submitted'
+            action: 'submitted',
+            postSubmit: true,
+            recommendedState: 'submitted'
           });
           return;
         }
@@ -1027,7 +1061,9 @@
           reason: 'STTEMNT_NO_MISMATCH',
           pauseReason: PAUSE_REASONS.SUBMIT_ERROR,
           message: 'success response did not match #sttemntNo',
-          action: 'pause'
+          action: 'pause',
+          postSubmit: true,
+          recommendedState: 'unknown_result'
         });
         return;
       }
@@ -1040,7 +1076,9 @@
           reason: String(response.result),
           pauseReason: PAUSE_REASONS.SUBMIT_ERROR,
           message: response.message || response.msg || null,
-          action: 'pause'
+          action: 'pause',
+          postSubmit: true,
+          recommendedState: 'unknown_result'
         });
         return;
       }
@@ -1052,7 +1090,9 @@
           errorCode: 'HTTP_ERROR',
           reason: 'HTTP_ERROR',
           pauseReason: PAUSE_REASONS.SUBMIT_ERROR,
-          action: 'pause'
+          action: 'pause',
+          postSubmit: true,
+          recommendedState: 'unknown_result'
         });
       }
     }
@@ -1105,10 +1145,16 @@
     }
 
     function observeStart() {
+      submitDispatched = false;
       clearPause();
       if (!installAjaxObserver()) {
         restoreDialogGuard();
-        return { ok: false, errorCode: 'JQUERY_UNAVAILABLE' };
+        return {
+          ok: false,
+          errorCode: 'JQUERY_UNAVAILABLE',
+          postSubmit: false,
+          recommendedState: 'paused'
+        };
       }
       observing = true;
       installDialogGuard();
@@ -1122,6 +1168,7 @@
     }
 
     function observeStop() {
+      submitDispatched = false;
       uninstallAjaxObserver();
       uninstallMutationObserver();
       restoreDialogGuard();
@@ -1157,12 +1204,24 @@
     }
 
     function submit(payload) {
+      submitDispatched = false;
       var requestedMode = payload && payload.mode;
       if (requestedMode !== 'semi' && requestedMode !== 'auto') {
-        return { ok: false, errorCode: 'INVALID_MODE' };
+        return {
+          ok: false,
+          errorCode: 'INVALID_MODE',
+          postSubmit: false,
+          recommendedState: 'paused'
+        };
       }
       if (paused) {
-        return { ok: false, errorCode: 'PAUSED', pauseReason: pauseReason };
+        return {
+          ok: false,
+          errorCode: 'PAUSED',
+          pauseReason: pauseReason,
+          postSubmit: false,
+          recommendedState: 'paused'
+        };
       }
       var tz = timezoneOffsetMin();
       if (tz !== KST_OFFSET_MIN) {
@@ -1170,7 +1229,9 @@
         return {
           ok: false,
           errorCode: 'TIMEZONE_NOT_KST',
-          timezoneOffsetMin: tz
+          timezoneOffsetMin: tz,
+          postSubmit: false,
+          recommendedState: 'paused'
         };
       }
       if (!ajaxActive) {
@@ -1186,6 +1247,7 @@
           command: 'SUBMIT',
           mode: 'semi',
           fired: false,
+          postSubmit: false,
           dialogGuard: dialogGuard.active
         };
       }
@@ -1193,8 +1255,14 @@
       var host = win.$$;
       if (!host || typeof host.fnGoNext !== 'function') {
         restoreDialogGuard();
-        return { ok: false, errorCode: 'FN_GO_NEXT_UNAVAILABLE' };
+        return {
+          ok: false,
+          errorCode: 'FN_GO_NEXT_UNAVAILABLE',
+          postSubmit: false,
+          recommendedState: 'paused'
+        };
       }
+      submitDispatched = true;
       try {
         host.fnGoNext(2);
       } catch (error) {
@@ -1205,10 +1273,17 @@
           reason: 'FN_GO_NEXT_FAILED',
           pauseReason: PAUSE_REASONS.SUBMIT_ERROR,
           message: error && error.message ? String(error.message) : String(error),
-          action: 'pause'
+          action: 'pause',
+          postSubmit: true,
+          recommendedState: 'unknown_result'
         });
         restoreDialogGuard();
-        return { ok: false, errorCode: 'FN_GO_NEXT_FAILED' };
+        return {
+          ok: false,
+          errorCode: 'FN_GO_NEXT_FAILED',
+          postSubmit: true,
+          recommendedState: 'unknown_result'
+        };
       }
       checkAiCorrectPopup();
       return {
@@ -1216,11 +1291,13 @@
         command: 'SUBMIT',
         mode: 'auto',
         fired: true,
+        postSubmit: true,
         dialogGuard: dialogGuard.active
       };
     }
 
     function continuePage() {
+      submitDispatched = false;
       restoreDialogGuard();
       clearPause();
       var btnArea = doc ? doc.querySelector('.cntnsRegBtnArea') : null;

@@ -701,6 +701,12 @@
         },
         "guardInstalled": {
           "type": "boolean"
+        },
+        "postSubmit": {
+          "type": "boolean"
+        },
+        "recommendedState": {
+          "enum": ["paused", "unknown_result", "cooling_down", "submitted", null]
         }
       }
     },
@@ -761,6 +767,12 @@
         },
         "action": {
           "type": ["string", "null"]
+        },
+        "postSubmit": {
+          "type": "boolean"
+        },
+        "recommendedState": {
+          "enum": ["paused", "unknown_result", "cooling_down", "submitted", null]
         }
       }
     }
