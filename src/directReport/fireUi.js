@@ -1818,8 +1818,7 @@ export function mountDirectReportHud({ callBridge, onBridgeEvent, getTheme }) {
       unknownShot = shot || { shotId, state: 'unknown_result' };
       stopTimers();
       pendingSemiAutoPrepare = false;
-      if (pauseKind === 'UNKNOWN_DIALOG' && evt.dialog?.kind === 'alert') {
-        // Keep the AJAX observer alive so an immediately following SUBMIT_SUCCESS is captured.
+      if (pauseKind === 'UNKNOWN_DIALOG' || pauseKind === 'AI_CORRECT_POPUP') {
         deferredObserveStop = true;
       } else {
         await stopBridgeObserverBestEffort();
@@ -1847,7 +1846,11 @@ export function mountDirectReportHud({ callBridge, onBridgeEvent, getTheme }) {
     if (shot) shot.state = 'paused';
     stopTimers();
     pendingSemiAutoPrepare = false;
-    await stopBridgeObserverBestEffort();
+    if (pauseKind === 'AI_CORRECT_POPUP') {
+      deferredObserveStop = true;
+    } else {
+      await stopBridgeObserverBestEffort();
+    }
     await releaseCurrentLease();
     const desc = describePauseReason(pauseKind, evt.dialog?.text || null);
     setStatus('error', desc.title, desc.body);

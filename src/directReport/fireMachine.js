@@ -166,9 +166,10 @@ export function createFireMachine(options = {}) {
     return { action: 'FIRE', shotId, monoMs: effectiveMono };
   }
 
-  function pause(reason) {
+  function pause(reason, options = {}) {
     state.submitIntentPending = false;
     state.activeShotId = null;
+    state.pendingOutcomeShotId = options.keepPendingOutcomeShotId ?? null;
     state.phase = 'paused';
     state.pausedReason = reason;
     return { action: 'PAUSE', reason };
@@ -339,7 +340,9 @@ export function createFireMachine(options = {}) {
         state.activeShotId = null;
         state.cooldownRetryMode = false;
         state.phase = 'paused';
-        state.pausedReason = resultKind === 'UNKNOWN_DIALOG' ? 'UNKNOWN_DIALOG' : 'SUBMIT_ERROR';
+        state.pausedReason = resultKind === 'UNKNOWN_DIALOG' || resultKind === 'AI_CORRECT_POPUP'
+          ? resultKind
+          : 'SUBMIT_ERROR';
         extendCooldownDeadlines(effectiveMono, rawWall, effectiveWall);
         return {
           action: 'PAUSE',
@@ -350,6 +353,9 @@ export function createFireMachine(options = {}) {
       }
 
       if (IMMEDIATE_PAUSE_SET.has(resultKind)) {
+        if (resultKind === 'AI_CORRECT_POPUP') {
+          return pause(resultKind, { keepPendingOutcomeShotId: shotId });
+        }
         return pause(resultKind);
       }
 
@@ -418,6 +424,7 @@ export function createFireMachine(options = {}) {
       ) {
         return { action: 'NONE', reason: SUBMIT_INTENT_INTERRUPTED_CODE };
       }
+      state.pendingOutcomeShotId = null;
       const externalMono = toFiniteOrNull(event.cooldownUntilMonoMs);
       if (externalMono !== null) {
         state.cooldownUntilMonoMs = state.cooldownUntilMonoMs !== null

@@ -319,6 +319,212 @@ test('fire-machine reconciles trailing SUBMIT_SUCCESS after postSubmit UNKNOWN_D
   });
 });
 
+test('fire-machine semi reconciles trailing SUBMIT_SUCCESS after postSubmit UNKNOWN_DIALOG with waiting_confirm cooldown', () => {
+  const machine = createFireMachine({
+    mode: 'semi',
+    shotIds: ['shot-1', 'shot-2'],
+  });
+  assert.equal(
+    machine.step({ event: 'START', monoMs: 0, wallMs: 1_800_000_000_000 }).action,
+    'FIRE',
+  );
+  const paused = machine.step({
+    event: 'PORTAL_RESULT',
+    kind: 'UNKNOWN_DIALOG',
+    postSubmit: true,
+    monoMs: 1_000,
+    wallMs: 1_800_000_001_000,
+  });
+  assert.deepEqual(paused, {
+    action: 'PAUSE',
+    reason: 'UNKNOWN_DIALOG',
+    shotId: 'shot-1',
+    unknownResult: true,
+  });
+  assert.equal(machine.getState().phase, 'paused');
+  assert.equal(machine.getState().pausedReason, 'UNKNOWN_DIALOG');
+  assert.deepEqual(machine.getState().unknownResultShotIds, ['shot-1']);
+  assert.equal(machine.getState().pendingOutcomeShotId, 'shot-1');
+  assert.equal(machine.getState().cooldownUntilMonoMs, 63_000);
+  assert.equal(machine.getState().cooldownUntilWallMs, 1_800_000_063_000);
+
+  const reconciled = machine.step({
+    event: 'PORTAL_RESULT',
+    kind: 'SUBMIT_SUCCESS',
+    sttemntNo: '1270000802',
+    monoMs: 2_000,
+    wallMs: 1_800_000_002_000,
+  });
+  assert.equal(reconciled.action, 'WAIT_COOLDOWN');
+  assert.equal(reconciled.reconciled, true);
+  assert.equal(reconciled.shotId, 'shot-1');
+  assert.equal(reconciled.nextShotId, 'shot-2');
+  assert.equal(reconciled.cooldownUntilMonoMs, 64_000);
+  assert.equal(machine.getState().phase, 'waiting_confirm');
+  assert.equal(machine.getState().pausedReason, null);
+  assert.equal(machine.getState().pendingOutcomeShotId, null);
+  assert.deepEqual(machine.getState().unknownResultShotIds, []);
+  assert.deepEqual(machine.getState().submittedSttemntNos, ['1270000802']);
+
+  const early = machine.step({
+    event: 'CONFIRM_NEXT',
+    monoMs: 63_999,
+    wallMs: 1_800_000_063_999,
+  });
+  assert.equal(early.action, 'WAIT_COOLDOWN');
+  const next = machine.step({
+    event: 'CONFIRM_NEXT',
+    monoMs: 64_000,
+    wallMs: 1_800_000_064_000,
+  });
+  assert.equal(next.action, 'FIRE');
+  assert.equal(next.shotId, 'shot-2');
+});
+
+test('fire-machine semi blocks RESUME after postSubmit UNKNOWN_DIALOG when SUBMIT_SUCCESS never arrives', () => {
+  const machine = createFireMachine({
+    mode: 'semi',
+    shotIds: ['shot-1', 'shot-2'],
+  });
+  machine.step({ event: 'START', monoMs: 0, wallMs: 1_800_000_000_000 });
+  machine.step({
+    event: 'PORTAL_RESULT',
+    kind: 'UNKNOWN_DIALOG',
+    postSubmit: true,
+    monoMs: 1_000,
+    wallMs: 1_800_000_001_000,
+  });
+  assert.deepEqual(machine.getState().unknownResultShotIds, ['shot-1']);
+  assert.equal(machine.getState().pendingOutcomeShotId, 'shot-1');
+
+  const blocked = machine.step({
+    event: 'RESUME',
+    monoMs: 100_000,
+    wallMs: 1_800_000_100_000,
+  });
+  assert.equal(blocked.action, 'NONE');
+  assert.equal(blocked.reason, SUBMIT_INTENT_INTERRUPTED_CODE);
+  assert.deepEqual(machine.getState().firedShotIds, ['shot-1']);
+  assert.equal(machine.getState().phase, 'paused');
+  assert.equal(machine.getState().pausedReason, 'UNKNOWN_DIALOG');
+  assert.deepEqual(machine.getState().unknownResultShotIds, ['shot-1']);
+  assert.equal(machine.getState().pendingOutcomeShotId, 'shot-1');
+});
+
+test('fire-machine postSubmit AI_CORRECT_POPUP records unknown_result, blocks RESUME, and reconciles trailing SUBMIT_SUCCESS', () => {
+  const machine = createFireMachine({
+    mode: 'auto',
+    shotIds: ['shot-1', 'shot-2'],
+  });
+  machine.step({ event: 'START', monoMs: 0, wallMs: 1_800_000_000_000 });
+  const paused = machine.step({
+    event: 'PORTAL_RESULT',
+    kind: 'AI_CORRECT_POPUP',
+    postSubmit: true,
+    monoMs: 1_000,
+    wallMs: 1_800_000_001_000,
+  });
+  assert.deepEqual(paused, {
+    action: 'PAUSE',
+    reason: 'AI_CORRECT_POPUP',
+    shotId: 'shot-1',
+    unknownResult: true,
+  });
+  assert.equal(machine.getState().pausedReason, 'AI_CORRECT_POPUP');
+  assert.deepEqual(machine.getState().unknownResultShotIds, ['shot-1']);
+  assert.equal(machine.getState().pendingOutcomeShotId, 'shot-1');
+  assert.equal(machine.getState().cooldownUntilMonoMs, 63_000);
+
+  const blocked = machine.step({
+    event: 'RESUME',
+    monoMs: 100_000,
+    wallMs: 1_800_000_100_000,
+  });
+  assert.equal(blocked.action, 'NONE');
+  assert.equal(blocked.reason, SUBMIT_INTENT_INTERRUPTED_CODE);
+  assert.deepEqual(machine.getState().firedShotIds, ['shot-1']);
+
+  const reconciled = machine.step({
+    event: 'PORTAL_RESULT',
+    kind: 'SUBMIT_SUCCESS',
+    sttemntNo: '1270000804',
+    monoMs: 101_000,
+    wallMs: 1_800_000_101_000,
+  });
+  assert.equal(reconciled.action, 'WAIT_COOLDOWN');
+  assert.equal(reconciled.reconciled, true);
+  assert.equal(reconciled.shotId, 'shot-1');
+  assert.equal(reconciled.nextShotId, 'shot-2');
+  assert.equal(machine.getState().phase, 'cooldown');
+  assert.equal(machine.getState().pausedReason, null);
+  assert.equal(machine.getState().pendingOutcomeShotId, null);
+  assert.deepEqual(machine.getState().unknownResultShotIds, []);
+  assert.deepEqual(machine.getState().submittedSttemntNos, ['1270000804']);
+});
+
+test('fire-machine pre-submit AI_CORRECT_POPUP keeps unknownResultShotIds empty, reconciles success, and allows RESUME', () => {
+  const reconciledMachine = createFireMachine({
+    mode: 'auto',
+    shotIds: ['shot-1', 'shot-2'],
+  });
+  reconciledMachine.step({ event: 'START', monoMs: 0, wallMs: 1_800_000_000_000 });
+  const paused = reconciledMachine.step({
+    event: 'PORTAL_RESULT',
+    kind: 'AI_CORRECT_POPUP',
+    postSubmit: false,
+    monoMs: 1_000,
+    wallMs: 1_800_000_001_000,
+  });
+  assert.deepEqual(paused, { action: 'PAUSE', reason: 'AI_CORRECT_POPUP' });
+  assert.equal(reconciledMachine.getState().pausedReason, 'AI_CORRECT_POPUP');
+  assert.deepEqual(reconciledMachine.getState().unknownResultShotIds, []);
+  assert.equal(reconciledMachine.getState().pendingOutcomeShotId, 'shot-1');
+
+  const reconciled = reconciledMachine.step({
+    event: 'PORTAL_RESULT',
+    kind: 'SUBMIT_SUCCESS',
+    sttemntNo: '1270000805',
+    monoMs: 2_000,
+    wallMs: 1_800_000_002_000,
+  });
+  assert.equal(reconciled.action, 'WAIT_COOLDOWN');
+  assert.equal(reconciled.reconciled, true);
+  assert.equal(reconciled.shotId, 'shot-1');
+  assert.equal(reconciled.nextShotId, 'shot-2');
+  assert.equal(reconciledMachine.getState().phase, 'cooldown');
+  assert.equal(reconciledMachine.getState().pausedReason, null);
+  assert.equal(reconciledMachine.getState().pendingOutcomeShotId, null);
+  assert.deepEqual(reconciledMachine.getState().unknownResultShotIds, []);
+  assert.deepEqual(reconciledMachine.getState().submittedSttemntNos, ['1270000805']);
+
+  const resumedMachine = createFireMachine({
+    mode: 'semi',
+    shotIds: ['shot-1', 'shot-2'],
+  });
+  resumedMachine.step({ event: 'START', monoMs: 0, wallMs: 1_800_000_000_000 });
+  resumedMachine.step({
+    event: 'PORTAL_RESULT',
+    kind: 'AI_CORRECT_POPUP',
+    postSubmit: false,
+    monoMs: 1_000,
+    wallMs: 1_800_000_001_000,
+  });
+  assert.deepEqual(resumedMachine.getState().unknownResultShotIds, []);
+  assert.equal(resumedMachine.getState().pendingOutcomeShotId, 'shot-1');
+
+  const resumed = resumedMachine.step({
+    event: 'RESUME',
+    monoMs: 2_000,
+    wallMs: 1_800_000_002_000,
+  });
+  assert.equal(resumed.action, 'FIRE');
+  assert.equal(resumed.shotId, 'shot-1');
+  assert.equal(resumedMachine.getState().pendingOutcomeShotId, null);
+  assert.equal(resumedMachine.getState().pausedReason, null);
+  assert.equal(resumedMachine.getState().phase, 'firing');
+  assert.deepEqual(resumedMachine.getState().firedShotIds, ['shot-1', 'shot-1']);
+});
+
 test('fire-machine contract vectors for pre-submit cooldown pause/resume, initialLastSubmit, and post-submit failures', () => {
   const preSubmitPause = runFireMachineVector({
     id: 'pre-submit-pause-resume-honors-62s-cooldown',
@@ -1328,6 +1534,280 @@ test('fireUi: postSubmit UNKNOWN_DIALOG alert keeps observer alive and reconcile
       assert.equal(submitCount, 2);
       assert.equal((await env.store.getShot('rec-2')).state, 'submitted');
       assert.equal(hud.getState().machine.phase, 'completed');
+    } finally {
+      hud.dispose();
+    }
+  });
+});
+
+test('fireUi: semi postSubmit UNKNOWN_DIALOG alert and confirm keep observer alive and reconcile trailing SUBMIT_SUCCESS', async () => {
+  for (const dialogKind of ['alert', 'confirm']) {
+    const env = await createMockRuntimeEnvironment();
+    const shotId = `ud-${dialogKind}-1`;
+    await env.seedShots([
+      { shotId, plate: '21가2111' },
+      { shotId: `ud-${dialogKind}-2`, plate: '22가2222' },
+    ]);
+    const dom = createMockDom();
+
+    await withInstalledGlobals({ ...dom, chromeMock: env.chromeMock, clockState: env.clockState }, async () => {
+      let submitCount = 0;
+      const bridge = createBridgeMock(({ emitBridgeEvent }) => {
+        submitCount += 1;
+        if (submitCount === 1) {
+          emitBridgeEvent({
+            event: 'UNKNOWN_DIALOG',
+            postSubmit: true,
+            dialog: { kind: dialogKind, text: '확인 안내입니다.' },
+            action: 'pause',
+            reason: 'UNKNOWN_DIALOG',
+          });
+        }
+        return { ok: true, fired: false };
+      });
+      const hud = mountDirectReportHud({
+        callBridge: bridge.callBridge,
+        onBridgeEvent: bridge.onBridgeEvent,
+        getTheme: () => 'light',
+      });
+      try {
+        await flushAsync();
+        const sr = dom.doc.getElementById('sr-direct-report-hud-host').shadowRootRef;
+        sr.querySelector('[data-role="start"]').click();
+        await flushAsync(20);
+
+        assert.equal((await env.store.getShot(shotId)).state, 'unknown_result', dialogKind);
+        assert.equal(
+          bridge.bridgeCalls.some(c => c.command === 'OBSERVE_STOP'),
+          false,
+          `OBSERVE_STOP must be deferred after ${dialogKind} UNKNOWN_DIALOG`,
+        );
+        assert.equal(sr.querySelector('[data-role="resume"]'), null, dialogKind);
+
+        env.clockState.mono += 25;
+        env.clockState.wall += 25;
+        bridge.emitBridgeEvent({
+          event: 'SUBMIT_SUCCESS',
+          httpStatus: 200,
+          sttemntNo: '1270000956',
+        });
+        await flushAsync(20);
+
+        const submitted = await env.store.getShot(shotId);
+        assert.equal(submitted.state, 'submitted', dialogKind);
+        assert.equal(submitted.sttemntNo, '1270000956', dialogKind);
+        assert.equal(hud.getState().unknownShotId, null, dialogKind);
+        assert.equal(hud.getState().machine.pausedReason, null, dialogKind);
+        assert.equal(hud.getState().machine.phase, 'waiting_confirm', dialogKind);
+        assert.deepEqual(hud.getState().machine.unknownResultShotIds, [], dialogKind);
+        assert.equal(hud.getState().machine.pendingOutcomeShotId, null, dialogKind);
+        assert.deepEqual(hud.getState().machine.submittedSttemntNos, ['1270000956'], dialogKind);
+        assert.equal(
+          hud.getState().machine.cooldownUntilMonoMs - env.clockState.mono,
+          COOLDOWN_MS,
+          dialogKind,
+        );
+        assert.ok(hud.getState().lease, dialogKind);
+        assert.equal(bridge.bridgeCalls.some(c => c.command === 'OBSERVE_STOP'), true, dialogKind);
+        assert.equal(bridge.bridgeCalls.some(c => c.command === 'CONTINUE'), true, dialogKind);
+      } finally {
+        hud.dispose();
+      }
+    });
+  }
+});
+
+test('fireUi: semi postSubmit UNKNOWN_DIALOG alert and confirm hides resume and blocks refire when SUBMIT_SUCCESS never arrives', async () => {
+  for (const dialogKind of ['alert', 'confirm']) {
+    const env = await createMockRuntimeEnvironment();
+    const shotId = `ud-${dialogKind}-1`;
+    await env.seedShots([
+      { shotId, plate: '23가2333' },
+      { shotId: `ud-${dialogKind}-2`, plate: '24가2444' },
+    ]);
+    const dom = createMockDom();
+
+    await withInstalledGlobals({ ...dom, chromeMock: env.chromeMock, clockState: env.clockState }, async () => {
+      let submitCount = 0;
+      const bridge = createBridgeMock(({ emitBridgeEvent }) => {
+        submitCount += 1;
+        if (submitCount === 1) {
+          emitBridgeEvent({
+            event: 'UNKNOWN_DIALOG',
+            postSubmit: true,
+            dialog: { kind: dialogKind, text: '확인 안내입니다.' },
+            action: 'pause',
+            reason: 'UNKNOWN_DIALOG',
+          });
+        }
+        return { ok: true, fired: false };
+      });
+      const hud = mountDirectReportHud({
+        callBridge: bridge.callBridge,
+        onBridgeEvent: bridge.onBridgeEvent,
+        getTheme: () => 'light',
+      });
+      try {
+        await flushAsync();
+        const sr = dom.doc.getElementById('sr-direct-report-hud-host').shadowRootRef;
+        sr.querySelector('[data-role="start"]').click();
+        await flushAsync(20);
+
+        assert.equal((await env.store.getShot(shotId)).state, 'unknown_result', dialogKind);
+        assert.equal(bridge.bridgeCalls.some(c => c.command === 'OBSERVE_STOP'), false, dialogKind);
+        assert.equal(sr.querySelector('[data-role="resume"]'), null, dialogKind);
+        assert.equal(sr.querySelector('[data-role="start"]'), null, dialogKind);
+        assert.equal(hud.getState().unknownShotId, shotId, dialogKind);
+
+        env.clockState.mono += COOLDOWN_MS + 5_000;
+        env.clockState.wall += COOLDOWN_MS + 5_000;
+        await new Promise(resolvePromise => setTimeout(resolvePromise, 320));
+        await flushAsync(10);
+
+        assert.equal(submitCount, 1, dialogKind);
+        assert.equal(hud.getState().machine.phase, 'paused', dialogKind);
+        assert.equal(hud.getState().machine.pausedReason, 'UNKNOWN_DIALOG', dialogKind);
+        assert.deepEqual(hud.getState().machine.firedShotIds, [shotId], dialogKind);
+        assert.deepEqual(hud.getState().machine.unknownResultShotIds, [shotId], dialogKind);
+        assert.equal(hud.getState().machine.pendingOutcomeShotId, shotId, dialogKind);
+      } finally {
+        hud.dispose();
+      }
+    });
+  }
+});
+
+test('fireUi: AI_CORRECT_POPUP postSubmit true and false keep observer alive and reconcile trailing SUBMIT_SUCCESS', async () => {
+  for (const postSubmit of [true, false]) {
+    const env = await createMockRuntimeEnvironment();
+    const shotId = postSubmit ? 'ac-post-1' : 'ac-pre-1';
+    await env.seedShots([
+      { shotId, plate: '31가3111' },
+      { shotId: `${shotId}-next`, plate: '32가3222' },
+    ]);
+    const dom = createMockDom();
+
+    await withInstalledGlobals({ ...dom, chromeMock: env.chromeMock, clockState: env.clockState }, async () => {
+      let submitCount = 0;
+      const bridge = createBridgeMock(({ emitBridgeEvent }) => {
+        submitCount += 1;
+        if (submitCount === 1) {
+          emitBridgeEvent({
+            event: 'AI_CORRECT_POPUP',
+            postSubmit,
+            dialog: { kind: 'alert', text: '문장을 다듬었습니다.' },
+          });
+        }
+        return { ok: true, fired: false };
+      });
+      const hud = mountDirectReportHud({
+        callBridge: bridge.callBridge,
+        onBridgeEvent: bridge.onBridgeEvent,
+        getTheme: () => 'light',
+      });
+      try {
+        await flushAsync();
+        const sr = dom.doc.getElementById('sr-direct-report-hud-host').shadowRootRef;
+        sr.querySelector('[data-role="start"]').click();
+        await flushAsync(20);
+
+        const pausedShot = await env.store.getShot(shotId);
+        assert.equal(pausedShot.state, postSubmit ? 'unknown_result' : 'paused', String(postSubmit));
+        assert.equal(
+          bridge.bridgeCalls.some(c => c.command === 'OBSERVE_STOP'),
+          false,
+          `OBSERVE_STOP must not run after AI_CORRECT_POPUP postSubmit=${postSubmit}`,
+        );
+        if (postSubmit) {
+          assert.equal(sr.querySelector('[data-role="resume"]'), null);
+        } else {
+          assert.ok(sr.querySelector('[data-role="resume"]'));
+        }
+
+        env.clockState.mono += 25;
+        env.clockState.wall += 25;
+        bridge.emitBridgeEvent({
+          event: 'SUBMIT_SUCCESS',
+          httpStatus: 200,
+          sttemntNo: postSubmit ? '1270000961' : '1270000962',
+        });
+        await flushAsync(20);
+
+        const expectedSttemntNo = postSubmit ? '1270000961' : '1270000962';
+        const submitted = await env.store.getShot(shotId);
+        assert.equal(submitted.state, 'submitted', String(postSubmit));
+        assert.equal(submitted.sttemntNo, expectedSttemntNo, String(postSubmit));
+        assert.equal(hud.getState().unknownShotId, null, String(postSubmit));
+        assert.equal(hud.getState().machine.pausedReason, null, String(postSubmit));
+        assert.equal(hud.getState().machine.phase, 'waiting_confirm', String(postSubmit));
+        assert.deepEqual(hud.getState().machine.unknownResultShotIds, [], String(postSubmit));
+        assert.equal(hud.getState().machine.pendingOutcomeShotId, null, String(postSubmit));
+        assert.deepEqual(hud.getState().machine.submittedSttemntNos, [expectedSttemntNo], String(postSubmit));
+        assert.equal(
+          hud.getState().machine.cooldownUntilMonoMs - env.clockState.mono,
+          COOLDOWN_MS,
+          String(postSubmit),
+        );
+        assert.ok(hud.getState().lease, String(postSubmit));
+        assert.equal(bridge.bridgeCalls.some(c => c.command === 'OBSERVE_STOP'), true, String(postSubmit));
+        assert.equal(bridge.bridgeCalls.some(c => c.command === 'CONTINUE'), true, String(postSubmit));
+      } finally {
+        hud.dispose();
+      }
+    });
+  }
+});
+
+test('fireUi: postSubmit AI_CORRECT_POPUP hides resume and blocks refire when SUBMIT_SUCCESS never arrives', async () => {
+  const env = await createMockRuntimeEnvironment();
+  const shotId = 'ac-post-1';
+  await env.seedShots([
+    { shotId, plate: '33가3333' },
+    { shotId: 'ac-post-2', plate: '34가3444' },
+  ]);
+  const dom = createMockDom();
+
+  await withInstalledGlobals({ ...dom, chromeMock: env.chromeMock, clockState: env.clockState }, async () => {
+    let submitCount = 0;
+    const bridge = createBridgeMock(({ emitBridgeEvent }) => {
+      submitCount += 1;
+      if (submitCount === 1) {
+        emitBridgeEvent({
+          event: 'AI_CORRECT_POPUP',
+          postSubmit: true,
+          dialog: { kind: 'alert', text: '문장을 다듬었습니다.' },
+        });
+      }
+      return { ok: true, fired: false };
+    });
+    const hud = mountDirectReportHud({
+      callBridge: bridge.callBridge,
+      onBridgeEvent: bridge.onBridgeEvent,
+      getTheme: () => 'light',
+    });
+    try {
+      await flushAsync();
+      const sr = dom.doc.getElementById('sr-direct-report-hud-host').shadowRootRef;
+      sr.querySelector('[data-role="start"]').click();
+      await flushAsync(20);
+
+      assert.equal((await env.store.getShot(shotId)).state, 'unknown_result');
+      assert.equal(bridge.bridgeCalls.some(c => c.command === 'OBSERVE_STOP'), false);
+      assert.equal(sr.querySelector('[data-role="resume"]'), null);
+      assert.equal(sr.querySelector('[data-role="start"]'), null);
+      assert.equal(hud.getState().unknownShotId, shotId);
+
+      env.clockState.mono += COOLDOWN_MS + 5_000;
+      env.clockState.wall += COOLDOWN_MS + 5_000;
+      await new Promise(resolvePromise => setTimeout(resolvePromise, 320));
+      await flushAsync(10);
+
+      assert.equal(submitCount, 1);
+      assert.equal(hud.getState().machine.phase, 'paused');
+      assert.equal(hud.getState().machine.pausedReason, 'AI_CORRECT_POPUP');
+      assert.deepEqual(hud.getState().machine.firedShotIds, [shotId]);
+      assert.deepEqual(hud.getState().machine.unknownResultShotIds, [shotId]);
+      assert.equal(hud.getState().machine.pendingOutcomeShotId, shotId);
     } finally {
       hud.dispose();
     }
