@@ -13,7 +13,7 @@ concurrency:
 jobs:
   build:
     if: github.event_name == 'workflow_dispatch' && (github.ref == 'refs/heads/dev' || github.ref == 'refs/heads/main')
-    runs-on: [self-hosted, Linux, X64, "235"]
+    runs-on: [self-hosted, Linux, X64, "236"]
     timeout-minutes: 30
     outputs:
       version: ${{ steps.release.outputs.version }}
@@ -67,6 +67,28 @@ jobs:
         env:
           PLAYWRIGHT_SKIP_BROWSER_GC: '1'
         run: |
+          if ! fc-match "Noto Sans KR" | grep -q "Noto Sans CJK KR"; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends fonts-noto-cjk
+            mkdir -p "$HOME/.config/fontconfig/conf.d"
+            cat > "$HOME/.config/fontconfig/conf.d/01-noto-cjk-kr.conf" <<'FONTCONF'
+          <?xml version="1.0"?>
+          <!DOCTYPE fontconfig SYSTEM "urn:fontconfig:fonts.dtd">
+          <fontconfig>
+            <match target="pattern">
+              <test name="family" qual="any"><string>Noto Sans KR</string></test>
+              <edit name="family" mode="prepend" binding="strong"><string>Noto Sans CJK KR</string></edit>
+            </match>
+            <match target="pattern">
+              <test name="family" qual="any"><string>sans-serif</string></test>
+              <edit name="family" mode="prepend" binding="strong"><string>Noto Sans CJK KR</string></edit>
+            </match>
+          </fontconfig>
+          FONTCONF
+            fc-cache -f
+          fi
+          fc-match "Noto Sans KR" | grep -q "Noto Sans CJK KR"
+          npx playwright-core install-deps chromium
           npx playwright-core install chromium --no-shell
           node --input-type=module <<'NODE'
           import { appendFile } from 'node:fs/promises';
@@ -103,10 +125,14 @@ jobs:
           retention-days: 1
           compression-level: 0
 
+      - name: Clean up temporary files
+        if: always()
+        run: rm -rf build artifacts
+
   release:
     needs: build
     if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
-    runs-on: [self-hosted, Linux, X64, "235"]
+    runs-on: [self-hosted, Linux, X64, "236"]
     timeout-minutes: 10
     permissions:
       contents: write
@@ -174,14 +200,18 @@ jobs:
           prerelease: false
           generate_release_notes: false
 
-  # build 와 분리된 job — 비밀값(CWS_SERVICE_ACCOUNT_JSON)은 이 job(environment: cws)에만 전달되고
-  # self-hosted 빌드 러너에는 전달되지 않는다. build 가 만든(테스트·계약 테스트·build·package 를 거친) ZIP
-  # artifact 를 Chrome Web Store API v2 로 올리고(upload) 처리 완료를 확인한 뒤 검토 제출(publish)까지 한다.
+      - name: Clean up downloaded artifacts
+        if: always()
+        run: rm -rf artifacts
+
+  # build 와 분리된 job — 비밀값(CWS_SERVICE_ACCOUNT_JSON)은 이 job(environment: cws)에만 전달된다.
+  # build 가 만든(테스트·계약 테스트·build·package 를 거친) ZIP artifact 를 Chrome Web Store API v2 로
+  # 올리고(upload) 처리 완료를 확인한 뒤 검토 제출(publish)까지 한다.
   # main 수동 실행에서만, 기존 태그 충돌 검사와 GitHub Release가 성공한 뒤 제출한다.
   cws-publish:
     needs: [build, release]
     if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64, "236"]
     timeout-minutes: 15
     environment: cws
     permissions:
@@ -219,4 +249,6 @@ jobs:
           CWS_SERVICE_ACCOUNT_JSON: ${{ secrets.CWS_SERVICE_ACCOUNT_JSON }}
           CWS_PUBLISHER_ID: ${{ vars.CWS_PUBLISHER_ID }}
           CWS_EXTENSION_ID: ${{ vars.CWS_EXTENSION_ID }}
-        run: node scripts/cws-publish.mjs ${{ needs.build.outputs.asset }}
+        run: |
+          trap 'rm -rf artifacts' EXIT
+          node scripts/cws-publish.mjs ${{ needs.build.outputs.asset }}

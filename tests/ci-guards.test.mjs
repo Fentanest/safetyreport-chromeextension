@@ -133,12 +133,14 @@ test('contracts drift check rejects tampering, missing, extra and manifest misma
   });
 });
 
-test('check workflow keeps required triggers, pinned actions, map contract checkout and cleanup', async () => {
+test('check, build and dev-build workflows use 236 runner, 1-day artifacts, pinned actions and cleanup', async () => {
   const check = await readFile(resolve(root, '.github/workflows/check.yml'), 'utf8');
   const build = await readFile(resolve(root, '.github/workflows/build.yml'), 'utf8');
+  const buildDev = await readFile(resolve(root, '.github/workflows/build-dev.yml'), 'utf8');
 
   assert.match(check, /^on:\n  pull_request:\n    branches: \[dev, main\]\n  workflow_dispatch:/m);
-  assert.match(check, /runs-on: ubuntu-24\.04/);
+  assert.match(check, /runs-on: \[self-hosted, Linux, X64, "236"\]/);
+  assert.doesNotMatch(check, /ubuntu-24\.04|ubuntu-latest|"235"/);
   assert.match(check, /permissions:\n  contents: read/);
   assert.match(check, /actions\/checkout@d23441a48e516b6c34aea4fa41551a30e30af803/);
   assert.match(check, /actions\/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38/);
@@ -176,7 +178,16 @@ test('check workflow keeps required triggers, pinned actions, map contract check
   if (check.includes('actions/upload-artifact')) assert.match(check, /retention-days: 1/);
 
   assert.match(build, /name: Build & Release Chrome extension/);
-  assert.match(build, /runs-on: \[self-hosted, Linux, X64, "235"\]/);
+  assert.equal((build.match(/runs-on: \[self-hosted, Linux, X64, "236"\]/g) || []).length, 3);
+  assert.doesNotMatch(build, /ubuntu-24\.04|ubuntu-latest|"235"/);
   assert.match(build, /actions\/upload-artifact@v7/);
   assert.match(build, /retention-days: 1/);
+
+  assert.match(buildDev, /name: Build Chrome extension \(dev\)/);
+  assert.match(buildDev, /if: github\.event_name == 'workflow_dispatch' && github\.ref == 'refs\/heads\/dev'/);
+  assert.match(buildDev, /runs-on: \[self-hosted, Linux, X64, "236"\]/);
+  assert.doesNotMatch(buildDev, /ubuntu-24\.04|ubuntu-latest|"235"/);
+  assert.match(buildDev, /actions\/upload-artifact@v7/);
+  assert.match(buildDev, /retention-days: 1/);
+  assert.match(buildDev, /if: always\(\)\n\s+run: rm -rf build artifacts/);
 });
