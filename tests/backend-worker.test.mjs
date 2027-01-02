@@ -633,10 +633,25 @@ test('manifest: official HTTP/HTTPS injection and Shadow DOM resources share the
   assert.equal(manifest.content_security_policy.extension_pages,csp);
   for(const forbidden of ["'unsafe-eval'",'http:','https:','blob:','data:'])assert.equal(csp.includes(forbidden),false,forbidden);
 });
+function assertBridgeStaticSecurity(source,label){
+  for(const forbidden of ['chrome.','localStorage','sessionStorage','indexedDB','document.cookie','fetch(']){
+    assert.equal(source.includes(forbidden),false,`${label} must not contain ${forbidden}`);
+  }
+  assert.doesNotMatch(source,/\bnew\s+(?:[\w$.]+\.)?XMLHttpRequest\b/,`${label} must not construct an XMLHttpRequest`);
+  assert.doesNotMatch(source,/\bnew\s+XHR\b/,`${label} must not construct an XHR instance`);
+  assert.doesNotMatch(source,/\bsendBeacon\b/,`${label} must not use sendBeacon`);
+  assert.doesNotMatch(source,/\bWebSocket\b/,`${label} must not use WebSocket`);
+  assert.doesNotMatch(source,/\bEventSource\b/,`${label} must not use EventSource`);
+  const xhrReferences=source.match(/\bXMLHttpRequest\b/g)||[];
+  assert.equal(xhrReferences.length,1,`${label} must reference XMLHttpRequest only once to observe the portal submit XHR`);
+  const observationReferences=source.match(/\bvar XHR = win\.XMLHttpRequest;/g)||[];
+  assert.equal(observationReferences.length,1,`${label} must reference XMLHttpRequest only through the var XHR = win.XMLHttpRequest; prototype observer`);
+}
 test('static: MAIN world bridge and hidden infer entry use no extension API, storage, cookies or network calls',()=>{
   for(const file of ['page-bridge.js','src/pageBridgeEntry.js','src/infer.js']){
     const source=readFileSync(file,'utf8');
-    for(const forbidden of ['chrome.','localStorage','sessionStorage','indexedDB','document.cookie','fetch(','XMLHttpRequest']){
+    if(file==='page-bridge.js')assertBridgeStaticSecurity(source,file);
+    else for(const forbidden of ['chrome.','localStorage','sessionStorage','indexedDB','document.cookie','fetch(','XMLHttpRequest']){
       assert.equal(source.includes(forbidden),false,`${file} must not contain ${forbidden}`);
     }
     assert.doesNotMatch(source,/setTimeout\(\s*[^,)]*,\s*150\s*\)/,`${file} must not contain a 150ms timeout`);

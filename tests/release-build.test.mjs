@@ -170,9 +170,18 @@ test('release build follows VERSION, includes cloud config, and replaces ZIP wit
       assert.ok(entries.includes(name), `missing ${name}`);
     }
     const pageBridgeBundle = await readFile(join(dir, 'build/page-bridge.js'), 'utf8');
-    for (const token of ['chrome.', 'localStorage', 'sessionStorage', 'indexedDB', 'document.cookie', 'fetch(', 'XMLHttpRequest']) {
+    for (const token of ['chrome.', 'localStorage', 'sessionStorage', 'indexedDB', 'document.cookie', 'fetch(']) {
       assert.equal(pageBridgeBundle.includes(token), false, `page-bridge.js must not contain ${token}`);
     }
+    assert.doesNotMatch(pageBridgeBundle, /\bnew\s+(?:[\w$.]+\.)?XMLHttpRequest\b/, 'page-bridge.js must not construct an XMLHttpRequest');
+    assert.doesNotMatch(pageBridgeBundle, /\bnew\s+XHR\b/, 'page-bridge.js must not construct an XHR instance');
+    assert.doesNotMatch(pageBridgeBundle, /\bsendBeacon\b/, 'page-bridge.js must not use sendBeacon');
+    assert.doesNotMatch(pageBridgeBundle, /\bWebSocket\b/, 'page-bridge.js must not use WebSocket');
+    assert.doesNotMatch(pageBridgeBundle, /\bEventSource\b/, 'page-bridge.js must not use EventSource');
+    const xhrReferences = pageBridgeBundle.match(/\bXMLHttpRequest\b/g) || [];
+    assert.equal(xhrReferences.length, 1, 'page-bridge.js must reference XMLHttpRequest only once to observe the portal submit XHR');
+    const observationReferences = pageBridgeBundle.match(/\bvar XHR = win\.XMLHttpRequest;/g) || [];
+    assert.equal(observationReferences.length, 1, 'page-bridge.js must reference XMLHttpRequest only through the var XHR = win.XMLHttpRequest; prototype observer');
     assert.doesNotMatch(pageBridgeBundle, /setTimeout\(\s*[^,)]*,\s*150\s*\)/);
     const relayBundle = await readFile(join(dir, 'build/relay.js'), 'utf8');
     for (const origin of [

@@ -357,11 +357,24 @@ async function readForm(page) {
   }));
 }
 
+function assertBridgeStaticSecurity(source, label) {
+  for (const token of ['chrome.', 'localStorage', 'sessionStorage', 'indexedDB', 'document.cookie', 'fetch(']) {
+    assert.equal(source.includes(token), false, `${label} must not contain ${token}`);
+  }
+  assert.doesNotMatch(source, /\bnew\s+(?:[\w$.]+\.)?XMLHttpRequest\b/, `${label} must not construct an XMLHttpRequest`);
+  assert.doesNotMatch(source, /\bnew\s+XHR\b/, `${label} must not construct an XHR instance`);
+  assert.doesNotMatch(source, /\bsendBeacon\b/, `${label} must not use sendBeacon`);
+  assert.doesNotMatch(source, /\bWebSocket\b/, `${label} must not use WebSocket`);
+  assert.doesNotMatch(source, /\bEventSource\b/, `${label} must not use EventSource`);
+  const xhrReferences = source.match(/\bXMLHttpRequest\b/g) || [];
+  assert.equal(xhrReferences.length, 1, `${label} must reference XMLHttpRequest only once to observe the portal submit XHR`);
+  const observationReferences = source.match(/\bvar XHR = win\.XMLHttpRequest;/g) || [];
+  assert.equal(observationReferences.length, 1, `${label} must reference XMLHttpRequest only through the var XHR = win.XMLHttpRequest; prototype observer`);
+}
+
 test('static security: bridge has no extension or storage or network access, and user wording avoids banned terms', () => {
   const bridge = readFileSync('page-bridge.js', 'utf8');
-  for (const token of ['chrome.', 'localStorage', 'sessionStorage', 'indexedDB', 'document.cookie', 'fetch(', 'XMLHttpRequest']) {
-    assert.equal(bridge.includes(token), false, `page-bridge.js must not contain ${token}`);
-  }
+  assertBridgeStaticSecurity(bridge, 'page-bridge.js');
   assert.doesNotMatch(bridge, /setTimeout\([^]*?,\s*150\s*\)/, 'no arbitrary 150ms completion timer');
   const ui = readFileSync('autofill-ui.js', 'utf8');
   assert.equal(ui.includes('__srAutofillBridgeV1Active'), false, 'ISOLATED world cannot read MAIN world window flags');
