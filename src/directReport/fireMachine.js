@@ -48,6 +48,24 @@ export function createFireMachine(options = {}) {
     ? options.maxCooldownRetriesPerShot
     : MAX_COOLDOWN_RETRIES_PER_SHOT;
 
+  const explicitUntilMono = toFiniteOrNull(options.initialCooldownUntilMonoMs);
+  const initialLastSubmitMono = toFiniteOrNull(options.initialLastSubmitMonoMs);
+  const derivedUntilMono = initialLastSubmitMono !== null
+    ? initialLastSubmitMono + cooldownMs
+    : null;
+  const initialCooldownUntilMonoMs = explicitUntilMono !== null && derivedUntilMono !== null
+    ? Math.max(explicitUntilMono, derivedUntilMono)
+    : (explicitUntilMono ?? derivedUntilMono);
+
+  const explicitUntilWall = toFiniteOrNull(options.initialCooldownUntilWallMs);
+  const initialLastSubmitWall = toFiniteOrNull(options.initialLastSubmitWallMs);
+  const derivedUntilWall = initialLastSubmitWall !== null
+    ? initialLastSubmitWall + cooldownMs
+    : null;
+  const initialCooldownUntilWallMs = explicitUntilWall !== null && derivedUntilWall !== null
+    ? Math.max(explicitUntilWall, derivedUntilWall)
+    : (explicitUntilWall ?? derivedUntilWall);
+
   const state = {
     mode,
     shotIds,
@@ -56,10 +74,11 @@ export function createFireMachine(options = {}) {
     phase: shotIds.length === 0 ? 'completed' : 'idle',
     currentIndex: 0,
     activeShotId: null,
+    pendingOutcomeShotId: null,
     submitIntentPending: false,
     pausedReason: null,
-    cooldownUntilMonoMs: null,
-    cooldownUntilWallMs: toFiniteOrNull(options.initialCooldownUntilWallMs),
+    cooldownUntilMonoMs: initialCooldownUntilMonoMs,
+    cooldownUntilWallMs: initialCooldownUntilWallMs,
     cooldownRetryMode: false,
     cooldownRetriesByShot: Object.create(null),
     lastMonoMs: toFiniteOrNull(options.initialMonoMs),
@@ -88,14 +107,31 @@ export function createFireMachine(options = {}) {
       effectiveWall = effectiveWall === null ? rawWall : Math.max(effectiveWall, rawWall);
       state.lastWallMs = effectiveWall;
     }
-    return { effectiveMono, effectiveWall };
+    const wallForCheck = rawWall !== null
+      ? effectiveWall
+      : (state.cooldownUntilMonoMs === null ? effectiveWall : null);
+    return { effectiveMono, effectiveWall, rawWall, wallForCheck };
   }
 
-  function isCooldownSatisfied(effectiveMono, effectiveWall) {
+  function extendCooldownDeadlines(effectiveMono, rawWall, effectiveWall) {
+    const nextMonoDeadline = effectiveMono + state.cooldownMs;
+    state.cooldownUntilMonoMs = state.cooldownUntilMonoMs !== null
+      ? Math.max(state.cooldownUntilMonoMs, nextMonoDeadline)
+      : nextMonoDeadline;
+    const wallBase = rawWall !== null ? effectiveWall : null;
+    if (wallBase !== null) {
+      const nextWallDeadline = wallBase + state.cooldownMs;
+      state.cooldownUntilWallMs = state.cooldownUntilWallMs !== null
+        ? Math.max(state.cooldownUntilWallMs, nextWallDeadline)
+        : nextWallDeadline;
+    }
+  }
+
+  function isCooldownSatisfied(effectiveMono, wallForCheck) {
     if (state.cooldownUntilMonoMs !== null && effectiveMono < state.cooldownUntilMonoMs) {
       return false;
     }
-    if (state.cooldownUntilWallMs !== null && effectiveWall !== null && effectiveWall < state.cooldownUntilWallMs) {
+    if (state.cooldownUntilWallMs !== null && wallForCheck !== null && wallForCheck < state.cooldownUntilWallMs) {
       return false;
     }
     return true;
@@ -103,6 +139,11 @@ export function createFireMachine(options = {}) {
 
   function isShotUnknown(shotId) {
     return state.unknownResultShotIds.includes(shotId);
+  }
+
+  function removeUnknownShot(shotId) {
+    const idx = state.unknownResultShotIds.indexOf(shotId);
+    if (idx >= 0) state.unknownResultShotIds.splice(idx, 1);
   }
 
   function fireCurrentShot(effectiveMono) {
@@ -114,6 +155,7 @@ export function createFireMachine(options = {}) {
     }
     state.phase = 'firing';
     state.activeShotId = shotId;
+    state.pendingOutcomeShotId = null;
     state.submitIntentPending = true;
     state.pausedReason = null;
     state.cooldownUntilMonoMs = null;
@@ -132,18 +174,18 @@ export function createFireMachine(options = {}) {
     return { action: 'PAUSE', reason };
   }
 
-  function interruptActiveSubmitIntent() {
+  function interruptActiveSubmitIntent(effectiveMono, rawWall, effectiveWall) {
     if (state.submitIntentPending && state.activeShotId) {
       const interruptedShotId = state.activeShotId;
       if (!state.unknownResultShotIds.includes(interruptedShotId)) {
         state.unknownResultShotIds.push(interruptedShotId);
       }
+      state.pendingOutcomeShotId = interruptedShotId;
       state.submitIntentPending = false;
       state.activeShotId = null;
       state.phase = 'paused';
       state.pausedReason = SUBMIT_INTENT_INTERRUPTED_CODE;
-      state.cooldownUntilMonoMs = null;
-      state.cooldownUntilWallMs = null;
+      extendCooldownDeadlines(effectiveMono, rawWall, effectiveWall);
       state.cooldownRetryMode = false;
       return { action: 'PAUSE', reason: SUBMIT_INTENT_INTERRUPTED_CODE, shotId: interruptedShotId };
     }
@@ -151,11 +193,11 @@ export function createFireMachine(options = {}) {
   }
 
   function step(event = {}) {
-    const { effectiveMono, effectiveWall } = advanceClocks(event.monoMs, event.wallMs);
+    const { effectiveMono, effectiveWall, rawWall, wallForCheck } = advanceClocks(event.monoMs, event.wallMs);
     const kind = event.event;
 
     if (kind === 'INTERRUPT' || kind === 'RESTART') {
-      return interruptActiveSubmitIntent();
+      return interruptActiveSubmitIntent(effectiveMono, rawWall, effectiveWall);
     }
 
     if (kind === 'START') {
@@ -167,11 +209,11 @@ export function createFireMachine(options = {}) {
         return { action: 'NONE', reason: state.pausedReason };
       }
       if (state.phase === 'idle') {
-        if (!isCooldownSatisfied(effectiveMono, effectiveWall)) {
+        if (!isCooldownSatisfied(effectiveMono, wallForCheck)) {
           state.phase = state.mode === 'auto' ? 'cooldown' : 'waiting_confirm';
           return {
             action: 'WAIT_COOLDOWN',
-            remainingMs: computeRemainingCooldownMs(state, effectiveMono, effectiveWall),
+            remainingMs: computeRemainingCooldownMs(state, effectiveMono, wallForCheck),
           };
         }
         return fireCurrentShot(effectiveMono);
@@ -180,31 +222,77 @@ export function createFireMachine(options = {}) {
     }
 
     if (kind === 'PORTAL_RESULT') {
+      const resultKind = event.kind;
+
+      if (resultKind === 'SUBMIT_SUCCESS' && state.phase === 'paused' && state.pendingOutcomeShotId) {
+        const sttemntNo = event.sttemntNo === undefined || event.sttemntNo === null
+          ? ''
+          : String(event.sttemntNo).trim();
+        if (!sttemntNo) {
+          return { action: 'NONE' };
+        }
+        const shotId = state.pendingOutcomeShotId;
+        removeUnknownShot(shotId);
+        state.submittedSttemntNos.push(sttemntNo);
+        if (state.shotIds[state.currentIndex] === shotId) {
+          state.currentIndex += 1;
+        }
+        state.pendingOutcomeShotId = null;
+        state.submitIntentPending = false;
+        state.activeShotId = null;
+        state.pausedReason = null;
+        state.cooldownRetryMode = false;
+        state.cooldownUntilMonoMs = effectiveMono + state.cooldownMs;
+        state.cooldownUntilWallMs = rawWall !== null ? effectiveWall + state.cooldownMs : state.cooldownUntilWallMs;
+        if (state.currentIndex >= state.shotIds.length) {
+          state.phase = 'completed';
+          return { action: 'COMPLETED', shotId, sttemntNo };
+        }
+        state.phase = state.mode === 'auto' ? 'cooldown' : 'waiting_confirm';
+        return {
+          action: 'WAIT_COOLDOWN',
+          shotId,
+          sttemntNo,
+          nextShotId: state.shotIds[state.currentIndex],
+          cooldownUntilMonoMs: state.cooldownUntilMonoMs,
+          cooldownUntilWallMs: state.cooldownUntilWallMs,
+          reconciled: true,
+        };
+      }
+
+      if (
+        (state.phase === 'cooldown' || state.phase === 'waiting_confirm')
+        && event.postSubmit !== true
+        && resultKind !== 'SUBMIT_SUCCESS'
+        && resultKind !== 'SUBMIT_COOLDOWN'
+      ) {
+        const reason = IMMEDIATE_PAUSE_SET.has(resultKind) ? resultKind : 'SUBMIT_ERROR';
+        return pause(reason);
+      }
+
       if (state.phase !== 'firing' || !state.activeShotId) {
         return { action: 'NONE' };
       }
-      const resultKind = event.kind;
       const shotId = state.activeShotId;
 
       if (resultKind === 'SUBMIT_SUCCESS') {
         state.submitIntentPending = false;
         state.activeShotId = null;
+        state.pendingOutcomeShotId = null;
+        removeUnknownShot(shotId);
         const sttemntNo = event.sttemntNo === undefined || event.sttemntNo === null
           ? ''
           : String(event.sttemntNo);
         state.submittedSttemntNos.push(sttemntNo);
         state.currentIndex += 1;
+        state.cooldownUntilMonoMs = effectiveMono + state.cooldownMs;
+        state.cooldownUntilWallMs = rawWall !== null ? effectiveWall + state.cooldownMs : null;
+        state.cooldownRetryMode = false;
         if (state.currentIndex >= state.shotIds.length) {
           state.phase = 'completed';
           state.pausedReason = null;
-          state.cooldownUntilMonoMs = null;
-          state.cooldownUntilWallMs = null;
-          state.cooldownRetryMode = false;
           return { action: 'COMPLETED', shotId, sttemntNo };
         }
-        state.cooldownUntilMonoMs = effectiveMono + state.cooldownMs;
-        state.cooldownUntilWallMs = effectiveWall !== null ? effectiveWall + state.cooldownMs : null;
-        state.cooldownRetryMode = false;
         state.phase = state.mode === 'auto' ? 'cooldown' : 'waiting_confirm';
         return {
           action: 'WAIT_COOLDOWN',
@@ -219,11 +307,12 @@ export function createFireMachine(options = {}) {
       if (resultKind === 'SUBMIT_COOLDOWN') {
         state.submitIntentPending = false;
         state.activeShotId = null;
+        state.pendingOutcomeShotId = null;
         const retries = state.cooldownRetriesByShot[shotId] || 0;
         if (retries < state.maxCooldownRetriesPerShot) {
           state.cooldownRetriesByShot[shotId] = retries + 1;
           state.cooldownUntilMonoMs = effectiveMono + state.cooldownMs;
-          state.cooldownUntilWallMs = effectiveWall !== null ? effectiveWall + state.cooldownMs : null;
+          state.cooldownUntilWallMs = rawWall !== null ? effectiveWall + state.cooldownMs : null;
           state.cooldownRetryMode = true;
           state.phase = 'cooldown';
           return {
@@ -233,7 +322,31 @@ export function createFireMachine(options = {}) {
             cooldownUntilWallMs: state.cooldownUntilWallMs,
           };
         }
+        extendCooldownDeadlines(effectiveMono, rawWall, effectiveWall);
+        state.cooldownRetryMode = false;
         return pause(COOLDOWN_RETRY_EXHAUSTED_CODE);
+      }
+
+      const isPostSubmit = event.postSubmit === true
+        || ((resultKind === 'SUBMIT_ERROR' || !IMMEDIATE_PAUSE_SET.has(resultKind)) && event.postSubmit !== false);
+
+      if (isPostSubmit) {
+        if (!state.unknownResultShotIds.includes(shotId)) {
+          state.unknownResultShotIds.push(shotId);
+        }
+        state.pendingOutcomeShotId = shotId;
+        state.submitIntentPending = false;
+        state.activeShotId = null;
+        state.cooldownRetryMode = false;
+        state.phase = 'paused';
+        state.pausedReason = resultKind === 'UNKNOWN_DIALOG' ? 'UNKNOWN_DIALOG' : 'SUBMIT_ERROR';
+        extendCooldownDeadlines(effectiveMono, rawWall, effectiveWall);
+        return {
+          action: 'PAUSE',
+          reason: state.pausedReason,
+          shotId,
+          unknownResult: true,
+        };
       }
 
       if (IMMEDIATE_PAUSE_SET.has(resultKind)) {
@@ -245,10 +358,10 @@ export function createFireMachine(options = {}) {
 
     if (kind === 'TICK') {
       if (state.phase !== 'cooldown') return { action: 'NONE' };
-      if (!isCooldownSatisfied(effectiveMono, effectiveWall)) {
+      if (!isCooldownSatisfied(effectiveMono, wallForCheck)) {
         return {
           action: 'WAIT_COOLDOWN',
-          remainingMs: computeRemainingCooldownMs(state, effectiveMono, effectiveWall),
+          remainingMs: computeRemainingCooldownMs(state, effectiveMono, wallForCheck),
         };
       }
       if (state.mode === 'auto' || state.cooldownRetryMode) {
@@ -261,10 +374,10 @@ export function createFireMachine(options = {}) {
       if (state.phase !== 'waiting_confirm' && !(state.mode === 'semi' && state.phase === 'cooldown')) {
         return { action: 'NONE' };
       }
-      if (!isCooldownSatisfied(effectiveMono, effectiveWall)) {
+      if (!isCooldownSatisfied(effectiveMono, wallForCheck)) {
         return {
           action: 'WAIT_COOLDOWN',
-          remainingMs: computeRemainingCooldownMs(state, effectiveMono, effectiveWall),
+          remainingMs: computeRemainingCooldownMs(state, effectiveMono, wallForCheck),
         };
       }
       return fireCurrentShot(effectiveMono);
@@ -272,9 +385,11 @@ export function createFireMachine(options = {}) {
 
     if (kind === 'RESOLVE_UNKNOWN') {
       const targetId = String(event.shotId || state.shotIds[state.currentIndex] || '');
-      const resolution = event.resolution; // 'submitted' | 'retry'
-      const idx = state.unknownResultShotIds.indexOf(targetId);
-      if (idx >= 0) state.unknownResultShotIds.splice(idx, 1);
+      const resolution = event.resolution;
+      removeUnknownShot(targetId);
+      if (state.pendingOutcomeShotId === targetId) {
+        state.pendingOutcomeShotId = null;
+      }
       if (resolution === 'submitted') {
         if (state.shotIds[state.currentIndex] === targetId) {
           state.currentIndex += 1;
@@ -295,15 +410,32 @@ export function createFireMachine(options = {}) {
     if (kind === 'RESUME') {
       if (state.phase !== 'paused') return { action: 'NONE' };
       const currentShotId = state.shotIds[state.currentIndex];
-      if (!currentShotId || isShotUnknown(currentShotId) || state.pausedReason === SUBMIT_INTENT_INTERRUPTED_CODE) {
+      if (
+        !currentShotId
+        || isShotUnknown(currentShotId)
+        || state.unknownResultShotIds.length > 0
+        || state.pausedReason === SUBMIT_INTENT_INTERRUPTED_CODE
+      ) {
         return { action: 'NONE', reason: SUBMIT_INTENT_INTERRUPTED_CODE };
       }
+      const externalMono = toFiniteOrNull(event.cooldownUntilMonoMs);
+      if (externalMono !== null) {
+        state.cooldownUntilMonoMs = state.cooldownUntilMonoMs !== null
+          ? Math.max(state.cooldownUntilMonoMs, externalMono)
+          : externalMono;
+      }
+      const externalWall = toFiniteOrNull(event.cooldownUntilWallMs);
+      if (externalWall !== null) {
+        state.cooldownUntilWallMs = state.cooldownUntilWallMs !== null
+          ? Math.max(state.cooldownUntilWallMs, externalWall)
+          : externalWall;
+      }
       state.pausedReason = null;
-      if (!isCooldownSatisfied(effectiveMono, effectiveWall)) {
+      if (!isCooldownSatisfied(effectiveMono, wallForCheck)) {
         state.phase = (state.mode === 'auto' || state.cooldownRetryMode) ? 'cooldown' : 'waiting_confirm';
         return {
           action: 'WAIT_COOLDOWN',
-          remainingMs: computeRemainingCooldownMs(state, effectiveMono, effectiveWall),
+          remainingMs: computeRemainingCooldownMs(state, effectiveMono, wallForCheck),
         };
       }
       return fireCurrentShot(effectiveMono);
@@ -324,6 +456,7 @@ export function createFireMachine(options = {}) {
       phase: state.phase,
       currentIndex: state.currentIndex,
       activeShotId: state.activeShotId,
+      pendingOutcomeShotId: state.pendingOutcomeShotId,
       submitIntentPending: state.submitIntentPending,
       pausedReason: state.pausedReason,
       cooldownUntilMonoMs: state.cooldownUntilMonoMs,
@@ -350,8 +483,14 @@ export function runFireMachineVector(vectorCase, options = {}) {
   const machine = createFireMachine({
     mode: vectorCase.mode,
     shotIds: vectorCase.shotIds,
-    cooldownMs: options.cooldownMs,
-    maxCooldownRetriesPerShot: options.maxCooldownRetriesPerShot,
+    cooldownMs: vectorCase.cooldownMs ?? options.cooldownMs,
+    maxCooldownRetriesPerShot: vectorCase.maxCooldownRetriesPerShot ?? options.maxCooldownRetriesPerShot,
+    initialMonoMs: vectorCase.initialMonoMs ?? options.initialMonoMs,
+    initialWallMs: vectorCase.initialWallMs ?? options.initialWallMs,
+    initialCooldownUntilMonoMs: vectorCase.initialCooldownUntilMonoMs ?? options.initialCooldownUntilMonoMs,
+    initialCooldownUntilWallMs: vectorCase.initialCooldownUntilWallMs ?? options.initialCooldownUntilWallMs,
+    initialLastSubmitMonoMs: vectorCase.initialLastSubmitMonoMs ?? options.initialLastSubmitMonoMs,
+    initialLastSubmitWallMs: vectorCase.initialLastSubmitWallMs ?? options.initialLastSubmitWallMs,
   });
   for (const stepEvent of vectorCase.steps || []) {
     machine.step(stepEvent);
