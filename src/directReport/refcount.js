@@ -44,9 +44,6 @@ export async function applyShotStateTransitionInTx(tx, shotId, nextState, option
     return { shot, deleteBlobIds, changed: false };
   }
   const nowMs = Number.isFinite(options.nowMs) ? options.nowMs : Date.now();
-  if (shot.state === nextState && shouldReleaseRefs(nextState) && shot.refsReleased === true) {
-    return { shot, deleteBlobIds, changed: false };
-  }
   shot.state = nextState;
   shot.updatedAtMs = nowMs;
   if (options.sttemntNo !== undefined) shot.sttemntNo = options.sttemntNo;

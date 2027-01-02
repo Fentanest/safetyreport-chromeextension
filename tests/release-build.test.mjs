@@ -54,6 +54,18 @@ test('release build follows VERSION, includes cloud config, and replaces ZIP wit
     stdio: 'pipe',
   });
   try {
+    const sourceManifest = JSON.parse(await readFile('manifest.json', 'utf8'));
+    assert.deepEqual(sourceManifest.permissions, ['storage', 'identity', 'clipboardWrite']);
+    for (const key of [
+      'host_permissions',
+      'optional_permissions',
+      'optional_host_permissions',
+      'externally_connectable',
+      'cross_origin_embedder_policy',
+      'cross_origin_opener_policy',
+    ]) {
+      assert.equal(sourceManifest[key], undefined, `source manifest.json must not declare ${key}`);
+    }
     const files = (await readdir('.')).filter(name => /\.(json|js|css|html|png)$/.test(name));
     for (const path of [...files, 'src', 'scripts', 'icons', 'assets', 'contracts', 'models']) {
       await cp(path, join(dir, path), { recursive: true });

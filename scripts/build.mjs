@@ -17,6 +17,22 @@ await mkdir(resolve(out, 'assets'), { recursive: true });
 await mkdir(resolve(out, 'ort'), { recursive: true });
 await mkdir(resolve(out, 'models'), { recursive: true });
 const manifest = JSON.parse(await readFile('manifest.json', 'utf8'));
+const REQUIRED_PERMISSIONS = ['storage', 'identity', 'clipboardWrite'];
+if (!Array.isArray(manifest.permissions)
+  || manifest.permissions.length !== REQUIRED_PERMISSIONS.length
+  || manifest.permissions.some((value, index) => value !== REQUIRED_PERMISSIONS[index])) {
+  throw new Error(`manifest.json permissions must stay exactly: ${REQUIRED_PERMISSIONS.join(', ')}`);
+}
+for (const key of [
+  'host_permissions',
+  'optional_permissions',
+  'optional_host_permissions',
+  'externally_connectable',
+  'cross_origin_embedder_policy',
+  'cross_origin_opener_policy',
+]) {
+  if (manifest[key] !== undefined) throw new Error(`manifest.json must not declare ${key}`);
+}
 manifest.version = version;
 manifest.host_permissions = url ? [`${url}/*`] : [];
 // 셀프호스트(PC) 경로가 없으므로 alarms·알림·임의 서버 host 권한을 만들지 않는다(1.3.0).
