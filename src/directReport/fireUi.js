@@ -409,6 +409,7 @@ export function mountDirectReportHud({ callBridge, onBridgeEvent, getTheme }) {
   let tickTimer = null;
   let leaseRenewTimer = null;
   let pendingSemiAutoPrepare = false;
+  let submitIntentRecorded = false;
   let lastPrepareShotId = null;
   const attemptCounts = new Map();
   let eventQueue = Promise.resolve();
@@ -893,6 +894,7 @@ export function mountDirectReportHud({ callBridge, onBridgeEvent, getTheme }) {
   }
 
   async function interruptPendingSubmission(shotId, attempt = 1, detail = null) {
+    submitIntentRecorded = false;
     stopTimers();
     pendingSemiAutoPrepare = false;
     try {
@@ -923,7 +925,7 @@ export function mountDirectReportHud({ callBridge, onBridgeEvent, getTheme }) {
   }
 
   async function pauseCurrentRun(reason, detail = null) {
-    if (machine && machine.getState().submitIntentPending) {
+    if (submitIntentRecorded && machine && machine.getState().submitIntentPending) {
       const mState = machine.getState();
       const targetId = mState.activeShotId || activeShot?.shotId || null;
       if (targetId) {
@@ -931,6 +933,7 @@ export function mountDirectReportHud({ callBridge, onBridgeEvent, getTheme }) {
         return;
       }
     }
+    submitIntentRecorded = false;
     stopTimers();
     pendingSemiAutoPrepare = false;
     try {
@@ -1093,6 +1096,7 @@ export function mountDirectReportHud({ callBridge, onBridgeEvent, getTheme }) {
       const attempt = (attemptCounts.get(shotId) || 0) + 1;
       attemptCounts.set(shotId, attempt);
       const nowWallMs = clock.nowWall();
+      submitIntentRecorded = true;
       await relay.storeRpc('updateShotState', { shotId, state: 'submitting' });
       await relay.storeRpc('appendJournal', {
         shotId,
@@ -1123,6 +1127,7 @@ export function mountDirectReportHud({ callBridge, onBridgeEvent, getTheme }) {
         if (currentPhase === 'firing') {
           const errorCode = submitRes?.errorCode || 'BRIDGE_ERROR';
           if (PRE_SUBMIT_SAFE_ERRORS.has(errorCode)) {
+            submitIntentRecorded = false;
             await relay.storeRpc('setMeta', { key: 'submitIntent', value: null }).catch(() => {});
             await relay.storeRpc('updateShotState', { shotId, state: 'paused' }).catch(() => {});
             shot.state = 'paused';
@@ -1185,6 +1190,7 @@ export function mountDirectReportHud({ callBridge, onBridgeEvent, getTheme }) {
     }
 
     if (evt.event === 'SUBMIT_SUCCESS') {
+      submitIntentRecorded = false;
       const sttemntNo = String(evt.sttemntNo || '').trim();
       // Synchronously advance state machine before awaiting async I/O to block duplicate portal events.
       const transition = machine.step({
@@ -1248,6 +1254,7 @@ export function mountDirectReportHud({ callBridge, onBridgeEvent, getTheme }) {
     }
 
     if (evt.event === 'SUBMIT_COOLDOWN') {
+      submitIntentRecorded = false;
       const transition = machine.step({
         event: 'PORTAL_RESULT',
         kind: 'SUBMIT_COOLDOWN',
@@ -1289,6 +1296,7 @@ export function mountDirectReportHud({ callBridge, onBridgeEvent, getTheme }) {
     }
 
     const pauseKind = evt.event;
+    submitIntentRecorded = false;
     machine.step({
       event: 'PORTAL_RESULT',
       kind: pauseKind,
@@ -1388,6 +1396,7 @@ export function mountDirectReportHud({ callBridge, onBridgeEvent, getTheme }) {
     submittedCount = 0;
     totalRunCount = targets.length;
     pendingSemiAutoPrepare = false;
+    submitIntentRecorded = false;
     machine = createFireMachine({
       mode,
       shotIds: targets.map(item => item.shotId),
@@ -1484,6 +1493,7 @@ export function mountDirectReportHud({ callBridge, onBridgeEvent, getTheme }) {
     }),
     dispose: () => {
       disposed = true;
+      submitIntentRecorded = false;
       stopTimers();
       unsubscribeEvents();
       window.removeEventListener('hashchange', onHashChange);

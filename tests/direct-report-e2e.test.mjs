@@ -682,14 +682,31 @@ test('direct-report E2E: semi mode, 3-shot shared-video auto mode with 62s invar
     await guardClock.installClock(50_000, 1_797_750_000_000);
     await waitForHudText(guardPage, guardClock.cdp, '보낼 신고 1건');
 
+    // 3-0: Pre-submit preparation failure (SESSION_LOST) must pause with exact reason and NOT corrupt shot into unknown_result.
+    await guardPage.evaluate(() => {
+      window.__portalLoggedIn = false;
+    });
+    await clickClosedHudRole(guardClock.cdp, 'mode-auto');
+    await clickClosedHudRole(guardClock.cdp, 'start');
+    await clickClosedHudRole(guardClock.cdp, 'confirm-auto-start');
+    await waitForHudText(guardPage, guardClock.cdp, '안전신문고 로그인이 풀렸습니다');
+    await waitForHudText(guardPage, guardClock.cdp, '이어서 보내기');
+    const shotAfterSessionLost = await studio.evaluate(() => window.__relayRequest({
+      type: 'SR_DR_STORE_RPC',
+      method: 'getShot',
+      params: { shotId: 'guard-1' },
+    }));
+    assert.equal(shotAfterSessionLost.state, 'queued', 'pre-submit SESSION_LOST must not turn shot into unknown_result');
+    await guardPage.evaluate(() => {
+      window.__portalLoggedIn = true;
+    });
+
     // 3-a: Unknown confirm pauses immediately and restores window.confirm.
     await guardPage.evaluate(() => {
       window.__origConfirmRef = window.confirm;
       window.__portalConfig.unknownDialogOnGoNext = { kind: 'confirm', text: '예상치 못한 확인창입니다' };
     });
-    await clickClosedHudRole(guardClock.cdp, 'mode-auto');
-    await clickClosedHudRole(guardClock.cdp, 'start');
-    await clickClosedHudRole(guardClock.cdp, 'confirm-auto-start');
+    await clickClosedHudRole(guardClock.cdp, 'resume');
     await waitForHudText(guardPage, guardClock.cdp, '확인하지 않은 안내 창이 나타났습니다');
     await waitForHudText(guardPage, guardClock.cdp, '이어서 보내기');
     assert.equal(await guardPage.evaluate(() => window.confirm === window.__origConfirmRef), true, 'window.confirm must be restored');
