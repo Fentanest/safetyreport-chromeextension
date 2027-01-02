@@ -133,10 +133,9 @@ test('contracts drift check rejects tampering, missing, extra and manifest misma
   });
 });
 
-test('check, build and dev-build workflows use 236 runner, 1-day artifacts, pinned actions and cleanup', async () => {
+test('check and build workflows use 236 runner, 1-day artifacts, pinned actions and cleanup', async () => {
   const check = await readFile(resolve(root, '.github/workflows/check.yml'), 'utf8');
   const build = await readFile(resolve(root, '.github/workflows/build.yml'), 'utf8');
-  const buildDev = await readFile(resolve(root, '.github/workflows/build-dev.yml'), 'utf8');
 
   assert.match(check, /^on:\n  pull_request:\n    branches: \[dev, main\]\n  workflow_dispatch:/m);
   assert.match(check, /runs-on: \[self-hosted, Linux, X64, "236"\]/);
@@ -178,16 +177,11 @@ test('check, build and dev-build workflows use 236 runner, 1-day artifacts, pinn
   if (check.includes('actions/upload-artifact')) assert.match(check, /retention-days: 1/);
 
   assert.match(build, /name: Build & Release Chrome extension/);
-  assert.equal((build.match(/runs-on: \[self-hosted, Linux, X64, "236"\]/g) || []).length, 3);
+  assert.match(build, /build-dev:\n\s+name: Build dev extension \(1-day artifact\)\n\s+if: github\.event_name == 'workflow_dispatch' && github\.ref == 'refs\/heads\/dev'/);
+  assert.equal((build.match(/runs-on: \[self-hosted, Linux, X64, "236"\]/g) || []).length, 4);
   assert.doesNotMatch(build, /ubuntu-24\.04|ubuntu-latest|"235"/);
-  assert.match(build, /actions\/upload-artifact@v7/);
-  assert.match(build, /retention-days: 1/);
-
-  assert.match(buildDev, /name: Build Chrome extension \(dev\)/);
-  assert.match(buildDev, /if: github\.event_name == 'workflow_dispatch' && github\.ref == 'refs\/heads\/dev'/);
-  assert.match(buildDev, /runs-on: \[self-hosted, Linux, X64, "236"\]/);
-  assert.doesNotMatch(buildDev, /ubuntu-24\.04|ubuntu-latest|"235"/);
-  assert.match(buildDev, /actions\/upload-artifact@v7/);
-  assert.match(buildDev, /retention-days: 1/);
-  assert.match(buildDev, /if: always\(\)\n\s+run: rm -rf build artifacts/);
+  const uploadCount = (build.match(/actions\/upload-artifact@v7/g) || []).length;
+  const retentionCount = (build.match(/retention-days: 1/g) || []).length;
+  assert.equal(uploadCount, 2);
+  assert.equal(retentionCount, uploadCount);
 });
