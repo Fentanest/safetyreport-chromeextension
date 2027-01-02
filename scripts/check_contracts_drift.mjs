@@ -2,9 +2,13 @@ import { createHash } from 'node:crypto';
 import { readdir, readFile, stat } from 'node:fs/promises';
 import { resolve } from 'node:path';
 
+const DEFAULT_CONTRACTS = ['my-reports', 'direct-report-v1'];
+
 function parseArguments(argv) {
   let localDir = process.env.LOCAL_CONTRACTS_DIR || null;
+  let localRoot = process.env.LOCAL_CONTRACTS_ROOT || null;
   let mapDir = process.env.MAP_REPO_DIR || null;
+  const contracts = [];
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === '--local-dir') {
@@ -13,19 +17,45 @@ function parseArguments(argv) {
       i += 1;
     } else if (arg.startsWith('--local-dir=')) {
       localDir = arg.slice('--local-dir='.length);
+    } else if (arg === '--local-root') {
+      localRoot = argv[i + 1];
+      if (!localRoot) throw new Error('--local-root requires a path');
+      i += 1;
+    } else if (arg.startsWith('--local-root=')) {
+      localRoot = arg.slice('--local-root='.length);
     } else if (arg === '--map-dir') {
       mapDir = argv[i + 1];
       if (!mapDir) throw new Error('--map-dir requires a path');
       i += 1;
     } else if (arg.startsWith('--map-dir=')) {
       mapDir = arg.slice('--map-dir='.length);
+    } else if (arg === '--contract') {
+      const name = argv[i + 1];
+      if (!name) throw new Error('--contract requires a name');
+      contracts.push(name);
+      i += 1;
+    } else if (arg.startsWith('--contract=')) {
+      const name = arg.slice('--contract='.length);
+      if (!name) throw new Error('--contract requires a name');
+      contracts.push(name);
     } else {
       throw new Error(`unknown argument: ${arg}`);
     }
   }
+  const mapRepoDir = resolve(mapDir || resolve('../safetyreport-community-map'));
+  if (localDir) {
+    return {
+      mode: 'single',
+      localDir: resolve(localDir),
+      mapRepoDir,
+      contracts: contracts.length > 0 ? contracts : ['my-reports'],
+    };
+  }
   return {
-    localDir: resolve(localDir || resolve('contracts/my-reports')),
-    mapRepoDir: resolve(mapDir || resolve('../safetyreport-community-map')),
+    mode: 'multi',
+    localRoot: resolve(localRoot || resolve('contracts')),
+    mapRepoDir,
+    contracts: contracts.length > 0 ? contracts : [...DEFAULT_CONTRACTS],
   };
 }
 
@@ -103,46 +133,96 @@ async function verifyTree(root, manifest, label, errors) {
   return files.length;
 }
 
-async function main() {
-  const { localDir, mapRepoDir } = parseArguments(process.argv.slice(2));
-  const mapContractsDir = resolve(mapRepoDir, 'contracts/my-reports');
+async function checkContract({ localDir, mapContractsDir }) {
   const errors = [];
+  let localManifestBuffer = null;
+  let mapManifestBuffer = null;
+  let localCount = null;
+  let mapCount = null;
 
-  const localManifestPath = resolve(localDir, 'MANIFEST.sha256');
-  let localManifestBuffer;
   try {
-    localManifestBuffer = await readFile(localManifestPath);
+    const localManifestPath = resolve(localDir, 'MANIFEST.sha256');
+    let buffer;
+    try {
+      buffer = await readFile(localManifestPath);
+    } catch (error) {
+      throw new Error(`local MANIFEST.sha256 is missing or unreadable: ${localManifestPath} (${error.code || error.message})`);
+    }
+    localManifestBuffer = buffer;
+    const localManifest = parseManifest(localManifestBuffer, 'local');
+    localCount = await verifyTree(localDir, localManifest, 'local', errors);
   } catch (error) {
-    throw new Error(`local MANIFEST.sha256 is missing or unreadable: ${localManifestPath} (${error.code || error.message})`);
+    errors.push(error.message);
   }
-  const localManifest = parseManifest(localManifestBuffer, 'local');
-  const localCount = await verifyTree(localDir, localManifest, 'local', errors);
 
-  const mapManifestPath = resolve(mapContractsDir, 'MANIFEST.sha256');
-  let mapManifestBuffer;
   try {
-    mapManifestBuffer = await readFile(mapManifestPath);
+    const mapManifestPath = resolve(mapContractsDir, 'MANIFEST.sha256');
+    let buffer;
+    try {
+      buffer = await readFile(mapManifestPath);
+    } catch (error) {
+      throw new Error(`map MANIFEST.sha256 is missing or unreadable: ${mapManifestPath} (${error.code || error.message})`);
+    }
+    mapManifestBuffer = buffer;
+    if (localManifestBuffer && !localManifestBuffer.equals(mapManifestBuffer)) {
+      errors.push(`MANIFEST.sha256 differs between local and map: local=${sha256(localManifestBuffer)}, map=${sha256(mapManifestBuffer)}`);
+    }
+    const mapManifest = parseManifest(mapManifestBuffer, 'map');
+    mapCount = await verifyTree(mapContractsDir, mapManifest, 'map', errors);
   } catch (error) {
-    throw new Error(`map MANIFEST.sha256 is missing or unreadable: ${mapManifestPath} (${error.code || error.message})`);
+    errors.push(error.message);
   }
-  if (!localManifestBuffer.equals(mapManifestBuffer)) {
-    errors.push(`MANIFEST.sha256 differs between local and map: local=${sha256(localManifestBuffer)}, map=${sha256(mapManifestBuffer)}`);
-  }
-  const mapManifest = parseManifest(mapManifestBuffer, 'map');
-  const mapCount = await verifyTree(mapContractsDir, mapManifest, 'map', errors);
 
-  if (errors.length > 0) {
-    for (const error of errors) console.error(`CONTRACT_DRIFT: ${error}`);
-    console.error(`Contract drift check failed (${errors.length} issue${errors.length === 1 ? '' : 's'}).`);
+  if (localCount !== null && mapCount !== null && localCount !== mapCount) {
+    errors.push(`file count differs: local=${localCount}, map=${mapCount}`);
+  }
+
+  return {
+    errors,
+    localCount,
+    manifestSha256: localManifestBuffer ? sha256(localManifestBuffer) : null,
+  };
+}
+
+async function main() {
+  const options = parseArguments(process.argv.slice(2));
+  if (options.mode === 'single' && options.contracts.length === 1) {
+    const name = options.contracts[0];
+    const result = await checkContract({
+      localDir: options.localDir,
+      mapContractsDir: resolve(options.mapRepoDir, 'contracts', name),
+    });
+    if (result.errors.length > 0) {
+      for (const error of result.errors) console.error(`CONTRACT_DRIFT: ${error}`);
+      console.error(`Contract drift check failed (${result.errors.length} issue${result.errors.length === 1 ? '' : 's'}).`);
+      process.exitCode = 1;
+      return;
+    }
+    console.log(`Contract drift check passed: files=${result.localCount} manifest_sha256=${result.manifestSha256}`);
+    return;
+  }
+
+  const results = [];
+  let totalErrors = 0;
+  for (const name of options.contracts) {
+    const localDir = options.mode === 'single'
+      ? (options.contracts.length === 1 ? options.localDir : resolve(options.localDir, name))
+      : resolve(options.localRoot, name);
+    const mapContractsDir = resolve(options.mapRepoDir, 'contracts', name);
+    const result = await checkContract({ localDir, mapContractsDir });
+    results.push({ name, ...result });
+    for (const error of result.errors) console.error(`CONTRACT_DRIFT: [${name}] ${error}`);
+    totalErrors += result.errors.length;
+  }
+  if (totalErrors > 0) {
+    console.error(`Contract drift check failed (${totalErrors} issue${totalErrors === 1 ? '' : 's'}).`);
     process.exitCode = 1;
     return;
   }
-  if (localCount !== mapCount) {
-    console.error(`CONTRACT_DRIFT: file count differs: local=${localCount}, map=${mapCount}`);
-    process.exitCode = 1;
-    return;
+  for (const result of results) {
+    console.log(`Contract drift check passed: ${result.name} files=${result.localCount} manifest_sha256=${result.manifestSha256}`);
   }
-  console.log(`Contract drift check passed: files=${localCount} manifest_sha256=${sha256(localManifestBuffer)}`);
+  console.log(`Contract drift check passed: contracts=${results.map(result => result.name).join(',')}`);
 }
 
 try {

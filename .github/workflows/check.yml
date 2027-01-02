@@ -4,6 +4,12 @@ on:
   pull_request:
     branches: [dev, main]
   workflow_dispatch:
+    inputs:
+      map_ref:
+        description: 'Target branch or ref in safetyreport-community-map for contract drift check'
+        required: false
+        default: 'dev'
+        type: string
 
 permissions:
   contents: read
@@ -31,10 +37,12 @@ jobs:
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           repository: Fentanest/safetyreport-community-map
-          ref: dev
+          ref: ${{ inputs.map_ref || 'dev' }}
           ssh-key: ${{ secrets.MAP_READ_DEPLOY_KEY }}
           path: tmp-map-contracts
-          sparse-checkout: contracts/my-reports
+          sparse-checkout: |
+            contracts/my-reports
+            contracts/direct-report-v1
           fetch-depth: 1
           persist-credentials: false
 

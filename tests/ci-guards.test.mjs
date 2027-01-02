@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -133,21 +134,132 @@ test('contracts drift check rejects tampering, missing, extra and manifest misma
   });
 });
 
+const sha256Hex = buffer => createHash('sha256').update(buffer).digest('hex');
+
+async function writeContractFixture(dir, files) {
+  await mkdir(dir, { recursive: true });
+  const lines = [];
+  for (const [rel, content] of Object.entries(files)) {
+    const full = join(dir, rel);
+    await mkdir(resolve(full, '..'), { recursive: true });
+    await writeFile(full, content);
+    lines.push(`${sha256Hex(Buffer.from(content))}  ./${rel}`);
+  }
+  lines.sort();
+  await writeFile(join(dir, 'MANIFEST.sha256'), `${lines.join('\n')}\n`);
+}
+
+async function withMultiDriftFixture(callback) {
+  const workspace = await mkdtemp(join(tmpdir(), 'sr-multi-drift-fixture-'));
+  try {
+    const localRoot = join(workspace, 'local-contracts');
+    const mapRepo = join(workspace, 'map');
+    const fixtures = {
+      'my-reports': { 'types.ts': 'export type Report = { id: string };\n', 'fixtures/empty.json': '{"items":[]}\n' },
+      'direct-report-v1': { 'schema.json': '{"title":"direct-report-v1"}\n', 'fixtures/sample.json': '{"ok":true}\n' },
+    };
+    for (const [name, files] of Object.entries(fixtures)) {
+      await writeContractFixture(join(localRoot, name), files);
+      await writeContractFixture(join(mapRepo, 'contracts', name), files);
+    }
+    const reset = async () => {
+      await rm(localRoot, { recursive: true, force: true });
+      await rm(join(mapRepo, 'contracts'), { recursive: true, force: true });
+      for (const [name, files] of Object.entries(fixtures)) {
+        await writeContractFixture(join(localRoot, name), files);
+        await writeContractFixture(join(mapRepo, 'contracts', name), files);
+      }
+    };
+    await callback({ workspace, localRoot, mapRepo, reset });
+  } finally {
+    await rm(workspace, { recursive: true, force: true });
+  }
+}
+
+test('contracts drift check validates both contracts by default and reports any direct-report-v1 drift', async () => {
+  await withMultiDriftFixture(async ({ workspace, localRoot, mapRepo, reset }) => {
+    const valid = run(drift, [], { LOCAL_CONTRACTS_DIR: '', LOCAL_CONTRACTS_ROOT: localRoot, MAP_REPO_DIR: mapRepo });
+    assert.equal(valid.status, 0, valid.stderr || valid.stdout);
+    assert.match(valid.stdout, /Contract drift check passed: my-reports files=\d+ manifest_sha256=[0-9a-f]{64}/);
+    assert.match(valid.stdout, /Contract drift check passed: direct-report-v1 files=\d+ manifest_sha256=[0-9a-f]{64}/);
+    assert.match(valid.stdout, /Contract drift check passed: contracts=my-reports,direct-report-v1/);
+
+    const viaArgs = run(drift, ['--local-root', localRoot, '--map-dir', mapRepo], { LOCAL_CONTRACTS_DIR: '' });
+    assert.equal(viaArgs.status, 0, viaArgs.stderr || viaArgs.stdout);
+    assert.match(viaArgs.stdout, /contracts=my-reports,direct-report-v1/);
+
+    const onlyOne = run(drift, ['--local-root', localRoot, '--map-dir', mapRepo, '--contract', 'my-reports'], { LOCAL_CONTRACTS_DIR: '' });
+    assert.equal(onlyOne.status, 0, onlyOne.stderr || onlyOne.stdout);
+    assert.match(onlyOne.stdout, /Contract drift check passed: my-reports files=\d+/);
+    assert.doesNotMatch(onlyOne.stdout, /direct-report-v1/);
+
+    const target = join(localRoot, 'direct-report-v1', 'schema.json');
+    const original = await readFile(target);
+    await writeFile(target, Buffer.concat([original, Buffer.from(' ')]));
+    const tampered = run(drift, [], { LOCAL_CONTRACTS_DIR: '', LOCAL_CONTRACTS_ROOT: localRoot, MAP_REPO_DIR: mapRepo });
+    assert.notEqual(tampered.status, 0, '1-byte direct-report-v1 tampering must fail');
+    assert.match(tampered.stderr, /CONTRACT_DRIFT: \[direct-report-v1\] local: hash mismatch for schema\.json/);
+    await reset();
+
+    const missingPath = join(localRoot, 'direct-report-v1', 'schema.json');
+    const missingOriginal = await readFile(missingPath);
+    await rm(missingPath);
+    const missing = run(drift, [], { LOCAL_CONTRACTS_DIR: '', LOCAL_CONTRACTS_ROOT: localRoot, MAP_REPO_DIR: mapRepo });
+    assert.notEqual(missing.status, 0, 'missing direct-report-v1 file must fail');
+    assert.match(missing.stderr, /CONTRACT_DRIFT: \[direct-report-v1\] local: listed file is missing: schema\.json/);
+    await writeFile(missingPath, missingOriginal);
+
+    const extraPath = join(localRoot, 'direct-report-v1', 'extra.txt');
+    await writeFile(extraPath, 'unlisted\n');
+    const extra = run(drift, [], { LOCAL_CONTRACTS_DIR: '', LOCAL_CONTRACTS_ROOT: localRoot, MAP_REPO_DIR: mapRepo });
+    assert.notEqual(extra.status, 0, 'unlisted direct-report-v1 file must fail');
+    assert.match(extra.stderr, /CONTRACT_DRIFT: \[direct-report-v1\] local: unlisted file present: extra\.txt/);
+    await reset();
+
+    const mapManifestPath = join(mapRepo, 'contracts', 'direct-report-v1', 'MANIFEST.sha256');
+    const mapManifest = await readFile(mapManifestPath, 'utf8');
+    const changedManifest = mapManifest.replace(/^[0-9a-f]{64}/, '0'.repeat(64));
+    assert.notEqual(changedManifest, mapManifest);
+    await writeFile(mapManifestPath, changedManifest);
+    const mismatch = run(drift, [], { LOCAL_CONTRACTS_DIR: '', LOCAL_CONTRACTS_ROOT: localRoot, MAP_REPO_DIR: mapRepo });
+    assert.notEqual(mismatch.status, 0, 'direct-report-v1 MANIFEST mismatch must fail');
+    assert.match(mismatch.stderr, /CONTRACT_DRIFT: \[direct-report-v1\] MANIFEST\.sha256 differs between local and map/);
+    await reset();
+
+    await rm(join(mapRepo, 'contracts', 'direct-report-v1'), { recursive: true, force: true });
+    const absent = run(drift, [], { LOCAL_CONTRACTS_DIR: '', LOCAL_CONTRACTS_ROOT: localRoot, MAP_REPO_DIR: mapRepo });
+    assert.notEqual(absent.status, 0, 'missing direct-report-v1 directory must fail');
+    assert.match(absent.stderr, /CONTRACT_DRIFT: \[direct-report-v1\]/);
+    assert.match(absent.stderr, /map MANIFEST\.sha256 is missing/);
+
+    await rm(join(localRoot, 'direct-report-v1'), { recursive: true, force: true });
+    await reset();
+    await rm(join(localRoot, 'direct-report-v1'), { recursive: true, force: true });
+    const absentLocal = run(drift, [], { LOCAL_CONTRACTS_DIR: '', LOCAL_CONTRACTS_ROOT: localRoot, MAP_REPO_DIR: mapRepo });
+    assert.notEqual(absentLocal.status, 0, 'missing local direct-report-v1 directory must fail');
+    assert.match(absentLocal.stderr, /CONTRACT_DRIFT: \[direct-report-v1\]/);
+    assert.match(absentLocal.stderr, /local MANIFEST\.sha256 is missing/);
+
+    const check = await readFile(resolve(root, '.github/workflows/check.yml'), 'utf8');
+    assert.match(check, /MAP_REPO_DIR="\$PWD\/tmp-map-contracts" npm run test:contracts-drift/);
+  });
+});
+
 test('check and build workflows use 236 runner, 1-day artifacts, pinned actions and cleanup', async () => {
   const check = await readFile(resolve(root, '.github/workflows/check.yml'), 'utf8');
   const build = await readFile(resolve(root, '.github/workflows/build.yml'), 'utf8');
 
-  assert.match(check, /^on:\n  pull_request:\n    branches: \[dev, main\]\n  workflow_dispatch:/m);
+  assert.match(check, /^on:\n  pull_request:\n    branches: \[dev, main\]\n  workflow_dispatch:\n    inputs:\n      map_ref:\n        description: 'Target branch or ref in safetyreport-community-map for contract drift check'\n        required: false\n        default: 'dev'\n        type: string/m);
   assert.match(check, /runs-on: \[self-hosted, Linux, X64, "236"\]/);
   assert.doesNotMatch(check, /ubuntu-24\.04|ubuntu-latest|"235"/);
   assert.match(check, /permissions:\n  contents: read/);
   assert.match(check, /actions\/checkout@d23441a48e516b6c34aea4fa41551a30e30af803/);
   assert.match(check, /actions\/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38/);
   assert.match(check, /repository: Fentanest\/safetyreport-community-map/);
-  assert.match(check, /ref: dev/);
+  assert.match(check, /ref: \$\{\{ inputs\.map_ref \|\| 'dev' \}\}/);
   assert.match(check, /ssh-key: \$\{\{ secrets\.MAP_READ_DEPLOY_KEY \}\}/);
   assert.match(check, /path: tmp-map-contracts/);
-  assert.match(check, /sparse-checkout: contracts\/my-reports/);
+  assert.match(check, /sparse-checkout: \|\n\s+contracts\/my-reports\n\s+contracts\/direct-report-v1\n/);
   assert.match(check, /fetch-depth: 1/);
   assert.match(check, /persist-credentials: false/g);
   assert.match(check, /MAP_REPO_DIR="\$PWD\/tmp-map-contracts" npm run test:contracts-drift/);

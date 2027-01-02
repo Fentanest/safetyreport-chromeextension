@@ -1,5 +1,6 @@
 'use strict';
 (() => {
+  const STUDIO_URL='https://safemap.worklazy.net/studio';
   const content=document.getElementById('content');
   const account=document.getElementById('accountState');
   const statusDot=document.getElementById('statusDot');
@@ -179,5 +180,9 @@
     try{chrome.storage?.sync?.set?.({theme:next});}catch{/* 저장 API가 없는 최소 mock에서도 토글은 동작한다 */}
   });
   document.getElementById('settings').addEventListener('click',()=>chrome.runtime.openOptionsPage());
+  document.getElementById('openStudio').addEventListener('click',()=>{
+    if(chrome.tabs?.create){chrome.tabs.create({url:STUDIO_URL});return;}
+    send({type:'OPEN_STUDIO'}).catch(()=>{});
+  });
   load();
 })();
