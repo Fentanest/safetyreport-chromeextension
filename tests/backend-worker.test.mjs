@@ -245,6 +245,154 @@ test('worker: official HTTP and HTTPS pages can query but cannot access credenti
   ])await assert.rejects(app.send({type:'SEARCH',kind:'vehicle',query:'12가3456'},'content',sender),/MESSAGE_REJECTED/);
   assert.equal(app.calls.filter(call=>call.url).length,networkCount);
 });
+test('worker: relay role is restricted to DR_* messages; DR_STATUS returns lease and sign-in state without credentials', async () => {
+  const app = await worker({ local: { [authKey]: session('secret-account-id') }, fetchImpl: async () => { throw new Error('no network expected'); } });
+  const relay = (message, overrides = {}) => app.send(message, 'content', { url: app.chrome.runtime.getURL('relay.html'), frameId: 0, ...overrides });
+  const status = await relay({ type: 'DR_STATUS' });
+  assert.equal(status.signedIn, true);
+  assert.equal(status.connected, true);
+  assert.equal(status.leaseActive, false);
+  assert.equal(status.lease, null);
+  assert.equal(status.fencingToken, null);
+  assert.equal(Object.hasOwn(status, 'userId'), false);
+  assert.equal(JSON.stringify(status).includes('secret-account-id'), false);
+  assert.equal(JSON.stringify(status).includes('private-access'), false);
+
+  for (const type of ['LOGIN', 'LOGOUT', 'SUMMARY', 'TEST_CLOUD', 'STATUS', 'OPEN_STUDIO'])
+    await assert.rejects(relay({ type }), /FORBIDDEN/);
+  await assert.rejects(relay({ type: 'SEARCH', kind: 'vehicle', query: '12가3456' }), /FORBIDDEN/);
+  await assert.rejects(relay({ type: 'NUMBERS', kind: 'vehicle', query: '12가3456' }), /FORBIDDEN/);
+  assert.equal(app.calls.filter(call => call.url).length, 0, 'forbidden relay requests must not reach the network');
+
+  // Content pages cannot call the relay-only direct report endpoints either.
+  for (const message of [
+    { type: 'DR_STATUS' },
+    { type: 'DR_LEASE_ACQUIRE', ownerId: 'owner-a' },
+    { type: 'DR_LEASE_RELEASE', ownerId: 'owner-a' },
+    { type: 'DR_PLATE_DUPLICATE_COUNT', plate: '12가3456' },
+    { type: 'DR_STORE_RPC', method: 'getStatusSummary', params: {} },
+  ]) {
+    await assert.rejects(app.send(message, 'content'), /FORBIDDEN/);
+  }
+});
+
+test('worker: portal lease is mutually exclusive, owner-renewable, expires, and only the owner can release', async () => {
+  const app = await worker({ local: { [authKey]: session('a') } });
+  const relay = message => app.send(message, 'content', { url: app.chrome.runtime.getURL('relay.html'), frameId: 0 });
+
+  const first = await relay({ type: 'DR_LEASE_ACQUIRE', ownerId: 'owner-a', tabId: 101 });
+  assert.equal(first.acquired, true);
+  assert.equal(first.lease.ownerId, 'owner-a');
+  assert.equal(first.lease.tabId, 101);
+  assert.equal(first.lease.fencingToken, 1);
+  assert.ok(first.lease.expiresAtMs > Date.now());
+
+  const renewed = await relay({ type: 'DR_LEASE_ACQUIRE', ownerId: 'owner-a', tabId: 101 });
+  assert.equal(renewed.acquired, true);
+  assert.equal(renewed.lease.fencingToken, 1);
+  assert.ok(renewed.lease.expiresAtMs >= first.lease.expiresAtMs);
+
+  const conflict = await relay({ type: 'DR_LEASE_ACQUIRE', ownerId: 'owner-b', tabId: 202 });
+  assert.equal(conflict.acquired, false);
+  assert.equal(conflict.reason, 'LEASE_HELD');
+  assert.equal(conflict.lease.ownerId, 'owner-a');
+  assert.equal(conflict.lease.fencingToken, 1);
+
+  const rejectedRelease = await relay({ type: 'DR_LEASE_RELEASE', ownerId: 'owner-b' });
+  assert.equal(rejectedRelease.released, false);
+  assert.equal(rejectedRelease.reason, 'NOT_LEASE_OWNER');
+
+  const status = await relay({ type: 'DR_STATUS' });
+  assert.equal(status.leaseActive, true);
+  assert.equal(status.lease.ownerId, 'owner-a');
+  assert.equal(status.fencingToken, 1);
+
+  const released = await relay({ type: 'DR_LEASE_RELEASE', ownerId: 'owner-a' });
+  assert.equal(released.released, true);
+  assert.equal(released.lease, null);
+
+  const second = await relay({ type: 'DR_LEASE_ACQUIRE', ownerId: 'owner-b', tabId: 202 });
+  assert.equal(second.acquired, true);
+  assert.equal(second.lease.ownerId, 'owner-b');
+  assert.equal(second.lease.tabId, 202);
+  assert.equal(second.lease.fencingToken, 2);
+
+  await app.chrome.storage.session.set({
+    srDrPortalLease: { ...second.lease, expiresAtMs: Date.now() - 1 },
+  });
+  const afterExpiry = await relay({ type: 'DR_LEASE_ACQUIRE', ownerId: 'owner-a', tabId: 101 });
+  assert.equal(afterExpiry.acquired, true);
+  assert.equal(afterExpiry.lease.ownerId, 'owner-a');
+  assert.equal(afterExpiry.lease.fencingToken, 3);
+});
+
+test('worker: DR_PLATE_DUPLICATE_COUNT returns only aggregate counts, reuses cache and hides account data when signed out', async () => {
+  const activeFixture = fixture('search-vehicle-active-first-page');
+  const requests = [];
+  const app = await worker({
+    local: { [authKey]: session('user-secret-123') },
+    fetchImpl: async (url, options) => {
+      requests.push({ url, body: JSON.parse(options.body) });
+      return new Response(JSON.stringify(activeFixture));
+    },
+  });
+  const relay = message => app.send(message, 'content', { url: app.chrome.runtime.getURL('relay.html'), frameId: 0 });
+  const first = await relay({ type: 'DR_PLATE_DUPLICATE_COUNT', plate: '12가3456' });
+  const clean = value => JSON.parse(JSON.stringify(value));
+  assert.deepEqual(Object.keys(first).sort(), ['activeCount', 'recent7dCount', 'signedIn', 'total']);
+  assert.deepEqual(clean(first), {
+    signedIn: true,
+    total: activeFixture.plate_stats.total_all,
+    activeCount: activeFixture.summary.active_counts.total,
+    recent7dCount: activeFixture.plate_stats.recent_7d_count,
+  });
+  const serialized = JSON.stringify(first);
+  for (const secret of ['user-secret-123', 'private-access', 'private-refresh', '12가3456', 'SPP-']) {
+    assert.equal(serialized.includes(secret), false, secret);
+  }
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].body.kind, 'vehicle');
+  assert.equal(requests[0].body.query, '12가3456');
+  assert.equal(requests[0].body.status_scope, 'all');
+
+  const cached = await relay({ type: 'DR_PLATE_DUPLICATE_COUNT', query: '12가3456' });
+  assert.deepEqual(clean(cached), clean(first));
+  assert.equal(requests.length, 1, 'the 60 second my-reports cache must serve the repeated query');
+
+  const signedOut = await worker({ local: {} });
+  const empty = await signedOut.send({ type: 'DR_PLATE_DUPLICATE_COUNT', plate: '12가3456' }, 'content', {
+    url: signedOut.chrome.runtime.getURL('relay.html'),
+    frameId: 0,
+  });
+  assert.deepEqual(clean(empty), { signedIn: false, total: null, activeCount: null, recent7dCount: null });
+  assert.equal(signedOut.calls.filter(call => call.url).length, 0);
+});
+
+test('worker: OPEN_STUDIO opens the studio for trusted and content roles only', async () => {
+  const opened = [];
+  const app = await worker({});
+  app.chrome.tabs.create = async options => {
+    opened.push(options);
+    return { id: 77 };
+  };
+  const clean = value => JSON.parse(JSON.stringify(value));
+  const trusted = await app.send({ type: 'OPEN_STUDIO' });
+  assert.deepEqual(clean(trusted), { opened: true, url: 'https://safemap.worklazy.net/studio' });
+  const content = await app.send({ type: 'OPEN_STUDIO' }, 'content');
+  assert.deepEqual(clean(content), { opened: true, url: 'https://safemap.worklazy.net/studio' });
+  assert.deepEqual(clean(opened), [
+    { url: 'https://safemap.worklazy.net/studio' },
+    { url: 'https://safemap.worklazy.net/studio' },
+  ]);
+  await assert.rejects(app.send({ type: 'OPEN_STUDIO' }, 'content', {
+    url: app.chrome.runtime.getURL('relay.html'),
+    frameId: 0,
+  }), /FORBIDDEN/);
+  assert.equal(opened.length, 2);
+  const manifest = JSON.parse(readFileSync('manifest.json', 'utf8'));
+  assert.equal(manifest.permissions.includes('tabs'), false);
+});
+
 test('manifest: official HTTP/HTTPS injection and Shadow DOM resources share the same exact host scope',()=>{
   const manifest=JSON.parse(readFileSync('manifest.json','utf8'));
   // The real site serves identical content with and without "www" (no redirect either way).
@@ -256,22 +404,36 @@ test('manifest: official HTTP/HTTPS injection and Shadow DOM resources share the
   assert.deepEqual(manifest.content_scripts[1],{
     matches:sites,js:['page-bridge.js'],run_at:'document_idle',world:'MAIN',all_frames:false,
   });
-  assert.equal(manifest.web_accessible_resources.length,2);
+  assert.equal(manifest.web_accessible_resources.length,3);
   assert.deepEqual(manifest.web_accessible_resources[0],{resources:['ui-tokens.css','ui-components.css'],matches:sites});
   assert.deepEqual(manifest.web_accessible_resources[1],{resources:['infer.html','infer.js','ort/ort-wasm-simd-threaded.wasm','ort/ort-wasm-simd-threaded.mjs','models/plate_det_r6_fp32.onnx','models/plate_rec_hd_v8_fp32.onnx','models/moto_rec_v6_fp32.onnx','models/moto_config.json','models/osd_det_v4_fp32.onnx','models/osd_rec_v3_fp32.onnx','models/osd_config.json'],matches:sites,use_dynamic_url:true});
+  const relayMatches=[
+    'https://safemap.worklazy.net/*',
+    'https://safemap-dev.worklazy.net/*',
+    'http://www.safetyreport.go.kr/*',
+    'https://www.safetyreport.go.kr/*',
+    'http://safetyreport.go.kr/*',
+    'https://safetyreport.go.kr/*',
+  ];
+  assert.deepEqual(manifest.web_accessible_resources[2],{resources:['relay.html','relay.js'],matches:relayMatches});
+  assert.equal(Object.hasOwn(manifest.web_accessible_resources[2],'use_dynamic_url'),false);
   assert.equal(manifest.permissions.includes('cookies'),false);
   assert.equal(manifest.permissions.includes('webRequest'),false);
   assert.deepEqual(manifest.permissions,['storage','identity','clipboardWrite']);
+  for(const key of ['optional_permissions','optional_host_permissions','host_permissions','externally_connectable','cross_origin_embedder_policy','cross_origin_opener_policy']){
+    assert.equal(manifest[key],undefined,key);
+  }
   const csp="script-src 'self' 'wasm-unsafe-eval'; object-src 'self';";
   assert.equal(manifest.content_security_policy.extension_pages,csp);
   for(const forbidden of ["'unsafe-eval'",'http:','https:','blob:','data:'])assert.equal(csp.includes(forbidden),false,forbidden);
 });
 test('static: MAIN world bridge and hidden infer entry use no extension API, storage, cookies or network calls',()=>{
-  for(const file of ['page-bridge.js','src/infer.js']){
+  for(const file of ['page-bridge.js','src/pageBridgeEntry.js','src/infer.js']){
     const source=readFileSync(file,'utf8');
     for(const forbidden of ['chrome.','localStorage','sessionStorage','indexedDB','document.cookie','fetch(','XMLHttpRequest']){
       assert.equal(source.includes(forbidden),false,`${file} must not contain ${forbidden}`);
     }
+    assert.doesNotMatch(source,/setTimeout\(\s*[^,)]*,\s*150\s*\)/,`${file} must not contain a 150ms timeout`);
   }
 });
 test('ortRuntime: same-origin fetch guard allows only the packaged model/ORT files and GET', async () => {

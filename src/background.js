@@ -1,6 +1,7 @@
 import { createClient } from '@supabase/supabase-js';
 import { buildRequest, classifyError, retryAfterSeconds, projectCloudDto } from './myReportsClient.js';
 import { migrateFromSelfhost } from './migration.js';
+import { createDirectReportStore, createIndexedDbDriver } from './directReport/store.js';
 
 const SUPABASE_URL = __SUPABASE_URL__;
 const PUBLISHABLE_KEY = __SUPABASE_KEY__;
@@ -324,14 +325,351 @@ async function reports(mode, message) {
 
 const ERROR_CODES = new Set(['NOT_CONFIGURED','CLOUD_SHORT_VEHICLE_UNSUPPORTED','AUTH_REQUIRED','ACCESS_DENIED','RATE_LIMITED','UNAVAILABLE','REQUEST_FAILED',
   'DATASET_CHANGED','NUMBERS_LIMIT_EXCEEDED','INVALID_QUERY','STALE_SESSION','FORBIDDEN','UNKNOWN_MESSAGE',
-  'LOGIN_START_FAILED','LOGIN_EXPIRED','LOGIN_CALLBACK_INVALID','LOGIN_EXCHANGE_FAILED']);
+  'LOGIN_START_FAILED','LOGIN_EXPIRED','LOGIN_CALLBACK_INVALID','LOGIN_EXCHANGE_FAILED',
+  'INVALID_ARGUMENT','BLOB_NOT_FOUND','BLOB_NOT_READY','BLOB_INCOMPLETE','SHOT_NOT_FOUND','STORE_UNAVAILABLE']);
 const safeError = error => ERROR_CODES.has(error?.message) ? error.message : 'REQUEST_FAILED';
 function senderRole(sender) {
   if (sender.id !== chrome.runtime.id) return null;
   if (sender.url === chrome.runtime.getURL('popup.html') || sender.url === chrome.runtime.getURL('options.html')) return 'trusted';
+  if (sender.url === chrome.runtime.getURL('relay.html')) return 'relay';
   // The real site serves identical content on the bare host too (no redirect either way).
   if (sender.frameId === 0 && /^https?:\/\/(?:www\.)?safetyreport\.go\.kr\//.test(sender.url || '')) return 'content';
   return null;
+}
+
+const DR_LEASE_KEY = 'srDrPortalLease';
+const DR_LEASE_SEQ_KEY = 'srDrPortalLeaseSeq';
+const DR_LEASE_TTL_MS = 90_000;
+const STUDIO_URL = 'https://safemap.worklazy.net/studio';
+const DR_STORE_METHODS = new Set([
+  'runStartupCleanup', 'beginBlobWrite', 'writeBlobChunk', 'commitBlobWrite', 'readBlobChunk',
+  'getBlobMeta', 'hasBlobBinary', 'saveShotGroup', 'listShots', 'getShot', 'updateShotState',
+  'deleteShot', 'appendJournal', 'listJournal', 'getMeta', 'setMeta', 'getStatusSummary',
+]);
+let drLeaseQueue = Promise.resolve();
+let drStorePromise = null;
+
+function withDrLeaseQueue(task) {
+  const run = drLeaseQueue.then(task, task);
+  drLeaseQueue = run.then(() => {}, () => {});
+  return run;
+}
+
+function readStoredDrLease() {
+  return chrome.storage.session.get(DR_LEASE_KEY).then(value => value[DR_LEASE_KEY] || null);
+}
+
+function acquireDrLease(message, sender) {
+  return withDrLeaseQueue(async () => {
+    const nowMs = Date.now();
+    const sessionValues = await chrome.storage.session.get([DR_LEASE_KEY, DR_LEASE_SEQ_KEY]);
+    const stored = sessionValues[DR_LEASE_KEY] || null;
+    const lastToken = Math.max(
+      Number.isInteger(stored?.fencingToken) ? stored.fencingToken : 0,
+      Number.isInteger(sessionValues[DR_LEASE_SEQ_KEY]) ? sessionValues[DR_LEASE_SEQ_KEY] : 0,
+    );
+    const ownerId = typeof message.ownerId === 'string' && message.ownerId ? message.ownerId : null;
+    if (!ownerId) throw new Error('INVALID_ARGUMENT');
+    const tabId = Number.isInteger(message.tabId)
+      ? message.tabId
+      : (Number.isInteger(sender?.tab?.id) ? sender.tab.id : null);
+    if (stored && Number.isFinite(stored.expiresAtMs) && stored.expiresAtMs > nowMs) {
+      if (stored.ownerId !== ownerId) return { acquired: false, reason: 'LEASE_HELD', lease: stored };
+      const renewed = {
+        ...stored,
+        tabId: tabId ?? stored.tabId ?? null,
+        expiresAtMs: nowMs + DR_LEASE_TTL_MS,
+      };
+      await chrome.storage.session.set({ [DR_LEASE_KEY]: renewed });
+      return { acquired: true, lease: renewed };
+    }
+    const fencingToken = lastToken + 1;
+    const lease = { ownerId, tabId, fencingToken, expiresAtMs: nowMs + DR_LEASE_TTL_MS };
+    await chrome.storage.session.set({ [DR_LEASE_KEY]: lease, [DR_LEASE_SEQ_KEY]: fencingToken });
+    return { acquired: true, lease };
+  });
+}
+
+function releaseDrLease(message) {
+  return withDrLeaseQueue(async () => {
+    const stored = await readStoredDrLease();
+    const ownerId = typeof message.ownerId === 'string' && message.ownerId ? message.ownerId : null;
+    if (!ownerId) throw new Error('INVALID_ARGUMENT');
+    if (!stored) return { released: false, reason: 'NO_LEASE' };
+    if (stored.ownerId !== ownerId) return { released: false, reason: 'NOT_LEASE_OWNER' };
+    await chrome.storage.session.remove(DR_LEASE_KEY);
+    return { released: true, lease: null };
+  });
+}
+
+async function drStatus() {
+  await ready;
+  const stored = await readStoredDrLease();
+  const nowMs = Date.now();
+  const activeLease = stored && Number.isFinite(stored.expiresAtMs) && stored.expiresAtMs > nowMs ? stored : null;
+  const result = await status();
+  return {
+    version: 1,
+    connected: result?.connected === true,
+    signedIn: result?.signedIn === true,
+    lease: activeLease,
+    leaseActive: !!activeLease,
+    fencingToken: activeLease?.fencingToken ?? null,
+    ownerId: activeLease?.ownerId ?? null,
+    nowMs,
+  };
+}
+
+async function drPlateDuplicateCount(message) {
+  const query = message.plate ?? message.query;
+  if (typeof query !== 'string' || !query.trim()) throw new Error('INVALID_QUERY');
+  try {
+    const result = await reports('search', { kind: 'vehicle', query, status_scope: 'all' });
+    const total = Number.isInteger(result?.plate_stats?.total_all)
+      ? result.plate_stats.total_all
+      : (Number.isInteger(result?.summary?.total) ? result.summary.total : 0);
+    const activeCount = Number.isInteger(result?.summary?.active_counts?.total)
+      ? result.summary.active_counts.total
+      : 0;
+    const recent7dCount = Number.isInteger(result?.plate_stats?.recent_7d_count)
+      ? result.plate_stats.recent_7d_count
+      : 0;
+    return { signedIn: true, total, activeCount, recent7dCount };
+  } catch (error) {
+    if (error?.message === 'AUTH_REQUIRED' || error?.message === 'NOT_CONFIGURED') {
+      return { signedIn: false, total: null, activeCount: null, recent7dCount: null };
+    }
+    throw error;
+  }
+}
+
+function createSwIdbBinaryBackend() {
+  const dbName = 'sr-direct-report-blobs';
+  let dbPromise = null;
+  const openDb = () => {
+    if (!dbPromise) {
+      dbPromise = new Promise((resolve, reject) => {
+        const request = indexedDB.open(dbName, 1);
+        request.onupgradeneeded = () => {
+          const database = request.result;
+          if (!database.objectStoreNames.contains('chunks')) database.createObjectStore('chunks', { keyPath: 'key' });
+        };
+        request.onsuccess = () => resolve(request.result);
+        request.onerror = () => {
+          dbPromise = null;
+          reject(request.error || new Error('STORE_UNAVAILABLE'));
+        };
+      });
+    }
+    return dbPromise;
+  };
+  const run = async (mode, task) => {
+    const database = await openDb();
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      let result;
+      const fail = error => {
+        if (settled) return;
+        settled = true;
+        reject(error instanceof Error ? error : new Error('STORE_UNAVAILABLE'));
+      };
+      const tx = database.transaction('chunks', mode);
+      tx.oncomplete = () => {
+        if (settled) return;
+        settled = true;
+        resolve(result);
+      };
+      tx.onerror = () => fail(tx.error);
+      tx.onabort = () => fail(tx.error);
+      const store = tx.objectStore('chunks');
+      Promise.resolve().then(() => task(store)).then(value => { result = value; }, error => {
+        fail(error);
+        try { tx.abort(); } catch {}
+      });
+    });
+  };
+  const wrap = request => new Promise((resolve, reject) => {
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
+  });
+  return {
+    async writeChunk(blobId, index, bytes) {
+      const copy = new Uint8Array(bytes);
+      await run('readwrite', store => wrap(store.put({ key: `${blobId}/${index}`, blobId, index, bytes: copy })));
+      return { blobId, index, bytes: copy.length };
+    },
+    async readChunk(blobId, index) {
+      const record = await run('readonly', store => wrap(store.get(`${blobId}/${index}`)));
+      if (!record?.bytes) return null;
+      return new Uint8Array(record.bytes);
+    },
+    async hasBinary(blobId) {
+      const records = await run('readonly', store => wrap(store.getAll()));
+      return Array.isArray(records) && records.some(record => record.blobId === blobId);
+    },
+    async listBinaryIds() {
+      const records = await run('readonly', store => wrap(store.getAll()));
+      return [...new Set((records || []).map(record => record.blobId))];
+    },
+    async deleteBinary(blobId) {
+      return run('readwrite', async store => {
+        const records = await wrap(store.getAll());
+        const matches = (records || []).filter(record => record.blobId === blobId);
+        for (const record of matches) await wrap(store.delete(record.key));
+        return matches.length > 0;
+      });
+    },
+  };
+}
+
+async function createOpfsBinaryBackend() {
+  if (typeof navigator === 'undefined' || !navigator.storage || typeof navigator.storage.getDirectory !== 'function') {
+    throw new Error('STORE_UNAVAILABLE');
+  }
+  const root = await navigator.storage.getDirectory();
+  const directory = await root.getDirectoryHandle('sr-direct-report-blobs', { create: true });
+  const safeId = blobId => {
+    if (typeof blobId !== 'string' || !/^[A-Za-z0-9._-]+$/.test(blobId) || blobId === '.' || blobId === '..') {
+      throw new Error('INVALID_ARGUMENT');
+    }
+    return blobId;
+  };
+  return {
+    async writeChunk(blobId, index, bytes) {
+      const blobDir = await directory.getDirectoryHandle(safeId(blobId), { create: true });
+      const handle = await blobDir.getFileHandle(String(index), { create: true });
+      const writable = await handle.createWritable();
+      try {
+        await writable.write(bytes);
+      } finally {
+        await writable.close();
+      }
+      return { blobId, index, bytes: bytes.length };
+    },
+    async readChunk(blobId, index) {
+      try {
+        const blobDir = await directory.getDirectoryHandle(safeId(blobId));
+        const handle = await blobDir.getFileHandle(String(index));
+        const file = await handle.getFile();
+        return new Uint8Array(await file.arrayBuffer());
+      } catch {
+        return null;
+      }
+    },
+    async hasBinary(blobId) {
+      try {
+        await directory.getDirectoryHandle(safeId(blobId));
+        return true;
+      } catch {
+        return false;
+      }
+    },
+    async listBinaryIds() {
+      const ids = [];
+      if (typeof directory.entries === 'function') {
+        for await (const [name, handle] of directory.entries()) {
+          if (!handle || handle.kind === 'directory') ids.push(name);
+        }
+      }
+      return ids;
+    },
+    async deleteBinary(blobId) {
+      try {
+        await directory.removeEntry(safeId(blobId), { recursive: true });
+        return true;
+      } catch {
+        return false;
+      }
+    },
+  };
+}
+
+async function createBackgroundBinaryBackend() {
+  try {
+    return await createOpfsBinaryBackend();
+  } catch {
+    return createSwIdbBinaryBackend();
+  }
+}
+
+function getDirectReportStore() {
+  if (!drStorePromise) {
+    drStorePromise = (async () => {
+      if (typeof indexedDB === 'undefined') throw new Error('STORE_UNAVAILABLE');
+      const driver = createIndexedDbDriver(indexedDB);
+      const binaryBackend = await createBackgroundBinaryBackend();
+      const store = createDirectReportStore({ dbDriver: driver, binaryBackend, now: () => Date.now() });
+      await store.init();
+      await store.runStartupCleanup().catch(() => {});
+      return store;
+    })().catch(error => {
+      drStorePromise = null;
+      throw error;
+    });
+  }
+  return drStorePromise;
+}
+
+async function handleDrStoreRpc(message) {
+  if (typeof message.method !== 'string' || !DR_STORE_METHODS.has(message.method)) throw new Error('UNKNOWN_MESSAGE');
+  const store = await getDirectReportStore();
+  const args = Array.isArray(message.args)
+    ? message.args
+    : (message.params === undefined ? [] : [message.params]);
+  return store[message.method](...args);
+}
+
+function decodeBase64(base64) {
+  const binary = globalThis.atob(base64);
+  const bytes = new Uint8Array(binary.length);
+  for (let index = 0; index < binary.length; index += 1) bytes[index] = binary.charCodeAt(index);
+  return bytes;
+}
+
+function encodeBase64(bytes) {
+  const chunkSize = 0x8000;
+  let binary = '';
+  for (let offset = 0; offset < bytes.length; offset += chunkSize) {
+    binary += String.fromCharCode.apply(null, bytes.subarray(offset, Math.min(bytes.length, offset + chunkSize)));
+  }
+  return globalThis.btoa(binary);
+}
+
+function handleBlobStreamPort(port) {
+  if (port?.name !== 'sr-dr-blob-stream') return;
+  const allowed = port?.sender?.id === chrome.runtime.id
+    && port?.sender?.url === chrome.runtime.getURL('relay.html');
+  if (!allowed) {
+    try { port.disconnect(); } catch {}
+    return;
+  }
+  let chain = Promise.resolve();
+  port.onMessage.addListener(message => {
+    chain = chain.then(async () => {
+      const id = message?.id;
+      try {
+        const store = await getDirectReportStore();
+        if (message.op === 'writeChunk') {
+          const bytes = decodeBase64(message.dataBase64);
+          await store.writeBlobChunk({ blobId: message.blobId, index: message.index, bytes });
+          port.postMessage({ id, ok: true });
+          return;
+        }
+        if (message.op === 'readChunk') {
+          const chunk = await store.readBlobChunk({ blobId: message.blobId, index: message.index });
+          port.postMessage({ id, ok: true, dataBase64: chunk ? encodeBase64(chunk) : null });
+          return;
+        }
+        throw new Error('UNKNOWN_MESSAGE');
+      } catch (error) {
+        try { port.postMessage({ id, ok: false, error: safeError(error) }); } catch {}
+      }
+    }).catch(() => {});
+  });
+}
+
+if (chrome.runtime.onConnect && typeof chrome.runtime.onConnect.addListener === 'function') {
+  chrome.runtime.onConnect.addListener(handleBlobStreamPort);
 }
 
 chrome.runtime.onMessage.addListener((message, sender, respond) => {
@@ -340,6 +678,33 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
   (async () => {
     await ready;
     const type = message.type;
+    if (role === 'relay' && !(typeof type === 'string' && type.startsWith('DR_'))) throw new Error('FORBIDDEN');
+    if (type === 'OPEN_STUDIO') {
+      if (role !== 'trusted' && role !== 'content') throw new Error('FORBIDDEN');
+      await chrome.tabs?.create?.({ url: STUDIO_URL });
+      return { opened: true, url: STUDIO_URL };
+    }
+    if (type === 'DR_STATUS') {
+      if (role !== 'trusted' && role !== 'relay') throw new Error('FORBIDDEN');
+      return drStatus();
+    }
+    if (type === 'DR_LEASE_ACQUIRE') {
+      if (role !== 'trusted' && role !== 'relay') throw new Error('FORBIDDEN');
+      return acquireDrLease(message, sender);
+    }
+    if (type === 'DR_LEASE_RELEASE') {
+      if (role !== 'trusted' && role !== 'relay') throw new Error('FORBIDDEN');
+      return releaseDrLease(message);
+    }
+    if (type === 'DR_PLATE_DUPLICATE_COUNT') {
+      if (role !== 'trusted' && role !== 'relay') throw new Error('FORBIDDEN');
+      return drPlateDuplicateCount(message);
+    }
+    if (type === 'DR_STORE_RPC') {
+      if (role !== 'trusted' && role !== 'relay') throw new Error('FORBIDDEN');
+      return handleDrStoreRpc(message);
+    }
+    if (typeof type === 'string' && type.startsWith('DR_')) throw new Error('UNKNOWN_MESSAGE');
     if (type === 'STATUS') {
       const result = sanitizeStatusResult(await status(message), null);
       // The safetyreport page context never receives the account UUID.

@@ -27,7 +27,7 @@ delete manifest.optional_host_permissions;
 manifest.background = { service_worker: 'background.js', type: 'module' };
 await writeFile(resolve(out, 'manifest.json'), JSON.stringify(manifest, null, 2) + '\n');
 for (const file of ['popup.html','popup.css','popup.js','options.html','options.css','options.js',
-  'content.js','content.css','shared-ui.js','autofill-ui.js','page-bridge.js','infer.html',
+  'content.js','content.css','shared-ui.js','autofill-ui.js','relay.html','infer.html',
   'ui-tokens.css','ui-components.css','icon.png']) {
   await copyFile(file, resolve(out, file));
 }
@@ -53,5 +53,23 @@ await build({
   outfile: resolve(out, 'infer.js'),
   legalComments: 'none',
   conditions: ['onnxruntime-web-use-extern-wasm'],
+});
+await build({
+  entryPoints: ['src/pageBridgeEntry.js'],
+  bundle: true,
+  format: 'iife',
+  platform: 'browser',
+  target: 'chrome120',
+  outfile: resolve(out, 'page-bridge.js'),
+  legalComments: 'none',
+});
+await build({
+  entryPoints: ['src/relay.js'],
+  bundle: true,
+  format: 'iife',
+  platform: 'browser',
+  target: 'chrome120',
+  outfile: resolve(out, 'relay.js'),
+  legalComments: 'none',
 });
 console.log(`Extension built: ${out} (${url ? 'configured' : 'unconfigured; set public build variables before release'})`);

@@ -123,9 +123,24 @@ test('release build follows VERSION, includes cloud config, and replaces ZIP wit
       matches: sites,
       use_dynamic_url: true,
     });
+    assert.equal(packaged.web_accessible_resources.length, 3);
+    assert.deepEqual(packaged.web_accessible_resources[2], {
+      resources: ['relay.html', 'relay.js'],
+      matches: [
+        'https://safemap.worklazy.net/*',
+        'https://safemap-dev.worklazy.net/*',
+        'http://www.safetyreport.go.kr/*',
+        'https://www.safetyreport.go.kr/*',
+        'http://safetyreport.go.kr/*',
+        'https://safetyreport.go.kr/*',
+      ],
+    });
+    assert.equal(Object.hasOwn(packaged.web_accessible_resources[2], 'use_dynamic_url'), false);
     for (const name of [
       'autofill-ui.js',
       'page-bridge.js',
+      'relay.html',
+      'relay.js',
       'infer.html',
       'infer.js',
       'ort/ort-wasm-simd-threaded.wasm',
@@ -140,6 +155,27 @@ test('release build follows VERSION, includes cloud config, and replaces ZIP wit
     ]) {
       assert.ok(entries.includes(name), `missing ${name}`);
     }
+    const pageBridgeBundle = await readFile(join(dir, 'build/page-bridge.js'), 'utf8');
+    for (const token of ['chrome.', 'localStorage', 'sessionStorage', 'indexedDB', 'document.cookie', 'fetch(', 'XMLHttpRequest']) {
+      assert.equal(pageBridgeBundle.includes(token), false, `page-bridge.js must not contain ${token}`);
+    }
+    assert.doesNotMatch(pageBridgeBundle, /setTimeout\(\s*[^,)]*,\s*150\s*\)/);
+    const relayBundle = await readFile(join(dir, 'build/relay.js'), 'utf8');
+    for (const origin of [
+      'https://safemap.worklazy.net',
+      'https://safemap-dev.worklazy.net',
+      'http://www.safetyreport.go.kr',
+      'https://www.safetyreport.go.kr',
+      'http://safetyreport.go.kr',
+      'https://safetyreport.go.kr',
+    ]) {
+      assert.ok(relayBundle.includes(origin), `relay.js must include ${origin}`);
+    }
+    const relayHtml = await readFile(join(dir, 'build/relay.html'), 'utf8');
+    assert.match(relayHtml, /<script src="relay\.js"><\/script>/);
+    assert.equal(execFileSync('unzip', ['-p', zip, 'relay.html'], { encoding: 'utf8' }), relayHtml);
+    assert.equal(execFileSync('unzip', ['-p', zip, 'relay.js'], { encoding: 'utf8' }), relayBundle);
+    assert.equal(execFileSync('unzip', ['-p', zip, 'page-bridge.js'], { encoding: 'utf8' }), pageBridgeBundle);
     assert.deepEqual(entries.filter(e => e.startsWith('models/')).sort(), [
       'models/moto_config.json',
       'models/moto_rec_v6_fp32.onnx',
