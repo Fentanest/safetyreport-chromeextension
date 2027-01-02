@@ -7,6 +7,7 @@ import { cp, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from 'n
 import { homedir, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { chromium } from 'playwright-core';
+import { buildZoomCrop } from '../src/videoPlates.js';
 
 const root = resolve('.');
 
@@ -466,7 +467,7 @@ test('relay.html isolates studio/local origins, blocks portal relay access, enfo
       url: 'https://evil.example/ignored',
     }));
     const openedPortalTab = await newTabPromise;
-    await openedPortalTab.waitForLoadState('domcontentloaded');
+    await openedPortalTab.waitForURL('https://www.safetyreport.go.kr/#safereport/safereport3', { timeout: 15000 });
     assert.equal(openTabRes.opened, true);
     assert.equal(openTabRes.reused, false);
     assert.equal(Number.isInteger(openTabRes.tabId), true);
@@ -952,6 +953,7 @@ test('relay.html lazily mounts infer.html for studio and bridges real ONNX frame
 
     const relayFrameUrl = `chrome-extension://${extensionId}/relay.html`;
     const findRelayFrame = page => page.frames().find(frame => frame.url() === relayFrameUrl);
+    const relaySchema = loadRelayMessageSchema();
 
     // 1. Unlisted origin cannot create the child infer frame or receive any response.
     const evil = await context.newPage();
@@ -1086,6 +1088,7 @@ test('relay.html lazily mounts infer.html for studio and bridges real ONNX frame
       ok: true,
       wasmReady: true,
     });
+    assertValidInferPongEnvelope(relaySchema, inferPingResult.data, 'studio-infer-ping-1');
 
     const frameInfoAfterPing = await relayFrame.evaluate(() => {
       const frames = [...document.querySelectorAll('iframe')];
@@ -1133,6 +1136,7 @@ test('relay.html lazily mounts infer.html for studio and bridges real ONNX frame
       ok: true,
       wasmReady: true,
     });
+    assertValidInferPongEnvelope(relaySchema, keylessPingResult, 'keyless SR_INFER_PING');
 
     await studio.evaluate(() => {
       window.__inferEvents = [];
@@ -1141,20 +1145,7 @@ test('relay.html lazily mounts infer.html for studio and bridges real ONNX frame
         if (event.source !== relayWin) return;
         const data = event.data;
         if (!data || (data.type !== 'SR_INFER_VIDEO_RESULT' && data.type !== 'SR_INFER_VIDEO_FRAMES_RESULT')) return;
-        window.__inferEvents.push({
-          requestId: data.requestId,
-          jobId: data.jobId,
-          type: data.type,
-          ok: data.ok,
-          done: data.done,
-          cancelled: data.cancelled,
-          errorCode: data.errorCode,
-          progress: data.progress,
-          processedFrames: data.processedFrames,
-          totalFrames: data.totalFrames,
-          results: data.results,
-          tracks: data.tracks,
-        });
+        window.__inferEvents.push(data);
       });
     });
 
@@ -1467,6 +1458,55 @@ test('relay.html lazily mounts infer.html for studio and bridges real ONNX frame
       true,
       `cancel result must reach studio: ${JSON.stringify(cancelSummary)}`,
     );
+
+    const rawInferEvents = await studio.evaluate(() => {
+      const serializeForSchema = value => {
+        if (value === null || value === undefined) return value;
+        if (Object.prototype.toString.call(value) === '[object Uint8ClampedArray]') {
+          return Array.from(value);
+        }
+        if (Array.isArray(value)) return value.map(serializeForSchema);
+        if (typeof value === 'object') {
+          const out = {};
+          for (const key of Object.keys(value)) out[key] = serializeForSchema(value[key]);
+          return out;
+        }
+        return value;
+      };
+      return (window.__inferEvents || [])
+        .filter(event => event.type === 'SR_INFER_VIDEO_RESULT')
+        .map(event => serializeForSchema(event));
+    });
+    assert.ok(rawInferEvents.length >= 4, `expected progressive, final, second, and cancel results, got ${rawInferEvents.length}`);
+    for (let index = 0; index < rawInferEvents.length; index += 1) {
+      const envelope = rawInferEvents[index];
+      assertValidInferVideoResultEnvelope(
+        relaySchema,
+        envelope,
+        `infer result #${index} (requestId=${envelope.requestId}, done=${envelope.done}, cancelled=${envelope.cancelled})`,
+      );
+    }
+    assert.equal(
+      rawInferEvents.some(event => event.requestId === 'studio-infer-req-1' && event.done === false),
+      true,
+      'intermediate video result must be schema-validated',
+    );
+    assert.equal(
+      rawInferEvents.some(event => event.requestId === 'studio-infer-req-1' && event.done === true),
+      true,
+      'final video result must be schema-validated',
+    );
+    assert.equal(
+      rawInferEvents.some(event => event.requestId === 'studio-infer-req-2' && event.done === true),
+      true,
+      'second request video result must be schema-validated',
+    );
+    assert.equal(
+      rawInferEvents.some(event => event.requestId === 'studio-infer-cancel-1' && event.cancelled === true),
+      true,
+      'cancel video result must be schema-validated',
+    );
+
     const frameAfterCancel = await relayFrame.evaluate(() => {
       const frames = [...document.querySelectorAll('iframe[src*="infer.html"]')];
       return { count: frames.length, sameAsAfterPing: frames.length === 1 && frames[0] === window.__mountedInferFrame };
@@ -1634,6 +1674,9 @@ test('relay.js handles SR_INFER_PING failure and prevents SR_INFER_CANCEL and fa
     assert.equal(videoErrors[0].ok, false);
     assert.equal(videoErrors[0].done, true);
     assert.equal(videoErrors[0].errorCode, 'INFER_FRAME_UNAVAILABLE');
+    const relaySchema = loadRelayMessageSchema();
+    assertValidInferVideoResultEnvelope(relaySchema, videoErrors[0], 'failInferFrame video result');
+    for (const pong of pongs) assertValidInferPongEnvelope(relaySchema, pong, 'failInferFrame pong');
   });
 
   // 2. SR_INFER_CANCEL cleans matching inferRoutes (by jobId, by requestId, and clear-all) when child contentWindow is gone.
@@ -1904,3 +1947,136 @@ function assertValidStoreRpcResultEnvelope(relaySchema, envelope, label = '') {
   const rootErrors = validateJsonSchema(relaySchema, relaySchema, envelope, 'relayMessage');
   assert.deepEqual(rootErrors, [], `${label} root relay-message.schema.json violation: ${rootErrors.join('\n')}`);
 }
+
+function assertValidInferVideoResultEnvelope(relaySchema, envelope, label = '') {
+  const defErrors = validateJsonSchema(relaySchema, relaySchema.$defs.SR_INFER_VIDEO_RESULT, envelope, 'SR_INFER_VIDEO_RESULT');
+  assert.deepEqual(defErrors, [], `${label} SR_INFER_VIDEO_RESULT schema violation: ${defErrors.join('\n')}`);
+  const rootErrors = validateJsonSchema(relaySchema, relaySchema, envelope, 'relayMessage');
+  assert.deepEqual(rootErrors, [], `${label} root relay-message.schema.json violation: ${rootErrors.join('\n')}`);
+}
+
+function assertValidInferPongEnvelope(relaySchema, envelope, label = '') {
+  const defErrors = validateJsonSchema(relaySchema, relaySchema.$defs.SR_INFER_PONG, envelope, 'SR_INFER_PONG');
+  assert.deepEqual(defErrors, [], `${label} SR_INFER_PONG schema violation: ${defErrors.join('\n')}`);
+  const rootErrors = validateJsonSchema(relaySchema, relaySchema, envelope, 'relayMessage');
+  assert.deepEqual(rootErrors, [], `${label} root relay-message.schema.json violation: ${rootErrors.join('\n')}`);
+}
+
+test('infer schema validators accept real-shape payloads and reject malformed SR_INFER_VIDEO_RESULT and SR_INFER_PONG envelopes', () => {
+  const relaySchema = loadRelayMessageSchema();
+  const fractionalZoom = buildZoomCrop({
+    plate: '12가3456',
+    frameId: 'f0',
+    frameIndex: 1.6,
+    tMs: 100,
+    box: { x: 1.5, y: 2.5, width: 100.4, height: 30.6 },
+    cropRect: { x: 0, y: 0, width: 20.4, height: 10.6 },
+    cropRgba: new Uint8ClampedArray(20 * 11 * 4),
+    detScore: 0.9,
+  });
+  assert.equal(Number.isInteger(fractionalZoom.width), true, 'crop width must be an integer');
+  assert.equal(Number.isInteger(fractionalZoom.height), true, 'crop height must be an integer');
+  assert.equal(Number.isInteger(fractionalZoom.targetWidth), true, 'targetWidth must be an integer');
+  assert.equal(Number.isInteger(fractionalZoom.targetHeight), true, 'targetHeight must be an integer');
+  assert.equal(Number.isInteger(fractionalZoom.frameIndex), true, 'bestCrop frameIndex must be an integer');
+
+  const validVideoResult = {
+    type: 'SR_INFER_VIDEO_RESULT',
+    requestId: 'req-1',
+    jobId: 'job-1',
+    ok: true,
+    done: false,
+    progress: 0.5,
+    processedFrames: 1,
+    totalFrames: 2,
+    latestFrame: { frameId: 'f0', timeMs: 0, plates: [], osd: null },
+    results: [{ frameId: 'f0', timeMs: 0, plates: [], osd: null }],
+    tracks: [{
+      trackId: 'track-1',
+      plate: '12가3456',
+      candidates: [{
+        plate: '12가3456',
+        confidence: 0.9,
+        weight: 1,
+        votes: 1,
+        frameIndices: [0],
+      }],
+      vehicleKind: 'car',
+      confidence: 0.9,
+      frameCount: 1,
+      frameIndices: [0],
+      firstTMs: 0,
+      lastTMs: 0,
+      bestFrame: {
+        frameId: 'f0',
+        frameIndex: 0,
+        tMs: 0,
+        box: { x: 0, y: 0, width: 10, height: 5 },
+        detScore: 0.9,
+        sharpness: 1,
+        qualityScore: 0.9,
+      },
+      bestCrop: {
+        frameId: 'f0',
+        frameIndex: 0,
+        tMs: 0,
+        box: { x: 0, y: 0, width: 10, height: 5 },
+        cropBox: { x: 0, y: 0, width: 10, height: 5 },
+        scale: 3,
+        width: 10,
+        height: 5,
+        targetWidth: 30,
+        targetHeight: 15,
+        sharpness: 1,
+        detScore: 0.9,
+        qualityScore: 0.9,
+        rgba: [0, 0, 0, 0],
+      },
+      observations: [],
+    }],
+    resolvedOsd: null,
+    elapsedMs: 12,
+    errorCode: null,
+  };
+  assert.doesNotThrow(
+    () => assertValidInferVideoResultEnvelope(relaySchema, validVideoResult, 'baseline'),
+  );
+
+  const cloneValid = () => structuredClone(validVideoResult);
+  const withExtraProperty = cloneValid();
+  withExtraProperty.unexpected = true;
+  assert.throws(
+    () => assertValidInferVideoResultEnvelope(relaySchema, withExtraProperty, 'extra property'),
+    /schema violation[\s\S]*additional property "unexpected" is not allowed/,
+  );
+
+  const withFloatCropWidth = cloneValid();
+  withFloatCropWidth.tracks[0].bestCrop.width = 10.5;
+  assert.throws(
+    () => assertValidInferVideoResultEnvelope(relaySchema, withFloatCropWidth, 'float crop width'),
+    /schema violation[\s\S]*expected type "integer"/,
+  );
+
+  const withNonStringErrorCode = cloneValid();
+  withNonStringErrorCode.errorCode = 500;
+  assert.throws(
+    () => assertValidInferVideoResultEnvelope(relaySchema, withNonStringErrorCode, 'bad errorCode'),
+    /schema violation[\s\S]*expected type \["string","null"\]/,
+  );
+
+  const validPong = {
+    type: 'SR_INFER_PONG',
+    requestId: 'ping-1',
+    ok: true,
+    wasmReady: true,
+  };
+  assert.doesNotThrow(() => assertValidInferPongEnvelope(relaySchema, validPong, 'baseline'));
+  assert.throws(
+    () => assertValidInferPongEnvelope(relaySchema, { ...validPong, unexpected: true }, 'pong extra property'),
+    /schema violation[\s\S]*additional property "unexpected" is not allowed/,
+  );
+  assert.throws(
+    () => assertValidInferPongEnvelope(relaySchema, { ...validPong, wasmReady: 'yes' }, 'pong bad wasmReady'),
+    /schema violation[\s\S]*expected type "boolean"/,
+  );
+});

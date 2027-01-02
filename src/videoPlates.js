@@ -229,14 +229,17 @@ function observationTimeMs(observation) {
 
 export function buildZoomCrop(observation, options = {}) {
   const scale = Number.isFinite(options.scale) && options.scale > 0 ? options.scale : 3;
-  const { box, width, height, cropBox, cropRgba } = observationCropGeometry(observation);
+  const geometry = observationCropGeometry(observation);
+  const width = Math.max(0, Math.round(geometry.width));
+  const height = Math.max(0, Math.round(geometry.height));
+  const { box, cropBox, cropRgba } = geometry;
   const sharpness = observationSharpness(observation);
   const detScore = observationDetScore(observation);
   const qualityScore = sharpness * detScore;
   const targetWidth = Math.max(1, Math.round(width * scale));
   const targetHeight = Math.max(1, Math.round(height * scale));
   let rgba = null;
-  if (cropRgba && cropRgba.length >= width * height * 4) {
+  if (width > 0 && height > 0 && cropRgba && cropRgba.length >= width * height * 4) {
     const source = cropRgba instanceof Uint8ClampedArray
       ? cropRgba
       : new Uint8ClampedArray(cropRgba.buffer, cropRgba.byteOffset ?? 0, cropRgba.byteLength ?? cropRgba.length);
@@ -245,13 +248,15 @@ export function buildZoomCrop(observation, options = {}) {
       : source;
     rgba = resizeRgba(usable, width, height, targetWidth, targetHeight);
   }
-  const frameIndex = Number.isFinite(observation?.frameIndex)
+  const rawFrameIndex = Number.isFinite(observation?.frameIndex)
     ? observation.frameIndex
     : (Number.isFinite(observation?.sampleIndex) ? observation.sampleIndex : 0);
+  const frameIndex = Math.max(0, Math.round(rawFrameIndex));
   const frameId = observation?.frameId != null
     ? String(observation.frameId)
     : `frame-${frameIndex}`;
-  const tMs = observationTimeMs(observation) ?? 0;
+  const rawTMs = observationTimeMs(observation);
+  const tMs = Number.isFinite(rawTMs) ? Math.max(0, rawTMs) : 0;
   return {
     frameId,
     frameIndex,
@@ -387,9 +392,12 @@ function buildRecords(observations) {
     const ordinal = ordinalByKey.get(key);
     const explicitSample = raw && Number.isFinite(raw.sampleIndex) ? raw.sampleIndex : null;
     const sampleIndex = explicitSample !== null ? explicitSample : ordinal;
-    const frameIndexValue = raw && raw.frameIndex !== undefined && raw.frameIndex !== null
+    const rawFrameIndex = raw && raw.frameIndex !== undefined && raw.frameIndex !== null
       ? raw.frameIndex
       : (explicitSample !== null ? explicitSample : ordinal);
+    const frameIndexValue = Number.isFinite(rawFrameIndex)
+      ? Math.max(0, Math.round(rawFrameIndex))
+      : Math.max(0, Math.round(ordinal));
     const plateType = raw?.plateType === 'moto' || raw?.vehicleKind === 'moto'
       ? 'moto'
       : (raw?.plateType === 'car' || raw?.vehicleKind === 'car' ? 'car' : null);

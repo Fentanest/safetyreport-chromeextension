@@ -267,7 +267,8 @@ export async function inferVideoFramesBatch(request = {}, deps = {}) {
 
   const frames = rawFrames.map((frame, index) => {
     const tMs = Math.max(0, Math.round(frameTimeMs(frame)));
-    const frameIndex = Number.isFinite(frame?.frameIndex) ? frame.frameIndex : index;
+    const rawFrameIndex = Number.isFinite(frame?.frameIndex) ? frame.frameIndex : index;
+    const frameIndex = Math.max(0, Math.round(rawFrameIndex));
     const frameIdRaw = frame?.frameId;
     const frameId = frameIdRaw !== undefined && frameIdRaw !== null && String(frameIdRaw).length > 0
       ? String(frameIdRaw)
