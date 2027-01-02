@@ -23,6 +23,13 @@ const REQUIRED_IDS = [
   'C_A_W',
   'C_A_E',
   'add1',
+  'C_A_TITLE',
+  'C_A_CONTENTS',
+];
+const V2_STATUS_IDS = [
+  'sttemntNo',
+  'aiCrrctCheck',
+  'ssnpcType',
 ];
 const REQUIRED_FUNCTIONS = [
   'RAONKUPLOAD.AddLocalFileObjectWithCallback',
@@ -30,9 +37,17 @@ const REQUIRED_FUNCTIONS = [
   '$$.loadFiles',
   '$$.clickOnePlace',
   '$$.alertDevelDtmChanged',
+  '$$.fnGoNext',
+  '$$.fnCntnsSafeReport',
   'RAONKUPLOAD_AfterAddFile',
   'RAONKUPLOAD_AfterAddAllFile',
 ];
+const DIRECT_REPORT_HARD_CAPS = {
+  maxCount: 4,
+  maxVideoBytes: 129_000_000,
+  maxImageBytes: 28_000_000,
+  maxTotalBytes: 178_000_000,
+};
 
 function findChromiumExecutable() {
   const candidates = [];
@@ -92,25 +107,17 @@ try {
     await route.continue();
   });
 
-  const dom = await page.evaluate(ids => {
+  const dom = await page.evaluate(({ ids, statusIds }) => {
     const missingIds = ids.filter(id => !document.getElementById(id));
     const missingSelectors = ['.input-group.date.develDate'].filter(selector => !document.querySelector(selector));
-    return { missingIds, missingSelectors, url: location.href, title: document.title };
-  }, REQUIRED_IDS);
+    const observedStatusIds = Object.fromEntries(statusIds.map(id => [id, !!document.getElementById(id)]));
+    return { missingIds, missingSelectors, observedStatusIds, url: location.href, title: document.title };
+  }, { ids: REQUIRED_IDS, statusIds: V2_STATUS_IDS });
   assert.deepEqual(dom.missingIds, [], `missing DOM ids: ${dom.missingIds.join(', ')}`);
   assert.deepEqual(dom.missingSelectors, [], `missing DOM selectors: ${dom.missingSelectors.join(', ')}`);
 
-  const api = await page.evaluate(() => {
+  const api = await page.evaluate(names => {
     const readPath = path => path.split('.').reduce((value, key) => value?.[key], window);
-    const names = [
-      'RAONKUPLOAD.AddLocalFileObjectWithCallback',
-      'RAONKUPLOAD.GetListInfo',
-      '$$.loadFiles',
-      '$$.clickOnePlace',
-      '$$.alertDevelDtmChanged',
-      'RAONKUPLOAD_AfterAddFile',
-      'RAONKUPLOAD_AfterAddAllFile',
-    ];
     const types = {};
     const arity = {};
     for (const name of names) {
@@ -118,8 +125,47 @@ try {
       types[name] = typeof value;
       arity[name] = typeof value === 'function' ? value.length : null;
     }
-    return { types, arity };
-  });
+    const rawCfg = window.commUploadConfig && typeof window.commUploadConfig === 'object'
+      ? window.commUploadConfig
+      : null;
+    const parseUnitBytes = value => {
+      const match = /^(\d+(?:\.\d+)?)\s*(GB|MB|KB|B)?$/i.exec(String(value ?? '').trim());
+      if (!match) return null;
+      const amount = Number(match[1]);
+      const unit = (match[2] || 'B').toUpperCase();
+      if (unit === 'GB') return Math.round(amount * 1024 * 1024 * 1024);
+      if (unit === 'MB') return Math.round(amount * 1024 * 1024);
+      if (unit === 'KB') return Math.round(amount * 1024);
+      return Math.round(amount);
+    };
+    const parseImageLimitBytes = cfg => {
+      if (!cfg) return null;
+      if (cfg.imageMax) return parseUnitBytes(cfg.imageMax);
+      const byExt = String(cfg.MaxOneFileSizeByExtension || '');
+      const limits = [];
+      for (const part of byExt.split(',')) {
+        const [ext, limit] = part.split('|').map(item => String(item || '').trim());
+        if (['jpg', 'jpeg', 'png'].includes(ext.toLowerCase())) {
+          const parsed = parseUnitBytes(limit);
+          if (Number.isFinite(parsed)) limits.push(parsed);
+        }
+      }
+      return limits.length > 0 ? Math.min(...limits) : null;
+    };
+    const uploadConfig = rawCfg
+      ? {
+          present: true,
+          maxCount: Number(rawCfg.maxCount ?? rawCfg.MaxTotalFileCount),
+          maxOneRaw: String(rawCfg.maxOne ?? rawCfg.MaxOneFileSize ?? ''),
+          maxOneBytes: parseUnitBytes(rawCfg.maxOne ?? rawCfg.MaxOneFileSize),
+          maxTotalRaw: String(rawCfg.maxTotal ?? rawCfg.MaxTotalFileSize ?? ''),
+          maxTotalBytes: parseUnitBytes(rawCfg.maxTotal ?? rawCfg.MaxTotalFileSize),
+          imageMaxBytes: parseImageLimitBytes(rawCfg),
+          maxOneByExtensionRaw: String(rawCfg.MaxOneFileSizeByExtension ?? rawCfg.imageMax ?? ''),
+        }
+      : { present: false };
+    return { types, arity, uploadConfig };
+  }, REQUIRED_FUNCTIONS);
   for (const name of REQUIRED_FUNCTIONS) {
     assert.equal(api.types[name], 'function', `${name} must be a function`);
   }
@@ -127,6 +173,25 @@ try {
   assert.ok(api.arity['RAONKUPLOAD.GetListInfo'] >= 1, 'GetListInfo expects a format argument');
   assert.ok(api.arity['$$.loadFiles'] >= 1, 'loadFiles expects a file');
   assert.ok(api.arity['$$.clickOnePlace'] >= 2, 'clickOnePlace expects latitude and longitude');
+  assert.ok(api.arity['$$.fnGoNext'] >= 1, 'fnGoNext expects a step argument');
+  if (api.uploadConfig.present) {
+    if (Number.isFinite(api.uploadConfig.maxCount)) {
+      assert.ok(api.uploadConfig.maxCount >= DIRECT_REPORT_HARD_CAPS.maxCount,
+        `commUploadConfig maxCount below hard cap: ${api.uploadConfig.maxCount}`);
+    }
+    if (Number.isFinite(api.uploadConfig.maxOneBytes)) {
+      assert.ok(api.uploadConfig.maxOneBytes >= DIRECT_REPORT_HARD_CAPS.maxVideoBytes,
+        `commUploadConfig maxOne below hard cap: ${api.uploadConfig.maxOneBytes}`);
+    }
+    if (Number.isFinite(api.uploadConfig.maxTotalBytes)) {
+      assert.ok(api.uploadConfig.maxTotalBytes >= DIRECT_REPORT_HARD_CAPS.maxTotalBytes,
+        `commUploadConfig maxTotal below hard cap: ${api.uploadConfig.maxTotalBytes}`);
+    }
+    if (Number.isFinite(api.uploadConfig.imageMaxBytes)) {
+      assert.ok(api.uploadConfig.imageMaxBytes >= DIRECT_REPORT_HARD_CAPS.maxImageBytes,
+        `commUploadConfig imageMax below hard cap: ${api.uploadConfig.imageMaxBytes}`);
+    }
+  }
 
   const injection = await page.evaluate(async ({ base64, lastModified, timeoutMs }) => {
     const binary = atob(base64);
@@ -349,8 +414,10 @@ try {
     site: dom.url,
     title: dom.title,
     requiredIds: REQUIRED_IDS,
+    observedStatusIds: dom.observedStatusIds,
     requiredFunctions: api.types,
     arity: api.arity,
+    commUploadConfig: api.uploadConfig,
     injection: {
       ...injection,
       blockedRequests,

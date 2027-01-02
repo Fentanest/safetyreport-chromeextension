@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
+import { build as esbuild } from 'esbuild';
 import { chromium } from 'playwright-core';
 
 const root = resolve('.');
@@ -14,6 +15,7 @@ const NO_VEHICLE_MESSAGE = '차량번호 없음이 선택되어 있어 입력하
 let browser;
 let server;
 let baseUrl = '';
+let bundledAutofillUi = '';
 
 function mockHtml(searchParams) {
   const holder = searchParams.get('holder') !== '0';
@@ -161,11 +163,26 @@ const servedFiles = {
 };
 
 before(async () => {
+  const bundled = await esbuild({
+    entryPoints: [resolve(root, 'autofill-ui.js')],
+    bundle: true,
+    format: 'iife',
+    platform: 'browser',
+    target: 'chrome120',
+    write: false,
+    legalComments: 'none',
+  });
+  bundledAutofillUi = bundled.outputFiles[0].text;
   server = http.createServer((req, res) => {
     const url = new URL(req.url, 'http://127.0.0.1');
     if (url.pathname === '/mock') {
       res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
       res.end(mockHtml(url.searchParams));
+      return;
+    }
+    if (url.pathname === '/autofill-ui.js') {
+      res.writeHead(200, { 'content-type': 'text/javascript; charset=utf-8' });
+      res.end(bundledAutofillUi);
       return;
     }
     const file = servedFiles[url.pathname];
@@ -209,6 +226,8 @@ async function openMock(options = {}) {
         getURL: name => base + name,
         onMessage: { addListener() {} },
         sendMessage(message, respond) {
+          window.__sentRuntimeMessages = window.__sentRuntimeMessages || [];
+          window.__sentRuntimeMessages.push(message);
           if (message && message.type === 'SEARCH') {
             respond({
               data: {
@@ -1546,6 +1565,20 @@ test('card UI wording avoids banned technical terms', async () => {
     await waitForCardText(page, '1컷 07:28');
     await waitForCardText(page, '4컷 07:29');
     await assertCardTextClean(page, 'screen applied with cut candidates');
+  } finally {
+    await page.close();
+  }
+});
+
+test('autofill card exposes studio button and sends OPEN_STUDIO on click', async () => {
+  const page = await openMock();
+  try {
+    await loadBridgeAndUi(page);
+    await waitForCard(page);
+    await waitForCardText(page, '블랙박스 영상 편집 열기');
+    await clickCardButton(page, '블랙박스 영상 편집 열기');
+    const sent = await page.evaluate(() => window.__sentRuntimeMessages || []);
+    assert.ok(sent.some(msg => msg && msg.type === 'OPEN_STUDIO'), `expected OPEN_STUDIO message, got: ${JSON.stringify(sent)}`);
   } finally {
     await page.close();
   }

@@ -1,4 +1,5 @@
-'use strict';
+import { mountDirectReportHud } from './src/directReport/fireUi.js';
+
 (() => {
   if (window.__srAutofillUiLoaded) return;
   window.__srAutofillUiLoaded = true;
@@ -30,6 +31,8 @@
   let baselinePromise = Promise.resolve();
   let state = createEmptyState();
   const pendingBridge = new Map();
+  const bridgeEventListeners = new Set();
+  let hudController = null;
 
   let inferFrame = null;
   let inferReady = null;
@@ -56,6 +59,7 @@
     : theme;
   const applyTheme = () => {
     if (host) host.dataset.srTheme = themeValue();
+    if (hudController) hudController.applyTheme();
   };
 
   try {
@@ -84,10 +88,30 @@
     if (event.source !== window) return;
     if (event.origin !== location.origin) return;
     const data = event.data;
-    if (!data || data.channel !== CHANNEL || data.dir !== 'from-main') return;
-    const pending = pendingBridge.get(data.requestId);
-    if (pending) pending(data);
+    if (!data || data.channel !== CHANNEL) return;
+    if (data.dir === 'from-main') {
+      const pending = pendingBridge.get(data.requestId);
+      if (pending) pending(data);
+      return;
+    }
+    if (data.dir === 'event-from-main') {
+      for (const listener of bridgeEventListeners) {
+        try {
+          listener(data);
+        } catch {
+          // One listener error must not break other bridge event listeners.
+        }
+      }
+    }
   });
+
+  function onBridgeEvent(listener) {
+    if (typeof listener !== 'function') return () => {};
+    bridgeEventListeners.add(listener);
+    return () => {
+      bridgeEventListeners.delete(listener);
+    };
+  }
 
   function callBridge(command, payload = {}, timeoutMs = BRIDGE_TIMEOUT_MS) {
     return new Promise(resolve => {
@@ -501,6 +525,7 @@
         </div>
         <div class="sr-autofill-actions">
           <button type="button" class="sr-button sr-button--primary" data-role="pick">사진 고르기</button>
+          <button type="button" class="sr-button" data-role="open-studio">블랙박스 영상 편집 열기</button>
           <input type="file" multiple accept="image/*,video/*" data-role="file-input" hidden>
         </div>
         <div class="sr-autofill-messages" data-role="messages" hidden></div>
@@ -513,6 +538,7 @@
       shell,
       dropzone: shell.querySelector('[data-role="dropzone"]'),
       pick: shell.querySelector('[data-role="pick"]'),
+      openStudio: shell.querySelector('[data-role="open-studio"]'),
       fileInput: shell.querySelector('[data-role="file-input"]'),
       messages: shell.querySelector('[data-role="messages"]'),
       chips: shell.querySelector('[data-role="chips"]'),
@@ -924,6 +950,19 @@
     const { signal } = abort;
 
     ui.pick.addEventListener('click', () => ui.fileInput.click(), { signal });
+    if (ui.openStudio) {
+      ui.openStudio.addEventListener('click', () => {
+        try {
+          if (typeof chrome !== 'undefined' && chrome.runtime && typeof chrome.runtime.sendMessage === 'function') {
+            chrome.runtime.sendMessage({ type: 'OPEN_STUDIO' }, () => {
+              void chrome.runtime?.lastError;
+            });
+          }
+        } catch {
+          // Ignore unavailable extension messaging in isolated harnesses.
+        }
+      }, { signal });
+    }
     ui.dropzone.addEventListener('click', () => ui.fileInput.click(), { signal });
     ui.dropzone.addEventListener('keydown', event => {
       if (event.key === 'Enter' || event.key === ' ') {
@@ -1051,4 +1090,9 @@
   new MutationObserver(() => scan()).observe(document.documentElement, { childList: true, subtree: true });
   window.addEventListener('hashchange', () => scan());
   scan();
+  hudController = mountDirectReportHud({
+    callBridge,
+    onBridgeEvent,
+    getTheme: themeValue,
+  });
 })();
