@@ -110,6 +110,9 @@ test('1.3.0 code has no PC alarm listener, polling, notification or selfhost net
   const sources = collectSources('src');
   assert.deepEqual(sources.map(([name]) => name).sort(), [
     'background.js',
+    'directReport/dialogs.js',
+    'directReport/fireMachine.js',
+    'directReport/fireUi.js',
     'directReport/lease.js',
     'directReport/refcount.js',
     'directReport/schema.js',
