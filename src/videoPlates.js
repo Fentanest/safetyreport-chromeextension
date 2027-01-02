@@ -10,7 +10,11 @@ export const TRACK_MAX_EDIT_DISTANCE = 1;
 export const TRACK_MAX_CANDIDATES = 4;
 export const OSD_MAX_COORD_DIFF_METERS = 200;
 
-const CONFUSION_GROUPS = ['0OQD', '1IL7', '2Z', '5S', '6G', '8B', '3E'];
+const CONFUSION_GROUPS = [
+  '0OQD', '0689', '1IL7', '17', '2Z', '3E', '38', '5S', '56', '6G', '8B',
+  '가거고구', '나너노누', '다더도두', '라러로루', '마머모무',
+  '바버보부', '사서소수', '아어오우', '자저조주', '하허호',
+];
 
 function clamp(value, min, max) {
   return value < min ? min : (value > max ? max : value);
@@ -599,6 +603,9 @@ export function clusterVehicleTracks(observations, options = {}) {
     }
   }
 
+  const mergeIouThreshold = Number.isFinite(options.iouThreshold)
+    ? options.iouThreshold
+    : TRACK_IOU_THRESHOLD;
   let changed = true;
   while (changed) {
     changed = false;
@@ -611,14 +618,14 @@ export function clusterVehicleTracks(observations, options = {}) {
         if (!plateA || !plateB) continue;
         const distance = plateEditDistance(plateA, plateB);
         if (distance > maxEdit) continue;
-        if (tracksCoexistConflict(tracks[i], tracks[j], TRACK_IOU_THRESHOLD)) continue;
-        let mergeScore;
-        if (distance === 0) {
-          mergeScore = 1000 - Math.abs(tracks[i].records[0].sampleIndex - tracks[j].records[0].sampleIndex) * 0.001;
-        } else {
-          if (!tracksSpatiallyTemporallyClose(tracks[i], tracks[j], options)) continue;
-          mergeScore = 100 + confusionBonus(plateA, plateB) * 10 - distance;
-        }
+        const kindA = trackVehicleKind(tracks[i]);
+        const kindB = trackVehicleKind(tracks[j]);
+        if (kindA && kindB && kindA !== kindB) continue;
+        if (tracksCoexistConflict(tracks[i], tracks[j], mergeIouThreshold)) continue;
+        if (!tracksSpatiallyTemporallyClose(tracks[i], tracks[j], options)) continue;
+        const mergeScore = distance === 0
+          ? 1000 - Math.abs(tracks[i].records[0].sampleIndex - tracks[j].records[0].sampleIndex) * 0.001
+          : 100 + confusionBonus(plateA, plateB) * 10 - distance;
         if (!bestPair || mergeScore > bestPair.mergeScore) {
           bestPair = { i, j, mergeScore };
         }
@@ -749,8 +756,8 @@ function normTimeEpochSeconds(normTime) {
 function normalizeKoreanTimeText(raw) {
   if (typeof raw !== 'string') return raw;
   return raw
-    .replace(/(\d{1,2})\s*시\s*(\d)\s*분/g, '$1시 0$2분')
-    .replace(/(\d)\s*분\s*(\d)\s*초/g, '$1분 0$2초');
+    .replace(/(\d{1,2})\s*시\s*(\d)(?!\d)\s*분/g, '$1시 0$2분')
+    .replace(/(\d{1,2})\s*분\s*(\d)(?!\d)\s*초/g, '$1분 0$2초');
 }
 
 function parseConsensusFrame(frame) {

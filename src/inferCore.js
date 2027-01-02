@@ -12,7 +12,7 @@ const STUDIO_ORIGINS = new Set([
   'https://safemap.worklazy.net',
   'https://safemap-dev.worklazy.net',
 ]);
-const EXTENSION_ORIGIN = /^chrome-extension:\/\/[a-z0-9]+$/i;
+const EXTENSION_ORIGIN = /^chrome-extension:\/\/[a-z0-9-]+$/i;
 
 export function isAllowedInferOrigin(origin, selfOrigin) {
   if (typeof origin !== 'string' || origin.length === 0) return false;

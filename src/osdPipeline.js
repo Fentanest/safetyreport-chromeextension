@@ -616,8 +616,8 @@ function emptyOsdResult() {
 function normalizeKoreanTimeText(raw) {
   if (typeof raw !== 'string') return raw;
   return raw
-    .replace(/(\d{1,2})\s*시\s*(\d)\s*분/g, '$1시 0$2분')
-    .replace(/(\d)\s*분\s*(\d)\s*초/g, '$1분 0$2초');
+    .replace(/(\d{1,2})\s*시\s*(\d)(?!\d)\s*분/g, '$1시 0$2분')
+    .replace(/(\d{1,2})\s*분\s*(\d)(?!\d)\s*초/g, '$1분 0$2초');
 }
 
 function emptyBitmapOsdResult() {

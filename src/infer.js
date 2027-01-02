@@ -40,6 +40,10 @@ function referrerOriginOf(referrer) {
   return match ? match[1] : null;
 }
 
+function isAllowedMessageOrigin(origin) {
+  return ALLOWED_ORIGIN.test(origin) || isAllowedInferOrigin(origin, currentSelfOrigin());
+}
+
 function findVideoJob(data) {
   const jobId = data?.jobId !== undefined && data?.jobId !== null ? String(data.jobId) : null;
   if (jobId !== null && videoJobs.has(jobId)) return videoJobs.get(jobId);
@@ -50,6 +54,16 @@ function findVideoJob(data) {
     }
   }
   return null;
+}
+
+function cancelVideoJob(job) {
+  if (!job) return;
+  job.cancelled = true;
+  if (job.cancelPosted) return;
+  job.cancelPosted = true;
+  try {
+    job.source.postMessage(createVideoCancelPayload(job), job.origin);
+  } catch { /* 화면이 닫혔으면 취소 알림을 보내지 않는다. */ }
 }
 
 function createVideoCancelPayload(job) {
@@ -80,7 +94,7 @@ async function verifyWasmSupport() {
 }
 
 if (typeof window !== 'undefined') window.addEventListener('message', async event => {
-  if (!isAllowedInferOrigin(event.origin, currentSelfOrigin())) return;
+  if (!isAllowedMessageOrigin(event.origin)) return;
   const data = event.data;
   const source = event.source;
   if (!source || typeof source.postMessage !== 'function') return;
@@ -92,14 +106,12 @@ if (typeof window !== 'undefined') window.addEventListener('message', async even
   }
 
   if (data?.type === 'SR_INFER_CANCEL') {
-    const job = findVideoJob(data);
-    if (!job || job.cancelled) return;
-    job.cancelled = true;
-    if (!job.cancelPosted) {
-      job.cancelPosted = true;
-      try {
-        job.source.postMessage(createVideoCancelPayload(job), job.origin);
-      } catch { /* 화면이 닫혔으면 취소 알림을 보내지 않는다. */ }
+    const hasJobId = data.jobId !== undefined && data.jobId !== null;
+    const hasRequestId = data.requestId !== undefined && data.requestId !== null;
+    if (!hasJobId && !hasRequestId) {
+      for (const job of new Set(videoJobs.values())) cancelVideoJob(job);
+    } else {
+      cancelVideoJob(findVideoJob(data));
     }
     return;
   }
@@ -110,6 +122,7 @@ if (typeof window !== 'undefined') window.addEventListener('message', async even
     const key = jobId !== null
       ? String(jobId)
       : (requestId !== null ? String(requestId) : '');
+    if (key && videoJobs.has(key)) cancelVideoJob(videoJobs.get(key));
     const job = {
       requestId,
       jobId,
@@ -251,7 +264,7 @@ if (typeof window !== 'undefined') window.addEventListener('message', async even
 if (typeof window !== 'undefined') {
   if (document.referrer) {
     const referrerOrigin = referrerOriginOf(document.referrer);
-    if (referrerOrigin && isAllowedInferOrigin(referrerOrigin, currentSelfOrigin())) {
+    if (referrerOrigin && isAllowedMessageOrigin(referrerOrigin)) {
       window.parent.postMessage({ type: 'SR_INFER_READY' }, referrerOrigin);
     }
   } else {

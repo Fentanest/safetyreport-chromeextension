@@ -539,6 +539,78 @@ test('SR_INFER_CANCEL 메시지: 진행 중 작업을 즉시 중단하고 취소
   }
 });
 
+test('SR_INFER_CANCEL에 requestId와 jobId가 없으면 활성 작업을 모두 취소한다', async () => {
+  const harness = setupInferMessageHarness();
+  let releaseGate = null;
+  const gate = new Promise(resolve => { releaseGate = resolve; });
+  const mock = makeVideoMockRuntime({ slowGate: gate });
+  let firstRuns = 0;
+  let bothStartedResolve = null;
+  const bothStarted = new Promise(resolve => { bothStartedResolve = resolve; });
+  mock.setOnDetRun(() => {
+    firstRuns++;
+    if (firstRuns === 2) bothStartedResolve();
+  });
+  ortRuntime.getOrCreateSession = (...args) => mock.runtime.getOrCreateSession(...args);
+  ortRuntime.createTensor = (...args) => mock.runtime.createTensor(...args);
+  ortRuntime.loadSameOriginBytes = async () => new Uint8Array([1, 2, 3]);
+  try {
+    await import('../src/infer.js?studio=cancel-all');
+    const frames = [{
+      frameId: 'all0',
+      tMs: 0,
+      rgba: solidRgba(320, 320, 10),
+      width: 320,
+      height: 320,
+    }];
+    const firstJob = harness.emit({
+      origin: STUDIO_ORIGIN,
+      type: 'SR_INFER_VIDEO_FRAMES',
+      requestId: 'all-req-1',
+      jobId: 'all-job-1',
+      mode: 'plates',
+      priorityTMs: 0,
+      frames,
+    });
+    const secondJob = harness.emit({
+      origin: STUDIO_ORIGIN,
+      type: 'SR_INFER_VIDEO_FRAMES',
+      requestId: 'all-req-2',
+      jobId: 'all-job-2',
+      mode: 'plates',
+      priorityTMs: 0,
+      frames,
+    });
+    await bothStarted;
+    await harness.emit({
+      origin: STUDIO_ORIGIN,
+      type: 'SR_INFER_CANCEL',
+    });
+    const cancelled = harness.messages
+      .filter(message => message.payload.type === 'SR_INFER_VIDEO_RESULT')
+      .map(message => message.payload);
+    assert.equal(cancelled.length, 2, '활성 작업마다 취소 알림을 1회씩 보낸다');
+    assert.deepEqual(cancelled.map(item => item.jobId).sort(), ['all-job-1', 'all-job-2']);
+    for (const payload of cancelled) {
+      assert.equal(payload.ok, false);
+      assert.equal(payload.done, true);
+      assert.equal(payload.cancelled, true);
+      assert.equal(payload.errorCode, 'CANCELLED');
+      assert.deepEqual(payload.results, []);
+      assert.deepEqual(payload.tracks, []);
+      assert.equal(payload.resolvedOsd, null);
+    }
+    releaseGate();
+    await Promise.all([firstJob, secondJob]);
+    await new Promise(resolve => setImmediate(resolve));
+    const after = harness.messages.filter(message => message.payload.type === 'SR_INFER_VIDEO_RESULT');
+    assert.equal(after.length, 2, '취소 뒤 추가 결과를 보내지 않는다');
+    assert.equal(mock.calls.detRuns, 2, '두 작업 모두 첫 프레임 뒤 추가 프레임을 시작하지 않는다');
+  } finally {
+    harness.restore();
+  }
+});
+
 test('resolveOrtNumThreads와 createOrtRuntime은 crossOriginIsolated에 따라 스레드를 결정한다', async () => {
   assert.equal(resolveOrtNumThreads({ crossOriginIsolated: false, navigator: { hardwareConcurrency: 8 } }), 1);
   assert.equal(resolveOrtNumThreads({}), 1);

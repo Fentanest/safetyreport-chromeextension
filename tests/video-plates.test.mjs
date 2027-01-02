@@ -340,7 +340,7 @@ test('이륜차 트랙 묶기와 최대 2표본 공백 허용·3표본 공백 �
       plateType: 'moto',
     }),
     makeObservation({
-      plate: '1라87721',
+      plate: motoPlate,
       frameIndex: 5,
       sampleIndex: 5,
       tMs: 5000,
@@ -348,14 +348,68 @@ test('이륜차 트랙 묶기와 최대 2표본 공백 허용·3표본 공백 �
       plateType: 'moto',
     }),
   ]);
-  assert.equal(split.length, 2, '표본 순번 차 4(3표본 공백)는 공간이 가까워도 별도 트랙');
+  assert.equal(split.length, 2, '동일 번호판이어도 표본 순번 차 4(3표본 공백)는 별도 트랙');
   const early = split.find(track => track.frameIndices.includes(0));
   const late = split.find(track => track.frameIndices.includes(5));
   assert.ok(early && late);
   assert.deepEqual(early.frameIndices, [0, 1]);
   assert.deepEqual(late.frameIndices, [5]);
+  assert.equal(early.plate, motoPlate);
+  assert.equal(late.plate, motoPlate);
   assert.equal(early.vehicleKind, 'moto');
   assert.equal(late.vehicleKind, 'moto');
+});
+
+test('IoU 0이어도 중심 거리 1.5×박스폭 이내면 잇고 넘으면 분리한다', () => {
+  const base = {
+    plate: '12가3456',
+    y: 0,
+    width: 100,
+    height: 20,
+    detScore: 0.9,
+    meanConf: 0.9,
+  };
+  const first = makeObservation({ ...base, frameIndex: 0, tMs: 0, x: 0 });
+  const fastNear = makeObservation({ ...base, frameIndex: 1, tMs: 1000, x: 140 });
+  assert.equal(computeBoxIoU(first.box, fastNear.box), 0, '상자 겹침은 0');
+  assert.equal(computeBoxCenterDistance(first.box, fastNear.box), 140);
+  assert.ok(computeBoxCenterDistance(first.box, fastNear.box) <= 100 * 1.5);
+  const merged = clusterVehicleTracks([first, fastNear]);
+  assert.equal(merged.length, 1, 'IoU 0이어도 중심 거리 140 <= 150이면 같은 트랙');
+  assert.equal(merged[0].frameCount, 2);
+
+  const fastFar = makeObservation({ ...base, frameIndex: 1, tMs: 1000, x: 160 });
+  assert.equal(computeBoxIoU(first.box, fastFar.box), 0);
+  assert.equal(computeBoxCenterDistance(first.box, fastFar.box), 160);
+  const separated = clusterVehicleTracks([first, fastFar]);
+  assert.equal(separated.length, 2, 'IoU 0이고 중심 거리 160 > 150이면 별도 트랙');
+});
+
+test('자동차와 이륜차는 번호판 문자열이 편집 거리 1로 비슷해도 2단계에서 합치지 않는다', () => {
+  const tracks = clusterVehicleTracks([
+    makeObservation({
+      plate: '12가3456',
+      frameIndex: 0,
+      tMs: 0,
+      x: 100,
+      y: 100,
+      plateType: 'car',
+    }),
+    makeObservation({
+      plate: '12가3457',
+      frameIndex: 1,
+      tMs: 1000,
+      x: 105,
+      y: 100,
+      plateType: 'moto',
+    }),
+  ]);
+  assert.equal(tracks.length, 2);
+  const byKind = new Map(tracks.map(track => [track.vehicleKind, track]));
+  assert.equal(byKind.get('car').plate, '12가3456');
+  assert.equal(byKind.get('moto').plate, '12가3457');
+  assert.equal(byKind.get('car').observations[0].plateType, 'car');
+  assert.equal(byKind.get('moto').observations[0].plateType, 'moto');
 });
 
 test('OSD 3프레임 연속성 합의·좌표 200m 기준·vectors/osd-text.json 전 케이스 일치', () => {
