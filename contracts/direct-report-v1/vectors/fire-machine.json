@@ -39,7 +39,7 @@
       "SUBMIT_ERROR"
     ],
     "submitIntentRule": "INTERRUPT or RESTART while the active shot has a pending SUBMIT_INTENT marks it unknown_result and pauses with SUBMIT_INTENT_INTERRUPTED; automatic re-fire is forbidden.",
-    "postSubmitRule": "Any PORTAL_RESULT failure with postSubmit === true (STTEMNT_NO_MISMATCH, HTTP 0/5xx, PORTAL_RESULT_ERROR, FN_GO_NEXT_FAILED, or post-submit UNKNOWN_DIALOG) marks the active shot unknown_result and blocks RESUME from re-firing it; if a post-submit UNKNOWN_DIALOG is followed by SUBMIT_SUCCESS for that same in-flight shot, unknown_result resolves to submitted and normal 62,000 ms cooldown proceeds.",
+    "postSubmitRule": "Any PORTAL_RESULT failure with postSubmit === true (STTEMNT_NO_MISMATCH, HTTP 0/5xx, PORTAL_RESULT_ERROR, FN_GO_NEXT_FAILED, post-submit UNKNOWN_DIALOG, or post-submit AI_CORRECT_POPUP) marks the active shot unknown_result and blocks RESUME from re-firing it; in semi mode a user-initiated submit (fnGoNext(2), confirm approval, XHR/fetch/form submit) sets postSubmit true, so a following UNKNOWN_DIALOG pauses with unknown_result and blocks RESUME re-fire, and a later SUBMIT_SUCCESS for that same in-flight shot resolves unknown_result to submitted, clears the pause, and proceeds with the normal 62,000 ms cooldown; a post-submit AI_CORRECT_POPUP also marks unknown_result until a matching SUBMIT_SUCCESS arrives, while a pre-submit AI_CORRECT_POPUP keeps postSubmit false and pauses without marking unknown_result.",
     "resumeCooldownRule": "Pre-submit pauses (postSubmit === false) keep the shot resumable without marking unknown_result, and both RESUME and new-batch START (with initialLastSubmitMonoMs / initialLastSubmitWallMs) enforce the full remaining 62,000 ms monotonic and wall-clock cooldown from the previous submission before firing."
   },
   "cases": [
@@ -749,6 +749,212 @@
         ],
         "submittedSttemntNos": [
           "1270000051"
+        ],
+        "finalPhase": "completed",
+        "pausedReason": null,
+        "autoRefireCount": 0,
+        "unknownResultShotIds": []
+      }
+    },
+    {
+      "id": "semi-post-submit-unknown-dialog-followed-by-submit-success",
+      "mode": "semi",
+      "shotIds": [
+        "shot-1",
+        "shot-2"
+      ],
+      "steps": [
+        {
+          "monoMs": 0,
+          "event": "START"
+        },
+        {
+          "monoMs": 900,
+          "event": "PORTAL_RESULT",
+          "kind": "UNKNOWN_DIALOG",
+          "postSubmit": true
+        },
+        {
+          "monoMs": 1000,
+          "event": "PORTAL_RESULT",
+          "kind": "SUBMIT_SUCCESS",
+          "sttemntNo": "1270000101",
+          "postSubmit": true
+        },
+        {
+          "monoMs": 62999,
+          "event": "CONFIRM_NEXT"
+        },
+        {
+          "monoMs": 63000,
+          "event": "CONFIRM_NEXT"
+        },
+        {
+          "monoMs": 64000,
+          "event": "PORTAL_RESULT",
+          "kind": "SUBMIT_SUCCESS",
+          "sttemntNo": "1270000102",
+          "postSubmit": true
+        }
+      ],
+      "expected": {
+        "firedShotIds": [
+          "shot-1",
+          "shot-2"
+        ],
+        "fireTimesMonoMs": [
+          0,
+          63000
+        ],
+        "submittedSttemntNos": [
+          "1270000101",
+          "1270000102"
+        ],
+        "finalPhase": "completed",
+        "pausedReason": null,
+        "autoRefireCount": 0,
+        "unknownResultShotIds": []
+      }
+    },
+    {
+      "id": "semi-post-submit-unknown-dialog-unknown-result-no-refire",
+      "mode": "semi",
+      "shotIds": [
+        "shot-1",
+        "shot-2"
+      ],
+      "steps": [
+        {
+          "monoMs": 0,
+          "event": "START"
+        },
+        {
+          "monoMs": 1000,
+          "event": "PORTAL_RESULT",
+          "kind": "UNKNOWN_DIALOG",
+          "postSubmit": true
+        },
+        {
+          "monoMs": 70000,
+          "event": "RESUME"
+        },
+        {
+          "monoMs": 200000,
+          "event": "CONFIRM_NEXT"
+        }
+      ],
+      "expected": {
+        "firedShotIds": [
+          "shot-1"
+        ],
+        "fireTimesMonoMs": [
+          0
+        ],
+        "submittedSttemntNos": [],
+        "finalPhase": "paused",
+        "pausedReason": "UNKNOWN_DIALOG",
+        "autoRefireCount": 0,
+        "unknownResultShotIds": [
+          "shot-1"
+        ]
+      }
+    },
+    {
+      "id": "post-submit-ai-correct-popup-unknown-result-no-refire",
+      "mode": "auto",
+      "shotIds": [
+        "shot-1",
+        "shot-2"
+      ],
+      "steps": [
+        {
+          "monoMs": 0,
+          "event": "START"
+        },
+        {
+          "monoMs": 1000,
+          "event": "PORTAL_RESULT",
+          "kind": "AI_CORRECT_POPUP",
+          "postSubmit": true
+        },
+        {
+          "monoMs": 70000,
+          "event": "RESUME"
+        },
+        {
+          "monoMs": 200000,
+          "event": "TICK"
+        }
+      ],
+      "expected": {
+        "firedShotIds": [
+          "shot-1"
+        ],
+        "fireTimesMonoMs": [
+          0
+        ],
+        "submittedSttemntNos": [],
+        "finalPhase": "paused",
+        "pausedReason": "AI_CORRECT_POPUP",
+        "autoRefireCount": 0,
+        "unknownResultShotIds": [
+          "shot-1"
+        ]
+      }
+    },
+    {
+      "id": "post-submit-ai-correct-popup-followed-by-submit-success",
+      "mode": "auto",
+      "shotIds": [
+        "shot-1",
+        "shot-2"
+      ],
+      "steps": [
+        {
+          "monoMs": 0,
+          "event": "START"
+        },
+        {
+          "monoMs": 900,
+          "event": "PORTAL_RESULT",
+          "kind": "AI_CORRECT_POPUP",
+          "postSubmit": true
+        },
+        {
+          "monoMs": 1000,
+          "event": "PORTAL_RESULT",
+          "kind": "SUBMIT_SUCCESS",
+          "sttemntNo": "1270000102",
+          "postSubmit": true
+        },
+        {
+          "monoMs": 62999,
+          "event": "TICK"
+        },
+        {
+          "monoMs": 63000,
+          "event": "TICK"
+        },
+        {
+          "monoMs": 64000,
+          "event": "PORTAL_RESULT",
+          "kind": "SUBMIT_SUCCESS",
+          "sttemntNo": "1270000103",
+          "postSubmit": true
+        }
+      ],
+      "expected": {
+        "firedShotIds": [
+          "shot-1",
+          "shot-2"
+        ],
+        "fireTimesMonoMs": [
+          0,
+          63000
+        ],
+        "submittedSttemntNos": [
+          "1270000102",
+          "1270000103"
         ],
         "finalPhase": "completed",
         "pausedReason": null,

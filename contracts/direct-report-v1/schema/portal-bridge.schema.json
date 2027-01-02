@@ -424,6 +424,12 @@
             "hasForm": {
               "type": "boolean"
             },
+            "pageReady": {
+              "type": "boolean"
+            },
+            "canContinue": {
+              "type": "boolean"
+            },
             "hasHolder": {
               "type": "boolean"
             },
@@ -558,7 +564,13 @@
           ]
         },
         "loggedIn": {
+          "type": ["boolean", "null"]
+        },
+        "pageReady": {
           "type": "boolean"
+        },
+        "loginState": {
+          "enum": ["logged_in", "logged_out", "unknown"]
         },
         "timezoneOffsetMin": {
           "type": "integer"

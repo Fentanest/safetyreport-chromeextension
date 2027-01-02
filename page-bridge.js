@@ -49,6 +49,7 @@
         var KST_OFFSET_MIN = -540;
         var REPORT_URL_FRAGMENT = "/api/v1/portal/safereport/safereport";
         var CONTINUE_HASH = "#safereport/safereport3";
+        var LOGIN_PATH_PATTERN = /(?:\/|#)login(?:Form)?(?:\b|\/|\?|$)/i;
         var DEFAULT_POLICY = {
           approve: ["\uC720\uD615, \uC0AC\uC9C4\xB7\uB3D9\uC601\uC0C1, \uC704\uCE58, \uB0B4\uC6A9\uC774 \uB9DE\uB294\uC9C0"],
           logOnly: ["\uB4F1\uB85D\uB418\uC5C8\uC2B5\uB2C8\uB2E4.", "\uBC1C\uC0DD\uC77C\uC2DC\uB294 \uC0AC\uC9C4/\uB3D9\uC601\uC0C1 \uCCA8\uBD80\uC2DC"],
@@ -97,6 +98,7 @@
           var paused = false;
           var pauseReason = null;
           var submitDispatched = false;
+          var submitResolved = false;
           var observing = false;
           var ajaxActive = false;
           var ajaxTarget = null;
@@ -108,6 +110,25 @@
             originalAlert: null,
             wrappedConfirm: null,
             wrappedAlert: null
+          };
+          var submitGuard = {
+            active: false,
+            fnWraps: [],
+            ajaxSendTarget: null,
+            ajaxSendHandler: null,
+            xhrProto: null,
+            xhrOpenOriginal: null,
+            xhrOpenWrapper: null,
+            xhrSendOriginal: null,
+            xhrSendWrapper: null,
+            fetchOwner: null,
+            fetchOriginal: null,
+            fetchWrapper: null,
+            formProto: null,
+            formSubmitOriginal: null,
+            formSubmitWrapper: null,
+            submitListenerTarget: null,
+            submitListener: null
           };
           function byId(id) {
             return doc ? doc.getElementById(id) : null;
@@ -256,15 +277,74 @@
               }) : []
             };
           }
-          function detectLoggedIn() {
-            if (typeof win.__portalLoggedIn === "boolean") return win.__portalLoggedIn;
-            if (byId("loginBtn") || doc && doc.querySelector("[data-login-required]")) return false;
-            return !!byId("frmSafeReport");
+          function queryFirst(selector) {
+            if (!doc || typeof doc.querySelector !== "function") return null;
+            try {
+              return doc.querySelector(selector);
+            } catch (ignored) {
+              return null;
+            }
+          }
+          function hasAuthMarker() {
+            return !!queryFirst('#loginBtn, [data-login-required], #frmLogin, [data-logged-in], #logoutBtn, .btnLogout, .cntnsRegBtnArea, a[href*="logout" i], a[href*="/login" i], button[data-action="login"], input[type="password"]');
+          }
+          function isPageReady() {
+            if (!doc) return false;
+            if (doc.readyState === "loading") return false;
+            if (!doc.body) return false;
+            if (byId("frmSafeReport")) return true;
+            if (typeof win.__portalLoggedIn === "boolean") return true;
+            if (hasAuthMarker()) return true;
+            if (doc.body.children && doc.body.children.length > 0) return true;
+            var bodyText = typeof doc.body.textContent === "string" ? doc.body.textContent.trim() : "";
+            return bodyText.length > 0;
+          }
+          function currentLocationText() {
+            var loc = win && win.location;
+            if (!loc) return "";
+            var pathname = typeof loc.pathname === "string" ? loc.pathname : "";
+            var hash = typeof loc.hash === "string" ? loc.hash : "";
+            return pathname + hash;
+          }
+          function hasLogoutMarker() {
+            return !!queryFirst('a[href*="logout" i], #logoutBtn, .btnLogout');
+          }
+          function hasExplicitLoggedOutSignal() {
+            if (win.__portalLoggedIn === false) return true;
+            if (LOGIN_PATH_PATTERN.test(currentLocationText())) return true;
+            if (queryFirst('#loginBtn, [data-login-required], #frmLogin, form[action*="login" i], [data-logged-in="false"]')) return true;
+            if (!byId("frmSafeReport")) {
+              if (queryFirst('input[type="password"]')) return true;
+              if (!hasLogoutMarker() && queryFirst('a[href*="/login" i], button[data-action="login"]')) return true;
+            }
+            return false;
+          }
+          function hasExplicitLoggedInSignal() {
+            if (win.__portalLoggedIn === true) return true;
+            if (byId("frmSafeReport")) return true;
+            if (queryFirst('a[href*="logout" i], #logoutBtn, .btnLogout, [data-logged-in="true"], .cntnsRegBtnArea')) return true;
+            return typeof (win.$$ && win.$$.fnCntnsSafeReport) === "function";
+          }
+          function detectLoginState(pageReady) {
+            if (typeof win.__portalLoggedIn === "boolean") {
+              return win.__portalLoggedIn ? "logged_in" : "logged_out";
+            }
+            if (hasExplicitLoggedOutSignal()) return "logged_out";
+            if (hasExplicitLoggedInSignal()) return "logged_in";
+            if (!pageReady) return "unknown";
+            return "logged_in";
           }
           function queryState() {
             var host = win.$$;
+            var pageReady = isPageReady();
+            var loginState = detectLoginState(pageReady);
+            var loggedIn = loginState === "logged_in" ? true : loginState === "logged_out" ? false : null;
+            var btnArea = doc ? doc.querySelector(".cntnsRegBtnArea") : null;
+            var canContinue = !!(isElementVisible(btnArea) && host && typeof host.fnCntnsSafeReport === "function") || pageReady && loginState === "logged_in" && !byId("frmSafeReport");
             var features = {
               hasForm: !!byId("frmSafeReport"),
+              pageReady,
+              canContinue,
               hasHolder: !!byId("raonkuploader_holder_kupload1"),
               hasFrame: !!byId("raonkuploader_frame_kupload1"),
               hasRaonkApi: typeof (win.RAONKUPLOAD && win.RAONKUPLOAD.AddLocalFileObjectWithCallback) === "function",
@@ -287,7 +367,9 @@
               features,
               snapshot: readSnapshot(),
               commUploadConfig: readCommUploadConfig(),
-              loggedIn: detectLoggedIn(),
+              loggedIn,
+              pageReady,
+              loginState,
               timezoneOffsetMin: timezoneOffsetMin()
             };
           }
@@ -767,11 +849,12 @@
             var wrappedConfirm = function wrappedConfirm2(message) {
               var text = String(message == null ? "" : message);
               if (hasPrefix(text, policy.approve)) {
+                submitDispatched = true;
                 emit({
                   event: "DIALOG",
                   dialog: { kind: "confirm", text },
                   action: "approve",
-                  postSubmit: submitDispatched,
+                  postSubmit: true,
                   recommendedState: null
                 });
                 return true;
@@ -874,17 +957,18 @@
             return false;
           }
           function checkAiCorrectPopup() {
+            if (submitResolved) return false;
             if (!detectAiCorrectPopup()) return false;
             if (paused && pauseReason === PAUSE_REASONS.AI_CORRECT_POPUP) return true;
-            submitDispatched = false;
+            var isPostSubmit = submitDispatched;
             setPaused(PAUSE_REASONS.AI_CORRECT_POPUP);
             emit({
               event: "AI_CORRECT_POPUP",
               reason: "DOM_VISIBLE",
               pauseReason: PAUSE_REASONS.AI_CORRECT_POPUP,
               action: "pause",
-              postSubmit: false,
-              recommendedState: "paused"
+              postSubmit: isPostSubmit,
+              recommendedState: isPostSubmit ? "unknown_result" : "paused"
             });
             restoreDialogGuard();
             return true;
@@ -987,6 +1071,7 @@
               if (expectedNo && domNo && domNo === expectedNo) {
                 clearPause();
                 submitDispatched = false;
+                submitResolved = true;
                 restoreDialogGuard();
                 emit({
                   event: "SUBMIT_SUCCESS",
@@ -1083,10 +1168,236 @@
             ajaxHandler = null;
             observing = false;
           }
+          function containsReportFragment(value) {
+            if (value === null || value === void 0) return false;
+            return String(value).indexOf(REPORT_URL_FRAGMENT) !== -1;
+          }
+          function isReportForm(form) {
+            if (!form) return false;
+            if (form.id === "frmSafeReport") return true;
+            if (typeof form.getAttribute === "function") {
+              var actionAttr = form.getAttribute("action");
+              if (actionAttr && containsReportFragment(actionAttr)) return true;
+            }
+            if (form.action && containsReportFragment(form.action)) return true;
+            return false;
+          }
+          function wrapGoNextFn(owner, key) {
+            if (!owner || typeof owner[key] !== "function") return;
+            var original = owner[key];
+            for (var i = 0; i < submitGuard.fnWraps.length; i += 1) {
+              var existing = submitGuard.fnWraps[i];
+              if (existing.owner === owner && existing.key === key && existing.wrapped === original) return;
+            }
+            var wrapped = function wrappedFnGoNext(step) {
+              if (submitGuard.active && Number(step) === 2) {
+                submitDispatched = true;
+              }
+              return original.apply(this, arguments);
+            };
+            submitGuard.fnWraps.push({ owner, key, original, wrapped });
+            owner[key] = wrapped;
+          }
+          function installSubmitGuard() {
+            if (submitGuard.active) return true;
+            submitGuard.active = true;
+            try {
+              wrapGoNextFn(win.$$, "fnGoNext");
+            } catch (ignored) {
+            }
+            try {
+              if (typeof win.fnGoNext === "function") wrapGoNextFn(win, "fnGoNext");
+            } catch (ignored) {
+            }
+            var jq = win.jQuery || win.$;
+            if (typeof jq === "function") {
+              try {
+                var target = jq(doc);
+                var ajaxSendHandler = function(event, xhr, settings) {
+                  if (!submitGuard.active) return;
+                  var url = settings && (settings.url || settings.urlString) || xhr && xhr.responseURL || "";
+                  if (containsReportFragment(url)) submitDispatched = true;
+                };
+                if (target && typeof target.ajaxSend === "function") {
+                  target.ajaxSend(ajaxSendHandler);
+                  submitGuard.ajaxSendTarget = target;
+                  submitGuard.ajaxSendHandler = ajaxSendHandler;
+                } else if (target && typeof target.on === "function") {
+                  target.on("ajaxSend", ajaxSendHandler);
+                  submitGuard.ajaxSendTarget = target;
+                  submitGuard.ajaxSendHandler = ajaxSendHandler;
+                }
+              } catch (ignored) {
+                submitGuard.ajaxSendTarget = null;
+                submitGuard.ajaxSendHandler = null;
+              }
+            }
+            try {
+              var XHR = win.XMLHttpRequest;
+              var xhrProto = XHR && XHR.prototype;
+              if (xhrProto && typeof xhrProto.open === "function" && typeof xhrProto.send === "function") {
+                var originalOpen = xhrProto.open;
+                var originalSend = xhrProto.send;
+                var wrappedOpen = function wrappedXhrOpen(method, url) {
+                  try {
+                    if (submitGuard.active && containsReportFragment(url)) submitDispatched = true;
+                    this.__srReportRequestUrl = containsReportFragment(url);
+                  } catch (ignored) {
+                  }
+                  return originalOpen.apply(this, arguments);
+                };
+                var wrappedSend = function wrappedXhrSend() {
+                  try {
+                    if (submitGuard.active && this.__srReportRequestUrl) submitDispatched = true;
+                  } catch (ignored) {
+                  }
+                  return originalSend.apply(this, arguments);
+                };
+                xhrProto.open = wrappedOpen;
+                xhrProto.send = wrappedSend;
+                submitGuard.xhrProto = xhrProto;
+                submitGuard.xhrOpenOriginal = originalOpen;
+                submitGuard.xhrOpenWrapper = wrappedOpen;
+                submitGuard.xhrSendOriginal = originalSend;
+                submitGuard.xhrSendWrapper = wrappedSend;
+              }
+            } catch (ignored) {
+            }
+            try {
+              var originalFetch = win.fetch;
+              if (typeof originalFetch === "function") {
+                var wrappedFetch = function wrappedFetch2(input) {
+                  try {
+                    if (submitGuard.active) {
+                      var url = typeof input === "string" ? input : input && (input.url || input.href) ? String(input.url || input.href) : String(input);
+                      if (containsReportFragment(url)) submitDispatched = true;
+                    }
+                  } catch (ignored) {
+                  }
+                  return originalFetch.apply(this, arguments);
+                };
+                win.fetch = wrappedFetch;
+                submitGuard.fetchOwner = win;
+                submitGuard.fetchOriginal = originalFetch;
+                submitGuard.fetchWrapper = wrappedFetch;
+              }
+            } catch (ignored) {
+            }
+            try {
+              var formCtor = win.HTMLFormElement;
+              var formProto = formCtor && formCtor.prototype;
+              if (formProto && typeof formProto.submit === "function") {
+                var originalFormSubmit = formProto.submit;
+                var wrappedFormSubmit = function wrappedFormSubmit2() {
+                  try {
+                    if (submitGuard.active && isReportForm(this)) submitDispatched = true;
+                  } catch (ignored) {
+                  }
+                  return originalFormSubmit.apply(this, arguments);
+                };
+                formProto.submit = wrappedFormSubmit;
+                submitGuard.formProto = formProto;
+                submitGuard.formSubmitOriginal = originalFormSubmit;
+                submitGuard.formSubmitWrapper = wrappedFormSubmit;
+              }
+            } catch (ignored) {
+            }
+            try {
+              if (doc && typeof doc.addEventListener === "function") {
+                var submitListener = function onDocumentSubmit(event) {
+                  if (!submitGuard.active) return;
+                  var target2 = event && event.target;
+                  if (!target2) return;
+                  if (isReportForm(target2)) submitDispatched = true;
+                };
+                doc.addEventListener("submit", submitListener, true);
+                submitGuard.submitListenerTarget = doc;
+                submitGuard.submitListener = submitListener;
+              }
+            } catch (ignored) {
+            }
+            return true;
+          }
+          function restoreSubmitGuard() {
+            if (!submitGuard.active) return false;
+            submitGuard.active = false;
+            for (var i = submitGuard.fnWraps.length - 1; i >= 0; i -= 1) {
+              var entry = submitGuard.fnWraps[i];
+              try {
+                if (entry.owner[entry.key] === entry.wrapped) entry.owner[entry.key] = entry.original;
+              } catch (ignored) {
+              }
+            }
+            submitGuard.fnWraps = [];
+            if (submitGuard.ajaxSendTarget && submitGuard.ajaxSendHandler) {
+              try {
+                if (typeof submitGuard.ajaxSendTarget.off === "function") {
+                  submitGuard.ajaxSendTarget.off("ajaxSend", submitGuard.ajaxSendHandler);
+                }
+              } catch (ignored) {
+              }
+            }
+            submitGuard.ajaxSendTarget = null;
+            submitGuard.ajaxSendHandler = null;
+            try {
+              if (submitGuard.xhrProto) {
+                if (submitGuard.xhrOpenWrapper && submitGuard.xhrProto.open === submitGuard.xhrOpenWrapper) {
+                  submitGuard.xhrProto.open = submitGuard.xhrOpenOriginal;
+                }
+                if (submitGuard.xhrSendWrapper && submitGuard.xhrProto.send === submitGuard.xhrSendWrapper) {
+                  submitGuard.xhrProto.send = submitGuard.xhrSendOriginal;
+                }
+              }
+            } catch (ignored) {
+            }
+            submitGuard.xhrProto = null;
+            submitGuard.xhrOpenOriginal = null;
+            submitGuard.xhrOpenWrapper = null;
+            submitGuard.xhrSendOriginal = null;
+            submitGuard.xhrSendWrapper = null;
+            try {
+              if (submitGuard.fetchOwner && submitGuard.fetchWrapper && submitGuard.fetchOwner.fetch === submitGuard.fetchWrapper) {
+                submitGuard.fetchOwner.fetch = submitGuard.fetchOriginal;
+              }
+            } catch (ignored) {
+            }
+            submitGuard.fetchOwner = null;
+            submitGuard.fetchOriginal = null;
+            submitGuard.fetchWrapper = null;
+            try {
+              if (submitGuard.formProto && submitGuard.formSubmitWrapper && submitGuard.formProto.submit === submitGuard.formSubmitWrapper) {
+                submitGuard.formProto.submit = submitGuard.formSubmitOriginal;
+              }
+            } catch (ignored) {
+            }
+            submitGuard.formProto = null;
+            submitGuard.formSubmitOriginal = null;
+            submitGuard.formSubmitWrapper = null;
+            try {
+              if (submitGuard.submitListenerTarget && submitGuard.submitListener && typeof submitGuard.submitListenerTarget.removeEventListener === "function") {
+                submitGuard.submitListenerTarget.removeEventListener("submit", submitGuard.submitListener, true);
+              }
+            } catch (ignored) {
+            }
+            submitGuard.submitListenerTarget = null;
+            submitGuard.submitListener = null;
+            return true;
+          }
+          function stopObservation() {
+            submitDispatched = false;
+            submitResolved = false;
+            uninstallAjaxObserver();
+            restoreSubmitGuard();
+            uninstallMutationObserver();
+            restoreDialogGuard();
+            observing = false;
+          }
           function observeStart() {
             submitDispatched = false;
+            submitResolved = false;
             clearPause();
             if (!installAjaxObserver()) {
+              restoreSubmitGuard();
               restoreDialogGuard();
               return {
                 ok: false,
@@ -1098,6 +1409,7 @@
             observing = true;
             installDialogGuard();
             installMutationObserver();
+            installSubmitGuard();
             return {
               ok: true,
               command: "OBSERVE_START",
@@ -1106,10 +1418,7 @@
             };
           }
           function observeStop() {
-            submitDispatched = false;
-            uninstallAjaxObserver();
-            uninstallMutationObserver();
-            restoreDialogGuard();
+            stopObservation();
             return { ok: true, command: "OBSERVE_STOP", observing: false };
           }
           function setDialogPolicy(payload) {
@@ -1140,6 +1449,7 @@
           }
           function submit(payload) {
             submitDispatched = false;
+            submitResolved = false;
             var requestedMode = payload && payload.mode;
             if (requestedMode !== "semi" && requestedMode !== "auto") {
               return {
@@ -1169,7 +1479,7 @@
                 recommendedState: "paused"
               };
             }
-            if (!ajaxActive) {
+            if (!ajaxActive || !submitGuard.active) {
               var started = observeStart();
               if (!started.ok) return started;
             } else {
@@ -1229,8 +1539,7 @@
             };
           }
           function continuePage() {
-            submitDispatched = false;
-            restoreDialogGuard();
+            stopObservation();
             clearPause();
             var btnArea = doc ? doc.querySelector(".cntnsRegBtnArea") : null;
             var host = win.$$;
@@ -1290,8 +1599,7 @@
             }
           }
           function dispose() {
-            observeStop();
-            restoreDialogGuard();
+            stopObservation();
           }
           return {
             win,

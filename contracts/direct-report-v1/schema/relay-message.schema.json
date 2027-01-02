@@ -7,7 +7,7 @@
     "maxVideoBytes": 129000000,
     "maxImageBytes": 28000000,
     "maxTotalBytes": 178000000,
-    "maxStoreTotalBytes": 180000000,
+    "maxStoreTotalBytes": 2000000000,
     "forbidWebp": true,
     "allowedStudioStoreMethods": [
       "saveShotGroup",
@@ -345,13 +345,47 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
+        "frameId": {
+          "type": ["string", "null"]
+        },
+        "frameIndex": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "tMs": {
+          "type": "number",
+          "minimum": 0
+        },
+        "box": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/inferBox"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "cropBox": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/inferBox"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "scale": {
+          "type": "number"
+        },
         "width": {
           "type": "integer",
-          "minimum": 1
+          "minimum": 0
         },
         "height": {
           "type": "integer",
-          "minimum": 1
+          "minimum": 0
         },
         "targetWidth": {
           "type": "integer",
@@ -361,17 +395,32 @@
           "type": "integer",
           "minimum": 1
         },
+        "sharpness": {
+          "type": ["number", "null"]
+        },
+        "detScore": {
+          "type": ["number", "null"]
+        },
+        "qualityScore": {
+          "type": ["number", "null"]
+        },
         "dataUrl": {
-          "type": "string",
-          "minLength": 1
+          "type": ["string", "null"]
         },
         "rgba": {
-          "type": "array",
-          "items": {
-            "type": "integer",
-            "minimum": 0,
-            "maximum": 255
-          }
+          "oneOf": [
+            {
+              "type": "array",
+              "items": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 255
+              }
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       }
     },
@@ -489,6 +538,20 @@
               "count": {
                 "type": "integer",
                 "minimum": 0
+              },
+              "weight": {
+                "type": "number"
+              },
+              "votes": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "frameIndices": {
+                "type": "array",
+                "items": {
+                  "type": "integer",
+                  "minimum": 0
+                }
               }
             }
           }
@@ -513,11 +576,11 @@
           }
         },
         "firstTMs": {
-          "type": "number",
+          "type": ["number", "null"],
           "minimum": 0
         },
         "lastTMs": {
-          "type": "number",
+          "type": ["number", "null"],
           "minimum": 0
         },
         "bestFrame": {
@@ -526,6 +589,9 @@
               "type": "object",
               "additionalProperties": false,
               "properties": {
+                "frameId": {
+                  "type": ["string", "null"]
+                },
                 "frameIndex": {
                   "type": "integer",
                   "minimum": 0
@@ -535,12 +601,22 @@
                   "minimum": 0
                 },
                 "box": {
-                  "$ref": "#/$defs/inferBox"
+                  "oneOf": [
+                    {
+                      "$ref": "#/$defs/inferBox"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
                 },
                 "detScore": {
                   "type": ["number", "null"]
                 },
                 "sharpness": {
+                  "type": ["number", "null"]
+                },
+                "qualityScore": {
                   "type": ["number", "null"]
                 }
               }
