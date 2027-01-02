@@ -129,9 +129,6 @@ export function createFireMachine(options = {}) {
     state.activeShotId = null;
     state.phase = 'paused';
     state.pausedReason = reason;
-    state.cooldownUntilMonoMs = null;
-    state.cooldownUntilWallMs = null;
-    state.cooldownRetryMode = false;
     return { action: 'PAUSE', reason };
   }
 
@@ -303,7 +300,7 @@ export function createFireMachine(options = {}) {
       }
       state.pausedReason = null;
       if (!isCooldownSatisfied(effectiveMono, effectiveWall)) {
-        state.phase = state.mode === 'auto' ? 'cooldown' : 'waiting_confirm';
+        state.phase = (state.mode === 'auto' || state.cooldownRetryMode) ? 'cooldown' : 'waiting_confirm';
         return {
           action: 'WAIT_COOLDOWN',
           remainingMs: computeRemainingCooldownMs(state, effectiveMono, effectiveWall),

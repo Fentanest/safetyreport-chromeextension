@@ -91,6 +91,37 @@ test('fire-machine refuses cooldown shorter than 62000ms and enforces both monot
   assert.equal(ready.shotId, 'shot-b');
 });
 
+test('fire-machine preserves remaining 62000ms cooldown across PAUSE and RESUME', () => {
+  const machine = createFireMachine({
+    mode: 'auto',
+    shotIds: ['shot-1', 'shot-2'],
+  });
+  assert.equal(machine.step({ event: 'START', monoMs: 0 }).action, 'FIRE');
+  const wait = machine.step({
+    event: 'PORTAL_RESULT',
+    kind: 'SUBMIT_SUCCESS',
+    sttemntNo: '1270000201',
+    monoMs: 1_000,
+  });
+  assert.equal(wait.action, 'WAIT_COOLDOWN');
+  assert.equal(wait.cooldownUntilMonoMs, 63_000);
+
+  // User pauses at 11s and resumes at 12s -> MUST wait remaining 51s, never fire early.
+  assert.equal(machine.step({ event: 'PAUSE', reason: 'USER_PAUSE', monoMs: 11_000 }).action, 'PAUSE');
+  const resumed = machine.step({ event: 'RESUME', monoMs: 12_000 });
+  assert.equal(resumed.action, 'WAIT_COOLDOWN');
+  assert.equal(resumed.remainingMs, 51_000);
+  assert.deepEqual(machine.getState().firedShotIds, ['shot-1']);
+
+  assert.equal(machine.step({ event: 'TICK', monoMs: 62_999 }).action, 'WAIT_COOLDOWN');
+  assert.deepEqual(machine.getState().firedShotIds, ['shot-1']);
+
+  const fired = machine.step({ event: 'TICK', monoMs: 63_000 });
+  assert.equal(fired.action, 'FIRE');
+  assert.equal(fired.shotId, 'shot-2');
+  assert.deepEqual(machine.getState().fireTimesMonoMs, [0, 63_000]);
+});
+
 test('fire-machine blocks RESUME on unknown_result until explicit RESOLVE_UNKNOWN', () => {
   const machine = createFireMachine({
     mode: 'auto',

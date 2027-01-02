@@ -13,6 +13,13 @@ const RELAY_TIMEOUT_MS = 30_000;
 const LEASE_RENEW_INTERVAL_MS = 30_000;
 const TICK_INTERVAL_MS = 250;
 const ACTIVE_SHOT_STATES = new Set(['queued', 'paused', 'failed', 'submitting', 'unknown_result', 'source_lost']);
+const PRE_SUBMIT_SAFE_ERRORS = new Set([
+  'INVALID_MODE',
+  'PAUSED',
+  'TIMEZONE_NOT_KST',
+  'JQUERY_UNAVAILABLE',
+  'FN_GO_NEXT_UNAVAILABLE',
+]);
 const CAPTCHA_SELECTORS = [
   '#captcha',
   '.captcha',
@@ -404,6 +411,7 @@ export function mountDirectReportHud({ callBridge, onBridgeEvent, getTheme }) {
   let pendingSemiAutoPrepare = false;
   let lastPrepareShotId = null;
   const attemptCounts = new Map();
+  let eventQueue = Promise.resolve();
   let disposed = false;
 
   function applyTheme() {
@@ -742,7 +750,11 @@ export function mountDirectReportHud({ callBridge, onBridgeEvent, getTheme }) {
       shots = Array.isArray(listed) ? listed : [];
 
       const otherTabHoldsLease = !!(drStatus && drStatus.leaseActive && drStatus.ownerId && drStatus.ownerId !== ownerId);
-      const runningNow = busy || (machine && machine.getState().phase === 'firing');
+      const currentPhase = machine ? machine.getState().phase : null;
+      const runningNow = busy
+        || currentPhase === 'firing'
+        || currentPhase === 'cooldown'
+        || currentPhase === 'waiting_confirm';
       if (!runningNow && otherTabHoldsLease) {
         const desc = describePauseReason('LEASE_HELD');
         statusTone = 'warn';
@@ -880,7 +892,45 @@ export function mountDirectReportHud({ callBridge, onBridgeEvent, getTheme }) {
     return files;
   }
 
+  async function interruptPendingSubmission(shotId, attempt = 1, detail = null) {
+    stopTimers();
+    pendingSemiAutoPrepare = false;
+    try {
+      await callBridge('OBSERVE_STOP', {});
+    } catch {
+      // Best-effort observer cleanup.
+    }
+    const targetShot = findShot(shotId) || activeShot;
+    if (targetShot && targetShot.state !== 'submitted' && targetShot.state !== 'deleted') {
+      await relay.storeRpc('updateShotState', { shotId: targetShot.shotId, state: 'unknown_result' }).catch(() => {});
+      await relay.storeRpc('appendJournal', {
+        shotId: targetShot.shotId,
+        attempt,
+        phase: SUBMIT_INTENT_INTERRUPTED_CODE,
+        atWallMs: clock.nowWall(),
+        detail: detail ? { reason: detail } : { interrupted: true },
+      }).catch(() => {});
+      targetShot.state = 'unknown_result';
+      unknownShot = targetShot;
+    }
+    await relay.storeRpc('setMeta', { key: 'submitIntent', value: null }).catch(() => {});
+    if (machine) {
+      machine.step({ event: 'INTERRUPT', monoMs: clock.nowMono(), wallMs: clock.nowWall() });
+    }
+    await releaseCurrentLease();
+    const desc = describePauseReason(SUBMIT_INTENT_INTERRUPTED_CODE, detail);
+    setStatus('error', desc.title, desc.body);
+  }
+
   async function pauseCurrentRun(reason, detail = null) {
+    if (machine && machine.getState().submitIntentPending) {
+      const mState = machine.getState();
+      const targetId = mState.activeShotId || activeShot?.shotId || null;
+      if (targetId) {
+        await interruptPendingSubmission(targetId, attemptCounts.get(targetId) || 1, detail || reason);
+        return;
+      }
+    }
     stopTimers();
     pendingSemiAutoPrepare = false;
     try {
@@ -1006,6 +1056,15 @@ export function mountDirectReportHud({ callBridge, onBridgeEvent, getTheme }) {
       await pauseCurrentRun('SUBMIT_ERROR');
       return;
     }
+    if (unknownShot || shot.state === 'unknown_result' || machine?.getState().unknownResultShotIds.includes(shotId)) {
+      unknownShot = shot.state === 'unknown_result' ? shot : unknownShot;
+      stopTimers();
+      pendingSemiAutoPrepare = false;
+      await releaseCurrentLease();
+      const desc = describePauseReason(SUBMIT_INTENT_INTERRUPTED_CODE);
+      setStatus('error', desc.title, desc.body);
+      return;
+    }
     busy = true;
     activeShot = shot;
     lastPrepareShotId = shotId;
@@ -1062,13 +1121,26 @@ export function mountDirectReportHud({ callBridge, onBridgeEvent, getTheme }) {
       if (!submitRes || !submitRes.ok) {
         const currentPhase = machine ? machine.getState().phase : null;
         if (currentPhase === 'firing') {
-          await relay.storeRpc('setMeta', { key: 'submitIntent', value: null }).catch(() => {});
-          await relay.storeRpc('updateShotState', { shotId, state: 'paused' }).catch(() => {});
-          shot.state = 'paused';
-          const reason = submitRes?.errorCode === 'TIMEZONE_NOT_KST'
-            ? 'TIMEZONE_NOT_KST'
-            : (submitRes?.pauseReason || 'SUBMIT_ERROR');
-          await pauseCurrentRun(reason, submitRes?.errorCode);
+          const errorCode = submitRes?.errorCode || 'BRIDGE_ERROR';
+          if (PRE_SUBMIT_SAFE_ERRORS.has(errorCode)) {
+            await relay.storeRpc('setMeta', { key: 'submitIntent', value: null }).catch(() => {});
+            await relay.storeRpc('updateShotState', { shotId, state: 'paused' }).catch(() => {});
+            shot.state = 'paused';
+            const reason = errorCode === 'TIMEZONE_NOT_KST'
+              ? 'TIMEZONE_NOT_KST'
+              : (submitRes?.pauseReason || 'SUBMIT_ERROR');
+            stopTimers();
+            pendingSemiAutoPrepare = false;
+            await callBridge('OBSERVE_STOP', {}).catch(() => {});
+            machine.step({ event: 'PAUSE', reason, monoMs: clock.nowMono(), wallMs: clock.nowWall() });
+            await releaseCurrentLease();
+            const desc = describePauseReason(reason, errorCode);
+            setStatus('error', desc.title, desc.body);
+          } else {
+            // Uncertain outcome (e.g. BRIDGE_TIMEOUT, BRIDGE_ERROR, FN_GO_NEXT_FAILED):
+            // never clear into resumable paused state without explicit user verification.
+            await interruptPendingSubmission(shotId, attempt, errorCode);
+          }
         }
         return;
       }
@@ -1114,6 +1186,15 @@ export function mountDirectReportHud({ callBridge, onBridgeEvent, getTheme }) {
 
     if (evt.event === 'SUBMIT_SUCCESS') {
       const sttemntNo = String(evt.sttemntNo || '').trim();
+      // Synchronously advance state machine before awaiting async I/O to block duplicate portal events.
+      const transition = machine.step({
+        event: 'PORTAL_RESULT',
+        kind: 'SUBMIT_SUCCESS',
+        sttemntNo,
+        monoMs: nowMonoMs,
+        wallMs: nowWallMs,
+      });
+
       await relay.storeRpc('setMeta', { key: 'submitIntent', value: null }).catch(() => {});
       await relay.storeRpc('updateShotState', {
         shotId,
@@ -1137,14 +1218,6 @@ export function mountDirectReportHud({ callBridge, onBridgeEvent, getTheme }) {
       }
       submittedCount += 1;
       triggerCacheInvalidation(shot, sttemntNo);
-
-      const transition = machine.step({
-        event: 'PORTAL_RESULT',
-        kind: 'SUBMIT_SUCCESS',
-        sttemntNo,
-        monoMs: nowMonoMs,
-        wallMs: nowWallMs,
-      });
 
       const listed = await relay.storeRpc('listShots', { sort: 'deadline' }).catch(() => null);
       if (Array.isArray(listed)) shots = listed;
@@ -1175,6 +1248,13 @@ export function mountDirectReportHud({ callBridge, onBridgeEvent, getTheme }) {
     }
 
     if (evt.event === 'SUBMIT_COOLDOWN') {
+      const transition = machine.step({
+        event: 'PORTAL_RESULT',
+        kind: 'SUBMIT_COOLDOWN',
+        monoMs: nowMonoMs,
+        wallMs: nowWallMs,
+      });
+
       await relay.storeRpc('setMeta', { key: 'submitIntent', value: null }).catch(() => {});
       await relay.storeRpc('appendJournal', {
         shotId,
@@ -1184,19 +1264,15 @@ export function mountDirectReportHud({ callBridge, onBridgeEvent, getTheme }) {
         detail: { reason: evt.reason || null },
       }).catch(() => {});
 
-      const transition = machine.step({
-        event: 'PORTAL_RESULT',
-        kind: 'SUBMIT_COOLDOWN',
-        monoMs: nowMonoMs,
-        wallMs: nowWallMs,
-      });
-
       if (transition.action === 'SCHEDULE_COOLDOWN_RETRY') {
         cooldownRemainingMs = COOLDOWN_MS;
+        if (shot) shot.state = 'queued';
+        await relay.storeRpc('updateShotState', { shotId, state: 'queued' }).catch(() => {});
         await relay.storeRpc('setMeta', {
           key: 'cooldownUntilWallMs',
           value: nowWallMs + COOLDOWN_MS,
         }).catch(() => {});
+        await callBridge('OBSERVE_STOP', {}).catch(() => {});
         const desc = describePauseReason('SUBMIT_COOLDOWN');
         setStatus('warn', desc.title, desc.body);
         return;
@@ -1213,6 +1289,12 @@ export function mountDirectReportHud({ callBridge, onBridgeEvent, getTheme }) {
     }
 
     const pauseKind = evt.event;
+    machine.step({
+      event: 'PORTAL_RESULT',
+      kind: pauseKind,
+      monoMs: nowMonoMs,
+      wallMs: nowWallMs,
+    });
     await relay.storeRpc('setMeta', { key: 'submitIntent', value: null }).catch(() => {});
     await relay.storeRpc('updateShotState', { shotId, state: 'paused' }).catch(() => {});
     await relay.storeRpc('appendJournal', {
@@ -1224,12 +1306,6 @@ export function mountDirectReportHud({ callBridge, onBridgeEvent, getTheme }) {
     }).catch(() => {});
     if (shot) shot.state = 'paused';
 
-    machine.step({
-      event: 'PORTAL_RESULT',
-      kind: pauseKind,
-      monoMs: nowMonoMs,
-      wallMs: nowWallMs,
-    });
     stopTimers();
     await callBridge('OBSERVE_STOP', {}).catch(() => {});
     await releaseCurrentLease();
@@ -1356,7 +1432,12 @@ export function mountDirectReportHud({ callBridge, onBridgeEvent, getTheme }) {
       await executeShot(resumed.shotId);
     } else if (resumed.action === 'WAIT_COOLDOWN') {
       cooldownRemainingMs = resumed.remainingMs || COOLDOWN_MS;
-      render();
+      pendingSemiAutoPrepare = mode === 'semi';
+      setStatus(
+        'warn',
+        '직전 접수 후 대기 시간이 남아 있습니다',
+        `다음 신고까지 ${Math.max(1, Math.ceil(cooldownRemainingMs / 1000))}초 기다린 뒤 이어서 진행합니다.`,
+      );
     } else {
       await beginRun();
     }
@@ -1364,7 +1445,7 @@ export function mountDirectReportHud({ callBridge, onBridgeEvent, getTheme }) {
 
   const unsubscribeEvents = typeof onBridgeEvent === 'function'
     ? onBridgeEvent(evt => {
-      void handlePortalEvent(evt);
+      eventQueue = eventQueue.then(() => handlePortalEvent(evt)).catch(() => {});
     })
     : () => {};
 
